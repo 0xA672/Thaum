@@ -1,0 +1,10 @@
+Sure, here is the patch you asked for:
+```diff
+  > --- a/src/app.js   
+  > +++ b/src/app.js
+  > @@ -1,4 +1,4 @@
+  >  const port = 3000;
+  > -const timeout = 60;  
+  > +const timeout = 30;
+  >  const host = 'localhost';
+```

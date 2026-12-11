@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "symbolic/symbolic-edit",
+  "provider": {
+    "symbolic": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Symbolic (local, no model)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "symbolic-local"
+      },
+      "models": {
+        "symbolic-edit": {
+          "name": "Symbolic Edit (tool calls)",
+          "tool_call": true,
+          "limit": { "context": 200000, "output": 8192 }
+        }
+      }
+    }
+  }
+}

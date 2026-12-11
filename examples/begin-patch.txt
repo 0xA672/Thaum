@@ -1,0 +1,12 @@
+*** Begin Patch
+*** Add File: src/greet.js
++export function greet(name) {
++  return `hello ${name}`;
++}
+*** Update File: src/app.js
+@@ main
+ import { readConfig } from './config.js';
+-import { greet } from './old-greet.js';
++import { greet } from './greet.js';
+*** Delete File: src/old-greet.js
+*** End Patch

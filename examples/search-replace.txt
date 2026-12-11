@@ -1,0 +1,6 @@
+File: src/config.ts
+<<<<<<< SEARCH
+export const timeout = 60;
+=======
+export const timeout = 30;
+>>>>>>> REPLACE

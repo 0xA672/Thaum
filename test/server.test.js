@@ -1,0 +1,169 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createAppServer } from '../src/server.js';
+
+const fn = (name, props, required = []) => ({
+  type: 'function',
+  function: { name, parameters: { type: 'object', properties: Object.fromEntries(props.map((p) => [p, {}])), required } },
+});
+
+const TOOLS = [
+  fn('edit', ['path', 'oldString', 'newString', 'replaceAll'], ['path', 'oldString', 'newString']),
+  fn('write', ['path', 'content'], ['path', 'content']),
+  fn('bash', ['command'], ['command']),
+  fn('read', ['path'], ['path']),
+];
+
+const DIFF = [
+  '--- a/src/app.js',
+  '+++ b/src/app.js',
+  '@@ -1,3 +1,3 @@',
+  ' const a = 1;',
+  '-const b = 2;',
+  '+const b = 3;',
+].join('\n');
+
+let server;
+let base;
+
+before(async () => {
+  server = createAppServer({ log: false, port: 0, host: '127.0.0.1' });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+});
+
+async function post(path, body, headers = {}) {
+  return fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+test('GET /health and /v1/models', async () => {
+  const health = await (await fetch(base + '/health')).json();
+  assert.equal(health.ok, true);
+  const models = await (await fetch(base + '/v1/models')).json();
+  assert.deepEqual(models.data.map((m) => m.id).sort(), ['symbolic-echo', 'symbolic-edit']);
+});
+
+test('non-streaming chat completion returns harness tool_calls', async () => {
+  const res = await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    // Simulate a real harness context: system prompt + earlier file reads.
+    messages: [
+      { role: 'system', content: 'project context '.repeat(300) },
+      { role: 'user', content: DIFF },
+    ],
+    tools: TOOLS,
+    tool_choice: 'auto',
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  const msg = body.choices[0].message;
+  assert.equal(body.choices[0].finish_reason, 'tool_calls');
+  assert.equal(msg.role, 'assistant');
+  assert.equal(msg.tool_calls.length, 1);
+  const call = msg.tool_calls[0];
+  assert.equal(call.type, 'function');
+  assert.equal(call.function.name, 'edit');
+  const args = JSON.parse(call.function.arguments);
+  assert.equal(args.path, 'src/app.js');
+  assert.equal(args.oldString, 'const a = 1;\nconst b = 2;');
+  assert.equal(args.newString, 'const a = 1;\nconst b = 3;');
+  // The response is tiny compared to the request context.
+  assert.ok(Number(res.headers.get('x-symbolic-out-tokens')) < Number(res.headers.get('x-symbolic-in-tokens')));
+});
+
+test('streaming emits OpenAI SSE tool_call chunks and [DONE]', async () => {
+  const res = await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    stream: true,
+    stream_options: { include_usage: true },
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  });
+  assert.match(res.headers.get('content-type'), /text\/event-stream/);
+  const raw = await res.text();
+  assert.match(raw, /data: \[DONE\]/);
+  const chunks = raw.split('\n')
+    .filter((l) => l.startsWith('data: {'))
+    .map((l) => JSON.parse(l.slice(6)));
+  assert.ok(chunks.some((c) => c.choices?.[0]?.delta?.tool_calls?.[0]?.function?.name === 'edit'));
+  assert.ok(chunks.some((c) => c.choices?.[0]?.finish_reason === 'tool_calls'));
+  assert.ok(chunks.some((c) => c.usage?.total_tokens > 0));
+  const argsParts = chunks.flatMap((c) => (c.choices?.[0]?.delta?.tool_calls || [])
+    .map((t) => t.function?.arguments || '')).join('');
+  assert.equal(JSON.parse(argsParts).path, 'src/app.js');
+});
+
+test('after tool results the loop terminates instead of re-emitting edits', async () => {
+  const res = await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [
+      { role: 'user', content: DIFF },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'edit', arguments: JSON.stringify({ path: 'src/app.js', oldString: 'x', newString: 'y' }) } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: 'File edited successfully.' },
+    ],
+    tools: TOOLS,
+  });
+  const body = await res.json();
+  assert.equal(body.choices[0].finish_reason, 'stop');
+  assert.equal(body.choices[0].message.tool_calls, undefined);
+  assert.match(body.choices[0].message.content, /Applied/);
+});
+
+test('no tools / echo model never emits tool_calls', async () => {
+  const noTools = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+  })).json();
+  assert.equal(noTools.choices[0].finish_reason, 'stop');
+  assert.match(noTools.choices[0].message.content, /\*\*\* Begin Patch/);
+  assert.equal(noTools.choices[0].message.tool_calls, undefined);
+
+  const echo = await (await post('/v1/chat/completions', {
+    model: 'symbolic-echo',
+    messages: [{ role: 'user', content: 'hello there' }],
+    tools: TOOLS,
+  })).json();
+  assert.equal(echo.choices[0].message.tool_calls, undefined);
+  assert.match(echo.choices[0].message.content, /hello there/);
+});
+
+test('simple natural-language request becomes a write tool call', async () => {
+  const body = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: 'create file src/notes.md with content: hello symbolic' }],
+    tools: TOOLS,
+  })).json();
+  const call = body.choices[0].message.tool_calls[0];
+  assert.equal(call.function.name, 'write');
+  assert.equal(JSON.parse(call.function.arguments).content, 'hello symbolic\n');
+});
+
+test('/parse debug endpoint exposes ops and planned tool calls', async () => {
+  const body = await (await post('/parse', { text: DIFF })).json();
+  assert.equal(body.format, 'unified');
+  assert.equal(body.ops.length, 1);
+  assert.equal(body.toolCalls[0].name, 'edit');
+});
+
+test('optional API key protects the endpoint', async () => {
+  const guarded = createAppServer({ log: false, port: 0, host: '127.0.0.1', apiKey: 'secret' });
+  await new Promise((resolve) => guarded.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${guarded.address().port}/v1/chat/completions`;
+  const denied = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ messages: [] }) });
+  assert.equal(denied.status, 401);
+  const allowed = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer secret' },
+    body: JSON.stringify({ model: 'symbolic-edit', messages: [{ role: 'user', content: 'ping' }], tools: TOOLS }),
+  });
+  assert.equal(allowed.status, 200);
+  await new Promise((resolve) => guarded.close(resolve));
+});

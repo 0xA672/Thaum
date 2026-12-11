@@ -1,0 +1,38 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "symbolic/symbolic-edit",
+  "providers": {
+    "symbolic": {
+      "name": "Symbolic (local, no model)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "symbolic-local"
+      },
+      "models": {
+        "symbolic-edit": {
+          "modelID": "symbolic-edit",
+          "name": "Symbolic Edit (tool calls)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"]
+          },
+          "limit": {
+            "context": 200000,
+            "output": 8192
+          }
+        },
+        "symbolic-echo": {
+          "modelID": "symbolic-echo",
+          "name": "Symbolic Echo (text only)",
+          "capabilities": {
+            "tools": false,
+            "input": ["text"],
+            "output": ["text"]
+          }
+        }
+      }
+    }
+  }
+}
