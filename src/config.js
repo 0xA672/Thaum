@@ -1,30 +1,166 @@
 // Zero-dependency runtime configuration.
 // Every knob is an env var so the service can be dropped into any harness host.
+// A `thaum.json` in the working directory (or SYMBOLIC_CONFIG) can override any
+// of them, so per-project settings do not have to be exported in a shell.
+import { readFileSync, existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 const env = process.env;
 
 function bool(value, fallback = false) {
-  if (value === undefined || value === '') return fallback;
+  if (value === undefined || value === null || value === '') return fallback;
   return /^(1|true|yes|on)$/i.test(String(value));
 }
 
+function num(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+/** Read a JSON config file, returning {} for a missing or malformed file. */
+export function loadConfigFile(file) {
+  if (!file) return {};
+  try {
+    if (!existsSync(file)) return {};
+    const raw = readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    if (env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] ignoring config file ${file}: ${err.message}`);
+    return {};
+  }
+}
+
+const CONFIG_FILE = env.SYMBOLIC_CONFIG || resolve(process.cwd(), 'thaum.json');
+const file = loadConfigFile(CONFIG_FILE);
+
+/** env wins over thaum.json, which wins over the built-in default. */
+function pick(key, fallback) {
+  if (env[key] !== undefined && env[key] !== '') return env[key];
+  const camel = key.replace(/^SYMBOLIC_/, '').toLowerCase().replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+  if (file[camel] !== undefined) return file[camel];
+  return fallback;
+}
+
+// SYMBOLIC_BLOCK_DANGEROUS_SHELL=0 is the legacy way to turn shell policy off.
+const SHELL_POLICY = !bool(pick('SYMBOLIC_BLOCK_DANGEROUS_SHELL', true), true)
+  ? 'off'
+  : String(pick('SYMBOLIC_SHELL_POLICY', 'balanced'));
+
 export const config = {
-  host: env.SYMBOLIC_HOST || '127.0.0.1',
-  port: Number(env.SYMBOLIC_PORT || 8787),
-  apiKey: env.SYMBOLIC_API_KEY || '',
-  modelId: env.SYMBOLIC_MODEL_ID || 'symbolic-edit',
-  maxBody: Number(env.SYMBOLIC_MAX_BODY || 4 * 1024 * 1024),
-  log: bool(env.SYMBOLIC_LOG, true),
-  // auto | patch | edit -> how to render file changes into tool calls
-  prefer: env.SYMBOLIC_PREFER || 'auto',
+  host: pick('SYMBOLIC_HOST', '127.0.0.1'),
+  port: num(pick('SYMBOLIC_PORT', 8787), 8787),
+  apiKey: String(pick('SYMBOLIC_API_KEY', '')),
+  modelId: pick('SYMBOLIC_MODEL_ID', 'symbolic-edit'),
+  maxBody: num(pick('SYMBOLIC_MAX_BODY', 4 * 1024 * 1024), 4 * 1024 * 1024),
+  log: bool(pick('SYMBOLIC_LOG', true), true),
+  logFormat: pick('SYMBOLIC_LOG_FORMAT', 'text'),
+  // auto | patch | edit | bash -> how to render file changes into tool calls
+  prefer: pick('SYMBOLIC_PREFER', 'auto'),
   // Some opencode builds require a read of a file before edit/write.
   // When enabled the service emits a read turn first, then the edits.
-  preflightRead: bool(env.SYMBOLIC_PREFLIGHT_READ, false),
-  defaultPath: env.SYMBOLIC_DEFAULT_PATH || '',
-  keepTrailingWs: bool(env.SYMBOLIC_KEEP_TRAILING_WS, false),
-  stats: bool(env.SYMBOLIC_STATS, true),
+  preflightRead: bool(pick('SYMBOLIC_PREFLIGHT_READ', false), false),
+  // After tool results, read the touched files back and confirm the patch landed.
+  verify: bool(pick('SYMBOLIC_VERIFY', false), false),
+  defaultPath: pick('SYMBOLIC_DEFAULT_PATH', ''),
+  // Repository root. When set, absolute paths inside it are rewritten to
+  // relative paths instead of being rejected.
+  root: pick('SYMBOLIC_ROOT', ''),
+  keepTrailingWs: bool(pick('SYMBOLIC_KEEP_TRAILING_WS', false), false),
+  stats: bool(pick('SYMBOLIC_STATS', true), true),
+  statsFile: pick('SYMBOLIC_STATS_FILE', ''),
+  cacheSize: num(pick('SYMBOLIC_CACHE_SIZE', 64), 64),
+  // Refuse (not just warn about) writes to sensitive paths.
+  blockSensitive: bool(pick('SYMBOLIC_BLOCK_SENSITIVE', false), false),
+  // Scan added lines for credential-shaped strings.
+  scanSecrets: bool(pick('SYMBOLIC_SCAN_SECRETS', true), true),
+  // Refuse (not just warn about) diffs that would add a credential.
+  blockSecrets: bool(pick('SYMBOLIC_BLOCK_SECRETS', false), false),
+  // Cap the number of tool calls in one response; extra work collapses into one patch.
+  maxCalls: num(pick('SYMBOLIC_MAX_CALLS', 0), 0),
+  // Allow python3-based shell fallbacks in addition to the Node driver.
+  shellFallback: bool(pick('SYMBOLIC_SHELL_FALLBACK', true), true),
+  // node | python3 -> preferred shell fallback driver.
+  shellDriver: pick('SYMBOLIC_SHELL_DRIVER', 'node'),
+  // Refuse shell commands that match a destructive pattern (legacy alias: 0 = off).
+  blockDangerousShell: bool(pick('SYMBOLIC_BLOCK_DANGEROUS_SHELL', true), true),
+  // strict | balanced | off -> how unknown effects are treated.
+  shellPolicy: SHELL_POLICY,
+  // Allow network-touching shell commands.
+  shellAllowNetwork: bool(pick('SYMBOLIC_SHELL_ALLOW_NETWORK', false), false),
+  // Allow shell commands that write files inside the root.
+  shellAllowWrites: bool(pick('SYMBOLIC_SHELL_ALLOW_WRITES', false), false),
+  // Allow shell commands that delete files inside the root.
+  shellAllowDeletes: bool(pick('SYMBOLIC_SHELL_ALLOW_DELETES', false), false),
+  // Runners whose scripts may be opaque (comma-separated executables).
+  shellOpaqueAllow: String(pick('SYMBOLIC_SHELL_OPAQUE_ALLOW', '')),
+  // Comma-separated command prefixes; when set, only these may run.
+  shellAllowlist: String(pick('SYMBOLIC_SHELL_ALLOWLIST', '')),
+  // Opt-in fuzzy (token-level) re-anchoring; always warns when used.
+  fuzzyReanchor: bool(pick('SYMBOLIC_REANCHOR_FUZZY', false), false),
+  // Where the applied-patch ring is persisted (defaults to .thaum/history.json).
+  historyFile: pick('SYMBOLIC_HISTORY_FILE', ''),
+  // Where the apply journal and backups live.
+  journalDir: pick('SYMBOLIC_JOURNAL_DIR', ''),
+  // Declarative per-project normalization rules.
+  rules: Array.isArray(file.rules) ? file.rules : [],
+  // Language profile: auto | off | js | py | go | rs | ...
+  lang: String(pick('SYMBOLIC_LANG', 'auto')),
+  // Extension -> profile overrides from thaum.json.
+  languages: file.languages && typeof file.languages === 'object' ? file.languages : {},
+  configFile: CONFIG_FILE,
 };
+
+const ENUMS = {
+  prefer: ['auto', 'patch', 'edit', 'bash'],
+  logFormat: ['text', 'json'],
+  shellDriver: ['node', 'python3'],
+  shellPolicy: ['strict', 'balanced', 'off'],
+};
+
+const KNOWN_KEYS = new Set([
+  'host', 'port', 'apiKey', 'modelId', 'maxBody', 'log', 'logFormat', 'prefer',
+  'preflightRead', 'verify', 'defaultPath', 'root', 'keepTrailingWs', 'stats',
+  'statsFile', 'cacheSize', 'blockSensitive', 'scanSecrets', 'blockSecrets',
+  'maxCalls', 'shellFallback', 'shellDriver', 'blockDangerousShell',
+  'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
+  'shellOpaqueAllow', 'shellAllowlist', 'fuzzyReanchor', 'historyFile',
+  'journalDir', 'rules', 'lang', 'languages',
+]);
+
+const QUIET = !bool(pick('SYMBOLIC_LOG', true), true);
+
+for (const key of Object.keys(file)) {
+  if (!KNOWN_KEYS.has(key) && !QUIET) {
+    console.warn(`[symbolic] ${CONFIG_FILE}: unknown key "${key}" ignored`);
+  }
+}
+for (const [key, allowed] of Object.entries(ENUMS)) {
+  if (!allowed.includes(config[key])) {
+    if (!QUIET) console.warn(`[symbolic] invalid ${key} "${config[key]}"; using "${allowed[0]}"`);
+    config[key] = allowed[0];
+  }
+}
 
 export const MODELS = [
   { id: 'symbolic-edit', name: 'Symbolic Edit (tool calls)' },
   { id: 'symbolic-echo', name: 'Symbolic Echo (text only)' },
+  { id: 'symbolic-review', name: 'Symbolic Review (deterministic diff lint)' },
 ];
+
+/** Per-request overrides carried on headers, folded over the ambient config. */
+export function mergeRequestConfig(base, headers = {}) {
+  const out = { ...base };
+  const prefer = headers['x-symbolic-prefer'];
+  if (prefer) out.prefer = String(prefer);
+  const preflight = headers['x-symbolic-preflight'];
+  if (preflight !== undefined) out.preflightRead = bool(preflight, out.preflightRead);
+  const verify = headers['x-symbolic-verify'];
+  if (verify !== undefined) out.verify = bool(verify, out.verify);
+  const root = headers['x-symbolic-root'];
+  if (root) out.root = String(root);
+  const lang = headers['x-symbolic-lang'];
+  if (lang) out.lang = String(lang);
+  return out;
+}

@@ -121,7 +121,90 @@ export function canonicalPatch(ops, notes = []) {
   return out.join('\n') + '\n';
 }
 
+/* ------------------------------ default schemas --------------------------- */
+
+/** Used by the CLI and MCP server when no harness schema is supplied. */
+export const DEFAULT_TOOLS = [
+  { type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: { path: {}, oldString: {}, newString: {}, replaceAll: {} }, required: ['path', 'oldString', 'newString'] } } },
+  { type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: {}, content: {} }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'patch', parameters: { type: 'object', properties: { patchText: {} }, required: ['patchText'] } } },
+  { type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: {} }, required: ['command'] } } },
+  { type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: {} }, required: ['path'] } } },
+];
+
+/* ------------------------------ unified output ---------------------------- */
+
+/** Render ops as a git-style unified diff that `git apply` accepts. */
+export function toUnified(ops, notes = []) {
+  const out = [];
+  for (const op of ops || []) {
+    if (op.kind === 'add') {
+      const lines = String(op.content ?? '').replace(/\n$/, '').split('\n');
+      out.push('--- /dev/null', `+++ b/${op.path}`, `@@ -0,0 +1,${lines.length} @@`);
+      for (const l of lines) out.push(`+${l}`);
+      continue;
+    }
+    if (op.kind === 'delete') {
+      if (op.content == null) {
+        notes.push(`delete of ${op.path} has no content; cannot render a unified deletion`);
+        continue;
+      }
+      const lines = String(op.content).replace(/\n$/, '').split('\n');
+      out.push(`--- a/${op.path}`, '+++ /dev/null', `@@ -1,${lines.length} +0,0 @@`);
+      for (const l of lines) out.push(`-${l}`);
+      continue;
+    }
+    if (op.kind === 'move') {
+      out.push(`diff --git a/${op.from || op.path} b/${op.to}`, `rename from ${op.from || op.path}`, `rename to ${op.to}`);
+      continue;
+    }
+    if (op.kind === 'write') {
+      notes.push(`whole-file write to ${op.path} cannot be expressed as a unified diff without the previous contents`);
+      continue;
+    }
+    if (op.kind === 'update') {
+      out.push(`--- a/${op.path}`, `+++ b/${op.path}`);
+      let oldLine = 1;
+      let newLine = 1;
+      for (const h of op.hunks || []) {
+        const oldCount = h.changes.filter((c) => c.type !== 'add').length;
+        const newCount = h.changes.filter((c) => c.type !== 'del').length;
+        const startOld = h.startOld ?? oldLine;
+        const startNew = h.startNew ?? newLine;
+        out.push(`@@ -${startOld},${oldCount} +${startNew},${newCount} @@`);
+        for (const c of h.changes) {
+          out.push(`${c.type === 'add' ? '+' : c.type === 'del' ? '-' : ' '}${c.text}`);
+        }
+        oldLine = startOld + oldCount;
+        newLine = startNew + newCount;
+      }
+    }
+  }
+  return out.length ? `${out.join('\n')}\n` : '';
+}
+
 /* ------------------------- shell fallbacks (safe) -------------------------- */
+
+// Node is guaranteed (this service runs on it), python3 is not, so `node -e` is
+// the default driver for the scripted fallbacks. Both drivers take the same
+// base64 JSON payload and never interpolate paths or content into the command.
+const NODE_DRIVER = `
+const fs = require('fs'), path = require('path');
+const d = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
+const p = d.p;
+const mk = () => fs.mkdirSync(path.dirname(p) || '.', { recursive: true });
+if (d.op === 'delete') { try { fs.rmSync(p, { force: true }); } catch (e) {} process.exit(0); }
+if (d.op === 'move') { fs.mkdirSync(path.dirname(d.to) || '.', { recursive: true }); fs.renameSync(p, d.to); process.exit(0); }
+let s = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+let out;
+if (d.op === 'write') out = d.content;
+else if (d.op === 'insert') { const lines = s ? s.split('\\n') : []; const i = Math.max(0, Number(d.line || 1) - 1); lines.splice(i, 0, ...d.lines); out = lines.join('\\n'); }
+else if (d.op === 'replace') out = s.split(d.old).join(d.new);
+else process.exit(2);
+mk();
+fs.writeFileSync(p, out, 'utf8');
+`;
+const NODE_B64 = Buffer.from(NODE_DRIVER).toString('base64');
 
 const PY_DRIVER = `
 import base64, json, sys, os
@@ -151,11 +234,20 @@ else:
 os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
 open(p, 'w', encoding='utf-8').write(out)
 `;
-const DRIVER_B64 = Buffer.from(PY_DRIVER).toString('base64');
+const PY_B64 = Buffer.from(PY_DRIVER).toString('base64');
+
+function nodeCall(payload) {
+  const b64 = Buffer.from(JSON.stringify(payload)).toString('base64');
+  return `node -e "eval(Buffer.from('${NODE_B64}','base64').toString('utf8'))" '${b64}'`;
+}
 
 function pyCall(payload) {
   const b64 = Buffer.from(JSON.stringify(payload)).toString('base64');
-  return `python3 -c "import base64;exec(base64.b64decode('${DRIVER_B64}').decode())" '${b64}'`;
+  return `python3 -c "import base64;exec(base64.b64decode('${PY_B64}').decode())" '${b64}'`;
+}
+
+function scriptCall(payload, driver = 'node') {
+  return driver === 'python3' ? pyCall(payload) : nodeCall(payload);
 }
 
 function q(p) {
@@ -164,13 +256,26 @@ function q(p) {
 
 const rmCommand = (p) => `rm -f -- ${q(p)}`;
 const mvCommand = (a, b) => `mkdir -p -- ${q(b.split('/').slice(0, -1).join('/') || '.')} && mv -- ${q(a)} ${q(b)}`;
-const writeBash = (p, content) => pyCall({ op: 'write', p, content });
-const replaceBash = (p, old, nw) => pyCall({ op: 'replace', p, old, new: nw });
-const insertBash = (p, line, lines) => pyCall({ op: 'insert', p, line, lines });
+const writeBash = (p, content, driver) => scriptCall({ op: 'write', p, content }, driver);
+const replaceBash = (p, old, nw, driver) => scriptCall({ op: 'replace', p, old, new: nw }, driver);
+const insertBash = (p, line, lines, driver) => scriptCall({ op: 'insert', p, line, lines }, driver);
 const addedLines = (h) => h.changes.filter((c) => c.type === 'add').map((c) => c.text);
 
 function needsPatch(ops) {
   return ops.some((o) => o.kind === 'delete' || o.kind === 'move' || (o.kind === 'update' && o.hunks.some((h) => !hunkOld(h)))) || ops.length > 3;
+}
+
+/** Cheap, dependency-free classification of a harness tool name. */
+export function classifyToolName(name) {
+  const n = String(name || '').toLowerCase();
+  if (/patch|apply/.test(n)) return 'patch';
+  if (/edit|replace|str_replace|search_replace/.test(n)) return 'edit';
+  if (/write|create|save/.test(n)) return 'write';
+  if (/read|view|cat|show|open/.test(n)) return 'read';
+  if (/bash|shell|exec|run|terminal|command/.test(n)) return 'bash';
+  if (/grep|search|rg/.test(n)) return 'grep';
+  if (/glob|list|find/.test(n)) return 'glob';
+  return 'other';
 }
 
 /**
@@ -185,7 +290,12 @@ export function planCalls(ops, tools = [], opts = {}) {
   const bashT = pickTool(index, 'bash');
 
   const prefer = opts.prefer || 'auto';
-  const strategy = patchT && prefer !== 'edit' && (prefer === 'patch' || needsPatch(ops)) ? 'patch' : 'per-op';
+  const force = ['patch', 'edit', 'write', 'bash'].includes(opts.force) ? opts.force : null;
+  const driver = opts.shellDriver || 'node';
+  const scripting = opts.shellFallback !== false;
+  let strategy = !force && patchT && prefer !== 'edit' && (prefer === 'patch' || needsPatch(ops))
+    ? 'patch'
+    : (force || 'per-op');
   const calls = [];
 
   const add = (tool, values, prefix) => {
@@ -197,9 +307,10 @@ export function planCalls(ops, tools = [], opts = {}) {
 
   const emitOne = (op) => {
     if (op.kind === 'add' || op.kind === 'write') {
+      if (force === 'bash' && scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
       if (writeT && add(writeT, { path: op.path, content: op.content })) return;
       if (patchT && add(patchT, { patchText: canonicalPatch([{ ...op, kind: 'add' }], notes) })) return;
-      if (bashT && add(bashT, { command: writeBash(op.path, op.content) })) return;
+      if (scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
       notes.push(`cannot apply ${op.kind} on ${op.path}: no write/patch/bash tool`);
       return;
     }
@@ -208,16 +319,23 @@ export function planCalls(ops, tools = [], opts = {}) {
         const old = hunkOld(h);
         const nw = hunkNew(h);
         if (old === nw) continue;
+        const editValues = { path: op.path, oldString: old, newString: nw };
+        if (op.replaceAll === true || h.replaceAll === true) editValues.replaceAll = true;
+
         if (old.length) {
-          if (editT && add(editT, { path: op.path, oldString: old, newString: nw })) continue;
+          if (force === 'bash' && scripting && bashT
+            && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
+          if (force === 'patch' && patchT
+            && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
+          if (editT && (force === 'edit' || !force) && add(editT, editValues)) continue;
           if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
-          if (bashT && add(bashT, { command: replaceBash(op.path, old, nw) })) continue;
+          if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
           notes.push(`cannot edit ${op.path}: no edit/patch/bash tool`);
           continue;
         }
         // Pure insertion with zero context: edit(oldString) cannot express it.
         if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
-        if (bashT && add(bashT, { command: insertBash(op.path, h.startNew || 1, addedLines(h)) })) {
+        if (scripting && bashT && add(bashT, { command: insertBash(op.path, h.startNew || 1, addedLines(h), driver) })) {
           notes.push(`insertion in ${op.path} used a line-number shell fallback (no context in diff)`);
           continue;
         }
@@ -226,6 +344,7 @@ export function planCalls(ops, tools = [], opts = {}) {
       return;
     }
     if (op.kind === 'delete') {
+      if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) })) return;
       if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
       if (bashT && add(bashT, { command: rmCommand(op.path) })) return;
       if (writeT && add(writeT, { path: op.path, content: '' })) {
@@ -236,6 +355,7 @@ export function planCalls(ops, tools = [], opts = {}) {
       return;
     }
     if (op.kind === 'move') {
+      if (force === 'bash' && bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
       if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
       if (bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
       notes.push(`cannot move ${op.from || op.path}: no patch/bash tool`);
@@ -250,10 +370,28 @@ export function planCalls(ops, tools = [], opts = {}) {
     for (const op of ops) emitOne(op);
   }
 
-  return { calls, notes, strategy };
+  // Cap the call count: extra per-file edits collapse into one patch call.
+  if (opts.maxCalls > 0 && calls.length > opts.maxCalls && patchT) {
+    const patchOps = ops.filter((o) => o.kind !== 'write');
+    const args = patchOps.length ? buildArgs(patchT, { patchText: canonicalPatch(patchOps, notes) }, notes) : null;
+    if (args) {
+      calls.length = 0;
+      calls.push({ id: makeId('call'), name: patchT.name, args });
+      strategy = 'patch';
+      notes.push(`collapsed the patch into one call because SYMBOLIC_MAX_CALLS=${opts.maxCalls}`);
+    }
+  }
+
+  // Anchor certificates travel with the plan so a caller can check that every
+  // emitted edit rests on an unambiguous anchor.
+  const receipts = (ops || []).flatMap((op) => (op.hunks || [])
+    .filter((h) => h.receipt)
+    .map((h) => ({ path: op.path, ...h.receipt })));
+
+  return { calls, notes, strategy, receipts };
 }
 
-export function buildReadCalls(paths, tools = [], notes = []) {
+export function buildReadCalls(paths, tools = [], notes = [], prefix = 'sym_read') {
   const index = indexTools(tools);
   const readT = pickTool(index, 'read');
   if (!readT) {
@@ -262,7 +400,7 @@ export function buildReadCalls(paths, tools = [], notes = []) {
   }
   return paths.map((p) => {
     const args = buildArgs(readT, { path: p }, notes);
-    return args ? { id: makeId('sym_read'), name: readT.name, args } : null;
+    return args ? { id: makeId(prefix), name: readT.name, args } : null;
   }).filter(Boolean);
 }
 

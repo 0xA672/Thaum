@@ -1,12 +1,14 @@
 # Thaum
 
-A deterministic, **zero-model** OpenAI-compatible endpoint for AI-coding harnesses.
-It accepts a diff (or a short imperative command) inside an ordinary chat message
-and answers with **harness tool calls** — exactly the shape a real LLM would emit —
-instead of generated prose. The harness executes those calls.
+A deterministic, **zero-model** endpoint for AI-coding harnesses. It accepts a
+diff (or a short imperative command) inside an ordinary chat message and answers
+with **harness tool calls** — exactly the shape a real LLM would emit — instead
+of generated prose. The harness executes those calls.
 
-Built for `opencode v2` (`@opencode/ai/providers/openai-compatible`), but the tool
-layer adapts to whatever tools the harness actually sends in the request.
+Built for `opencode v2` (`@opencode/ai/providers/openai-compatible`), and also
+speaks the OpenAI **Responses** API (`/v1/responses`, used by Codex CLI and newer
+SDKs), the Anthropic **Messages** API (`/v1/messages`), and **MCP** over stdio.
+The tool layer adapts to whatever tools the harness actually sends.
 
 ---
 
@@ -26,22 +28,58 @@ tokens even when the harness context is tens of thousands of tokens.
 It is "symbolic" in the strict sense: rule-based parsing, deterministic output,
 no neural component. Ask it to *explain* code and it will tell you it doesn't.
 
+### The covenant
+
+Every response is a claim about bytes, not a sample: **deterministic** (the same
+input yields the same output), **explainable** (normalization emits a derivation,
+anchoring emits a certificate), **checkable** (`git apply --check` conformance,
+exact content hashes, a tamper-evident journal), and **reversible** (`reverse`,
+`undo`, `recover`). Where a claim cannot be proved, the service says so — `stale`,
+`unique: false`, `unknown` — instead of guessing.
+
+What it adds beyond a plain patch translator:
+
+- **content anchoring** — hunks are validated against the file text already in
+  the harness's `read` tool results, and drifted edits are rebuilt from real bytes;
+- **repair turns** — a failed edit triggers a read, a re-anchor, and one corrected
+  edit instead of a terminal bail-out;
+- **optional verification** — after applying, read the files back and confirm the
+  new text actually landed;
+- **safe application** — `add` never clobbers, EOL/BOM are preserved, symlink
+  escapes are refused, writes are atomic and journaled, and re-sent diffs are
+  detected as already applied instead of failing;
+- **durable undo** — a bounded ring of confirmed patches, `.thaum/journal.jsonl`
+  backups, `thaum undo` and `thaum recover`;
+- **content-level safety** — sensitive paths, credential-shaped added lines, and
+  effect-based shell policy (`shell-effects`) instead of a regex denylist;
+- **a deterministic review mode** — `symbolic-review` lints the diff without
+  inventing anything;
+- **language profiles as data** — comment/string/bracket facts per language, so
+  the review lint and token-level re-anchoring stop guessing;
+- **local metrics and a learn loop** — verdicts become quantized, hash-chained
+  counts; `thaum learn` proposes config changes that a human signs;
+- **a CLI and an MCP server** that reuse the same core.
+
 ---
 
 ## Quick start
 
 ```bash
 cd Thaum
-node src/server.js
-# listening on http://127.0.0.1:8787/v1 (model: symbolic-edit)
+npm install         # shell-effects (MIT) + its unbash parser
+node src/cli.js serve
+# [symbolic] Thaum 1.3.0 listening on http://127.0.0.1:8787/v1
 
 curl http://127.0.0.1:8787/health
-npm test          # 37 tests, no install needed
-npm run demo      # offline parse + token accounting demo
+npm test            # 164 node:test tests
+npm run demo        # offline parse + token accounting demo
 bash examples/requests.sh
 ```
 
-Zero dependencies, Node.js >= 18. Nothing is installed, nothing is downloaded.
+Node.js >= 18. One runtime dependency:
+[`shell-effects`](https://www.npmjs.com/package/shell-effects), which statically
+reports the files a shell command reads, writes and deletes. It parses; it never
+executes anything.
 
 ---
 
@@ -85,14 +123,47 @@ Older opencode releases used `provider` / `npm` / `options.baseURL` /
 for those.
 
 `settings.apiKey` can be any non-empty string. To actually enforce it, start the
-service with the same value in its environment:
+service with the same value in its environment (comparison is timing-safe):
 
 ```bash
-SYMBOLIC_API_KEY=symbolic-local node src/server.js
+SYMBOLIC_API_KEY=symbolic-local node src/cli.js serve
 ```
 
 Unauthenticated requests then get `401`. Without that variable the service
 accepts any credential (it binds to localhost by default).
+
+### Codex CLI / OpenAI Responses clients
+
+```bash
+# point the client at the same origin; Thaum handles POST /v1/responses
+codex --oss --local-provider thaum --model symbolic-edit
+```
+
+`input` strings, message items, `function_call` items and
+`function_call_output` items are all understood, and the reply is returned as
+`function_call` output items. Streaming emits the named
+`response.created` / `response.output_item.*` / `response.completed` events.
+
+### Anthropic-style clients
+
+`POST /v1/messages` accepts `system`, `tool_use` / `tool_result` content blocks
+and `input_schema` tools, and answers with `tool_use` content and
+`stop_reason: "tool_use"`. Streaming emits `message_start` … `message_stop`.
+
+### MCP
+
+```bash
+node src/mcp.js      # newline-delimited JSON-RPC 2.0 on stdio
+```
+
+Exposes `apply_diff`, `normalize_diff`, `review_diff`, `verify_diff`, `undo` and
+`explain`, each carrying MCP annotations (`readOnlyHint` / `destructiveHint`) so
+clients can auto-approve the read-only ones. `apply_diff` returns the planned tool
+calls and the canonical patch; pass `write: true` (plus `root`, and optionally
+`dryRun` / `force`) to apply it, in which case it is reviewed first and a failing
+review comes back as `isError`. The process exits when stdin closes, so
+`npx thaum-mcp` does not hang in a pipeline. This works from Claude Desktop,
+opencode, or any other MCP client.
 
 ---
 
@@ -100,12 +171,23 @@ accepts any credential (it binds to localhost by default).
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/v1/chat/completions` (also `/chat/completions`) | main LLM-shaped endpoint |
-| `POST` | `/parse` (also `/v1/parse`) | debug: `{text, tools?}` → normalized text, ops, planned tool calls, warnings |
+| `POST` | `/v1/chat/completions` (also `/chat/completions`) | main chat-shaped endpoint |
+| `POST` | `/v1/responses` (also `/responses`) | OpenAI Responses API dialect |
+| `POST` | `/v1/messages` (also `/messages`) | Anthropic Messages dialect |
+| `POST` | `/parse` (also `/v1/parse`) | debug: `{text, tools?, explain?}` → normalized text, ops, planned calls, warnings, decisions |
+| `POST` | `/reverse` (also `/v1/reverse`) | compute the reverse patch for `{text}` or `{ops}` |
+| `POST` | `/review` (also `/v1/review`) | deterministic lint of `{text}` or `{ops}` |
+| `POST` | `/undo` (also `/v1/undo`) | reverse of the last confirmed patch |
 | `GET` | `/v1/models`, `/models` | OpenAI model list |
-| `GET` | `/health` | liveness |
-| `GET` | `/stats` | cumulative request / token / format counters |
+| `GET` | `/v1/models/{id}` | one model, or `404` |
+| `GET` | `/health` | liveness + version |
+| `GET` | `/healthz`, `/readyz` | liveness / readiness probes |
+| `GET` | `/stats` | cumulative counters (persisted when `SYMBOLIC_STATS_FILE` is set) |
+| `GET` | `/metrics` | Prometheus text exposition |
 | `GET` | `/` | service info |
+
+`POST` bodies must be `application/json` (or `+json`); anything else gets `415`.
+Malformed JSON gets `400` in OpenAI error shape, with `error.param: null`.
 
 ### Response shape
 
@@ -116,20 +198,30 @@ Non-streaming:
   "id": "chatcmpl-...",
   "object": "chat.completion",
   "model": "symbolic-edit",
+  "service_tier": "default",
   "choices": [{
     "index": 0,
     "message": {
       "role": "assistant",
       "content": null,
+      "refusal": null,
+      "annotations": [],
       "tool_calls": [{
         "id": "call_...",
         "type": "function",
         "function": { "name": "edit", "arguments": "{\"path\":...}" }
       }]
     },
+    "logprobs": null,
     "finish_reason": "tool_calls"
   }],
-  "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }
+  "usage": {
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "total_tokens": 0,
+    "prompt_tokens_details": { "cached_tokens": 0 },
+    "completion_tokens_details": { "reasoning_tokens": 0 }
+  }
 }
 ```
 
@@ -138,11 +230,16 @@ frames carrying `delta.tool_calls` (name first, then incremental JSON
 `arguments`), a `finish_reason: "tool_calls"` frame, an optional `usage` frame
 when `stream_options.include_usage` is set, and `data: [DONE]`.
 
-When the harness sends tool results back, the service replies with a short
-terminal text and `finish_reason: "stop"` — the agentic loop terminates instead
-of re-applying the same diff forever. Requests with `tool_choice: "none"`, no
-`tools`, or the `symbolic-echo` model never emit tool calls (that also covers
-opencode's title/summary side requests).
+When the harness sends tool results for the current turn, the service replies
+with a short terminal text and `finish_reason: "stop"` — the agentic loop
+terminates instead of re-applying the same diff forever. The terminal text is
+honest: `Applied N change(s).` only when N mutating calls actually succeeded,
+`No changes were applied by this service.` when none did, and a classified
+failure message otherwise. Any warnings are echoed into that text (and into the
+`X-Symbolic-*` headers) so a human sees them in the TUI.
+
+Requests with `tool_choice: "none"`, no `tools`, or the `symbolic-echo` model
+never emit tool calls (that also covers opencode's title/summary side requests).
 
 ---
 
@@ -159,7 +256,9 @@ opencode's title/summary side requests).
 
 Also handled: `/dev/null` add/delete, `new file mode`, `deleted file mode`,
 `rename from/to`, `Index:`, `\ No newline at end of file`, quoted paths,
-`a/` `b/` prefixes, timestamps after a tab in `---` lines, and multiple hunks.
+`a/` `b/` prefixes, timestamps after a tab in `---` lines, mode changes (recorded
+and surfaced by the reviewer), and multiple hunks. Exactly adjacent hunks are
+merged into a single `edit` call.
 
 ### Messy whitespace
 
@@ -175,6 +274,23 @@ Chat/email pastes are noisy. The normalizer removes:
 Leading indentation **inside** added/removed/context lines is preserved verbatim.
 Set `SYMBOLIC_KEEP_TRAILING_WS=1` for byte-exact trailing whitespace.
 
+Normalization is a small term-rewriting system (`src/rewrite.js`): each pass is a
+rule with a name, a priority, an optional precondition and a provenance note.
+Rules run to a fixed point, and `stats.rewrites` records the derivation
+(`strip-quote-gutter`, `trim-body-whitespace`, …), so `--explain` shows what
+happened. Projects can add rules as data in `thaum.json`:
+
+```json
+{ "rules": [{ "name": "slack-house-style", "match": "^-  ", "replace": "- ", "priority": 200 }] }
+```
+
+Normalization is honest about what it changed: it reports the 1-based line
+numbers where trailing whitespace was removed, distinguishes a
+"whitespace-only" no-op from an "empty" one, and NFC-normalizes paths (so a
+decomposed-accent path cannot silently target a different file on macOS) and
+warns about case-colliding paths in one patch. It is also idempotent:
+`normalize(normalize(x)) === normalize(x)`, enforced by tests over a messy corpus.
+
 Unrecognized prose around the diff ("Sure, here is the patch:") is ignored.
 
 ---
@@ -187,16 +303,59 @@ Unrecognized prose around the diff ("Sure, here is the patch:") is ignored.
 | `delete file src/x.js` | `patch` delete / `bash rm` |
 | `rename src/a.js to src/b.js` | `patch` move / `bash mv` |
 | `replace "old" with "new" in src/x.js` | `edit` |
+| `replace all "old" with "new" in src/x.js` | `edit(..., replaceAll: true)` |
 | `read src/app.js` | `read` |
 | `run npm test` / `git status` | `bash` |
 | `list src/**/*.ts` / `grep for TODO` | `glob` / `grep` |
 | `ping`, `help` | short text reply |
+| `undo` | inverse of the last confirmed patch (persisted when `historyFile` is set) |
 | `explain this code`, `why …?` | honest "I'm not a reasoning model" text |
 | `read /tmp/p.diff and apply the patch from the output` | waits for the tool result, then applies the diff it contains |
+| `apply` / `go ahead` with the diff in an earlier turn | finds it (user message or assistant fenced block) and applies it |
 
 Anything ambiguous gets a compact clarification — never invented code.
 
 ---
+
+## Content anchoring
+
+The harness's `read` tool results already contain the current file text, so hunks
+are checked against real bytes instead of applied blind:
+
+| Tier | Meaning | Behaviour |
+| --- | --- | --- |
+| exact, once | the edit will land | sent unchanged |
+| loose / collapsed, once | whitespace or indentation drifted | `oldString`/`newString` rebuilt from the file's bytes (read results with `12: text` or `12\ttext` gutters are unwrapped) |
+| unified, once | tokens match, formatting differs | rebuilt from the file's bytes using the token lexer; string literals stay rigid |
+| fuzzy, once | only non-whitespace characters match (`SYMBOLIC_REANCHOR_FUZZY=1`) | rebuilt from the file, always warns |
+| none, `newString` present | already applied | the hunk is skipped, so re-sending a diff is safe |
+| none | the diff is stale | a `stale hunk` warning; the edit is still sent so the harness can decide |
+| more than once | ambiguous | context is grown from the file until the anchor is unique; if it cannot be, the original edit is kept and a warning is emitted |
+
+A read result that looks truncated (`... [truncated]`, `(N more lines)`) is never
+used as an anchor. Re-anchoring never guesses content: added lines are re-indented
+relative to the removed/context line they replace, and every other byte comes
+from the file. `*** End of File` hunks with no context become an anchored append
+on the file's last line.
+
+If an edit still fails and the harness exposes a `read` tool, the service emits a
+repair read (`sym_repair_read_*`), then exactly one corrected edit
+(`sym_repair_*`). Permission and missing-file failures are not "repaired" — they
+are reported with a distinct message. A failure followed by a successful edit on
+the same path counts as resolved.
+
+`SYMBOLIC_VERIFY=1` adds a verify turn: the service reads the touched paths
+(`sym_verify_read_*`) and checks exactly — `newString` present exactly once and
+the old region gone — then either replies `Verified N change(s).` or emits one
+corrective edit (`sym_fix_*`).
+
+---
+
+Every anchored hunk carries a certificate: `{tier, pad, anchorSha, unique}`.
+`pad` is how many context lines were added before the anchor became unique, and
+`anchorSha` is a digest of the exact anchor bytes. Certificates are returned on
+the response (`X-Symbolic-Receipts` counts them; `/parse` returns the list), so a
+caller can check that no edit rests on an ambiguous or stale anchor.
 
 ## How tool calls are chosen
 
@@ -221,10 +380,16 @@ Strategy:
 - new files / whole files → `write`;
 - deletes, moves, multi-file patches and context-free insertions → a single
   canonical `*** Begin Patch` call **if** the harness exposes a `patch` tool;
-  otherwise `bash` fallbacks (`rm`, `mv`, or a base64-encoded Python script for
+  otherwise `bash` fallbacks (`rm`, `mv`, or a base64-encoded script for
   insertion at a hunk line number);
 - a pure insertion with no context and no `patch`/`bash` tool produces a warning
   instead of a broken edit — add context lines to the diff.
+
+Shell fallbacks default to a **Node** driver (`node -e`), since Node is
+guaranteed to be present; `SYMBOLIC_SHELL_DRIVER=python3` switches to the Python
+driver, and `SYMBOLIC_SHELL_FALLBACK=0` disables scripted fallbacks entirely.
+Neither driver interpolates paths or content into the command string: the
+payload is base64 JSON, and plain `rm`/`mv` paths are single-quote escaped.
 
 opencode exposes `patch` only for supported GPT models; custom models receive
 `edit` and `write`. Both paths are covered.
@@ -234,28 +399,203 @@ If your opencode build requires a file to be read before it can be edited, set
 actual edits on turn two, then terminates. That is an extra round trip, so it is
 off by default.
 
+### Request-level knobs
+
+| Knob | Effect |
+| --- | --- |
+| `tool_choice: {type:"function", function:{name}}` | forces that strategy (`edit`, `patch`, `write`, `bash`) |
+| `parallel_tool_calls: false` | one mutation per turn; the rest are emitted on later turns |
+| `SYMBOLIC_MAX_CALLS=N` | collapses the patch into one `patch` call when N is exceeded |
+| `X-Symbolic-Prefer` / `X-Symbolic-Preflight` / `X-Symbolic-Verify` / `X-Symbolic-Root` | per-request overrides of the corresponding settings |
+| `SYMBOLIC_ROOT=/repo` | absolute paths inside the root are rewritten to relative paths instead of being rejected |
+
 ---
 
+## Review mode
+
+`symbolic-review` (also `POST /review`, `thaum review`) returns a deterministic
+lint of the diff, never prose:
+
+- context-free hunks (they need the `patch` tool or the bash fallback),
+- oversized `oldString` (over 8000 chars / 120 lines),
+- whitespace-only changes,
+- CRLF bytes and missing EOF newline,
+- mode changes,
+- overlapping hunks that touch the same region,
+- unbalanced brackets or an odd quote count in added lines (a truncated paste),
+- many-file patches.
+
+`thaum apply` refuses to write when the review reports errors unless `--force`
+is passed.
+
+---
+
+## CLI
+
+```bash
+thaum serve [--port 8787] [--host 127.0.0.1]
+thaum apply patch.diff [--root .] [--dry-run] [--print-diff]
+                       [--prefer patch|edit|bash] [--json] [--force]
+thaum reverse patch.diff [--json]
+thaum undo [--apply] [--root .] [--json]
+thaum recover [--root .]
+thaum normalize messy.txt [--explain]
+thaum parse patch.diff [--explain] [--json]
+thaum review patch.diff [--json]
+thaum audit [--root .] [--json]
+thaum stats [--json]
+thaum learn [--dry-run|--accept N]
+thaum feedback ok|bad
+thaum init
+thaum --print-config
+thaum --version
+```
+
+`apply` parses, reviews, plans, and writes the changes under `--root` (it refuses
+paths that escape the root). `add` refuses to overwrite an existing file unless
+`--force`; `write` always overwrites; `move` refuses an existing target. The
+dominant EOL and any BOM are preserved, binary files are refused, and every write
+goes through a temp file plus rename with a backup and a journal row under
+`.thaum/`. `--print-diff` renders the parsed ops as a `git apply`-able unified
+diff instead of writing.
+
+`reverse` computes the inverse patch — add ↔ delete, move swap, and every hunk's
+added/removed lines and line ranges swapped — so the reverse diff no longer has
+to be written by hand. Whole-file deletes and writes cannot be reversed from the
+diff alone; that is reported instead of guessed.
+
+`undo` inverts the last *confirmed* patch (`--apply` writes it); `recover`
+restores the most recent journal transaction, which is what makes a crashed or
+partial apply recoverable. The journal is a hash chain (`prev` + entry → `hash`),
+and `thaum audit` walks both the journal and the metrics ledger and reports the
+first broken link. Set `historyFile`
+(or `SYMBOLIC_HISTORY_FILE`) to keep the confirmed ring across processes, and run
+`thaum init` to scaffold it along with a `.thaum/` gitignore entry.
+
+---
+
+## Language profiles
+
+`src/lang-profile.js` is a table, not a parser collection: per language it lists
+comment delimiters, string delimiters (multiline / interpolation / escape /
+doubled-quote rules), bracket pairs and whether indentation is significant.
+Nothing is inferred semantically, and no grammar dependency is added.
+
+Detection is extension → shebang → marker (`<?php`, `package main`,
+`<!doctype html`), with explicit overrides:
+
+- `SYMBOLIC_LANG=auto|off|js|py|go|rs|…` (env);
+- `thaum.json` `languages: {".foo": "rs"}` for exotic extensions;
+- `X-Symbolic-Lang` per request.
+
+Two places consume it:
+
+- **review lint** — the truncated-paste detector now scans brackets outside
+  strings and comments, so a JS regex literal (`/[a{]/`), a template literal, a
+  Rust lifetime (`'a`), a Python docstring or a Go raw string no longer raises a
+  false `unbalanced-brackets` / `unbalanced-quotes` warning;
+- **unified anchoring** — tokenization uses the profile, so comments and strings
+  are single tokens and a regex is never split across punctuation.
+
+The tables are lexical, not semantic: heredocs, Rust raw-string hash levels and
+JSX tags are approximated, and `<` / `>` are never treated as brackets. Style
+inference, symbol tables and an opt-in `node --check` / `py_compile` gate are
+future work, not shipped.
+
+## Measuring our own verdicts
+
+Every response already carries a verdict: which anchoring tier fired, whether it
+was stale, which dialect and language spoke, which rewrite rules ran.
+`src/metrics.js` keeps those as counts and quantized tags — a fixed vocabulary,
+no paths, no file contents, durations in fixed histograms — and flushes them to
+`.thaum/metrics.jsonl` as a hash chain (the same `prev` + entry → `hash` scheme
+as the apply journal). `thaum audit` verifies both; `thaum stats` reads them;
+`GET /metrics` exposes Prometheus counters and `GET /stats` includes the summary.
+
+Feedback is explicit and local: `POST /feedback` (or an `X-Symbolic-Feedback:
+ok|bad` header) tags the last response, and `thaum feedback ok|bad` does the same
+from a shell. Nothing is sent anywhere.
+
+`thaum learn` turns the counts into deterministic proposals:
+
+```
+$ thaum learn
+learn: 2 proposal(s) from 14 ledger row(s)
+  1. set-config preflightRead=true  evidence: 4
+     ...
+  2. set-config verify=true  evidence: 3
+     ...
+$ thaum learn --accept 2   # writes verify:true into thaum.json
+```
+
+Only `set-config` proposals are auto-applicable, and only with `--accept`; the
+loop is measure → propose → sign → data → behaviour, never measure → guess.
+
 ## Configuration
+
+Every knob is an environment variable. A `thaum.json` in the working directory
+(or the file named by `SYMBOLIC_CONFIG`) can set the same keys in camelCase; env
+wins over the file, the file wins over the built-in default.
+
+```json
+{
+  "prefer": "edit",
+  "preflightRead": true,
+  "verify": true,
+  "root": ".",
+  "blockSensitive": true,
+  "lang": "auto",
+  "languages": { ".foo": "rs" },
+  "rules": [{ "name": "slack-house-style", "match": "^-  ", "replace": "- " }]
+}
+```
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SYMBOLIC_HOST` | `127.0.0.1` | bind address |
 | `SYMBOLIC_PORT` | `8787` | bind port |
-| `SYMBOLIC_API_KEY` | *(empty)* | when set, require matching `Bearer` / `X-API-Key` |
+| `SYMBOLIC_API_KEY` | *(empty)* | when set, require a matching `Bearer` / `X-API-Key` (timing-safe compare) |
 | `SYMBOLIC_MODEL_ID` | `symbolic-edit` | default model name |
-| `SYMBOLIC_PREFER` | `auto` | `auto` \| `patch` \| `edit` rendering strategy |
+| `SYMBOLIC_PREFER` | `auto` | `auto` \| `patch` \| `edit` \| `bash` rendering strategy |
 | `SYMBOLIC_PREFLIGHT_READ` | `0` | two-turn read-then-edit mode |
+| `SYMBOLIC_VERIFY` | `0` | read back and verify after applying |
 | `SYMBOLIC_DEFAULT_PATH` | *(empty)* | fallback path for diffs with no filename |
+| `SYMBOLIC_ROOT` | *(empty)* | repository root for absolute-path containment |
 | `SYMBOLIC_KEEP_TRAILING_WS` | `0` | preserve byte-exact trailing whitespace |
+| `SYMBOLIC_BLOCK_SENSITIVE` | `0` | refuse edits to sensitive paths instead of warning |
+| `SYMBOLIC_SCAN_SECRETS` | `1` | scan added lines for credential shapes |
+| `SYMBOLIC_BLOCK_SECRETS` | `0` | refuse diffs that add a credential |
+| `SYMBOLIC_MAX_CALLS` | `0` | cap tool calls per response (0 = no cap) |
+| `SYMBOLIC_SHELL_FALLBACK` | `1` | allow scripted bash fallbacks |
+| `SYMBOLIC_SHELL_DRIVER` | `node` | `node` \| `python3` scripted fallback driver |
+| `SYMBOLIC_SHELL_POLICY` | `balanced` | `strict` \| `balanced` \| `off` effect policy |
+| `SYMBOLIC_BLOCK_DANGEROUS_SHELL` | `1` | legacy alias: `0` forces `shellPolicy=off` |
+| `SYMBOLIC_SHELL_ALLOW_NETWORK` | `0` | allow commands with network effects |
+| `SYMBOLIC_SHELL_ALLOW_WRITES` | `0` | allow commands that write inside the root |
+| `SYMBOLIC_SHELL_ALLOW_DELETES` | `0` | allow commands that delete inside the root |
+| `SYMBOLIC_SHELL_OPAQUE_ALLOW` | *(build runners)* | executables whose opaque scripts are allowed |
+| `SYMBOLIC_SHELL_ALLOWLIST` | *(empty)* | comma-separated prefixes; when set, only these run |
+| `SYMBOLIC_LANG` | `auto` | `auto` \| `off` \| `js` \| `py` \| `go` \| `rs` \| … profile override |
+| `SYMBOLIC_REANCHOR_FUZZY` | `0` | opt-in token-level re-anchoring (always warns) |
+| `SYMBOLIC_HISTORY_FILE` | *(empty)* | persist the confirmed-patch ring, e.g. `.thaum/history.json` |
+| `SYMBOLIC_JOURNAL_DIR` | *(empty)* | override the `.thaum` journal/backup directory |
+| `SYMBOLIC_CACHE_SIZE` | `64` | LRU entries for normalize+parse |
 | `SYMBOLIC_MAX_BODY` | `4194304` | request body limit (bytes) |
+| `SYMBOLIC_STATS_FILE` | *(empty)* | persist `/stats` across restarts |
 | `SYMBOLIC_LOG` | `1` | one-line request log to stdout |
+| `SYMBOLIC_LOG_FORMAT` | `text` | `text` \| `json` |
 
-Response headers `X-Symbolic-In-Tokens`, `X-Symbolic-Out-Tokens`,
-`X-Symbolic-Ops`, `X-Symbolic-Format`, `X-Symbolic-Strategy`,
-`X-Symbolic-Warnings` expose what happened. `GET /stats` aggregates them.
-Token counts are **approximations** (`chars / 4`), not tokenizer output — they
-exist to show the input/output ratio, not to bill anything.
+Response headers expose what happened: `X-Request-Id`, `X-Symbolic-Duration-Ms`,
+`X-Symbolic-In-Tokens`, `X-Symbolic-Out-Tokens`, `X-Symbolic-Ops`,
+`X-Symbolic-Format`, `X-Symbolic-Strategy`, `X-Symbolic-Warnings` (count),
+`X-Symbolic-Warning-Details` (URI-encoded JSON, truncated),
+`X-Symbolic-Cache` (`HIT`/`MISS`), `X-Symbolic-Receipts` (anchor-certificate
+count) and `Server-Timing: thaum;dur=…`. `GET /stats`
+aggregates them and includes the metrics summary; `GET /metrics` exposes
+Prometheus counters; `POST /feedback` (or `X-Symbolic-Feedback: ok|bad`) tags
+the last response. Token counts are
+**approximations** (`chars / 4`), not tokenizer output — they exist to show the
+input/output ratio, not to bill anything.
 
 ---
 
@@ -263,12 +603,26 @@ exist to show the input/output ratio, not to bill anything.
 
 - Binds to localhost by default; no outbound requests, no model calls.
 - Paths are validated: absolute paths, `~`, drive letters, `..` traversal, NULs
-  and empty segments are rejected before any tool call is built.
-- Shell fallbacks never interpolate raw paths or content into the command string:
-  the payload is base64-encoded JSON passed to a fixed Python driver, and plain
-  `rm`/`mv` paths are single-quote escaped.
-- Body size is capped; malformed JSON gets a 400 in OpenAI error shape.
-- The agentic loop is finite (terminal reply after tool results).
+  and empty segments are rejected before any tool call is built. With
+  `SYMBOLIC_ROOT` set, absolute paths inside the root are made relative and
+  contained; anything else is still rejected.
+- Content is checked too: `.env*`, `.git/hooks`, `.github/workflows`, key files,
+  `Dockerfile`, `package.json` and similar paths warn (or block with
+  `SYMBOLIC_BLOCK_SENSITIVE=1`), and added lines are scanned for AWS/GitHub/
+  Slack/Google keys, private-key blocks, inline credential assignments and
+  webhook URLs. Warnings mask the credential; they never echo it.
+- Shell fallbacks never interpolate raw paths or content into the command string.
+- Shell commands from natural language are restricted to the first line (so a
+  pasted diff is never executed as a command) and judged by `shell-effects`: a
+  command is refused if it reads, writes or deletes outside the root, uses the
+  network, writes, or deletes (each opt-in), or has effects the analyzer could
+  not resolve. `balanced` allows opaque build/test runners; `strict` refuses all
+  opaque commands, and inline-code flags (`node -e`, `sh -c`) are always refused.
+  `SYMBOLIC_SHELL_ALLOWLIST` stays as a coarse convenience layer.
+- Body size is capped; a too-large body is drained and rejected with `413`;
+  malformed JSON gets `400` in OpenAI error shape; non-JSON content types get `415`.
+- The agentic loop is finite (terminal reply after tool results, one repair cycle,
+  one verify cycle).
 
 ---
 
@@ -276,12 +630,35 @@ exist to show the input/output ratio, not to bill anything.
 
 - No semantic understanding, no code generation, no conflict resolution.
 - Binary diffs are rejected with a warning.
-- All paths must be relative to the harness working directory.
+- All paths must be relative to the harness working directory unless
+  `SYMBOLIC_ROOT` lets an absolute path be contained.
 - A whole-file payload needs an explicit path header; otherwise it is treated as
   an ambiguous request.
 - A pure insertion with zero context needs either the `patch` tool or the `bash`
-  fallback (which relies on `python3` being available in the harness shell).
-- The service does not keep file history; `undo` requires the reverse diff.
+  fallback; there is no way to know the right line from the diff alone.
+- Undo relies on a bounded history of *confirmed* patches (persisted only when
+  `historyFile` is set) plus `.thaum/journal.jsonl` backups. Across a restart
+  without that file, use `thaum reverse` to compute a reverse diff, or
+  `thaum recover` to roll back the last journaled apply.
+- Re-anchoring rewrites whitespace/indentation drift (loose/collapsed tiers); the
+  opt-in fuzzy tier matches on non-whitespace characters and always warns.
+  Content that no longer appears at all is reported as stale, not repaired.
+- Apply is synchronous and single-process: a per-root lock prevents interleaved
+  applies, but large files are not offloaded to a worker thread.
+- `.gitattributes` / `.editorconfig` indent policy, `interdiff`/compose, `Only in`
+  directory diffs, and binary patches via `git apply` are not implemented.
+- Shell analysis is Bash-only and does not expand globs or variables; anything it
+  cannot resolve is reported as `unknown` and refused rather than guessed.
+- Language profiles are lexical, not parsers: heredocs, Rust raw-string hash
+  levels and JSX tags are approximated, and `<` / `>` are never counted as
+  brackets. Style inference, symbol tables and an opt-in syntax check are not
+  implemented.
+- Metrics are local-only and quantized: tags are a fixed vocabulary, paths and
+  contents are never recorded, and `thaum learn` only proposes configuration
+  that a human accepts with `--accept`.
+- Symbol tables and cross-file impact analysis, the refactor algebra
+  (`rename` / `extract` / `inline`), interval-algebra `compose` / `interdiff`,
+  and style inference are not implemented.
 
 ---
 
@@ -289,14 +666,31 @@ exist to show the input/output ratio, not to bill anything.
 
 ```
 src/
-  config.js        env configuration
-  normalize.js     messy-whitespace normalization
+  config.js        env + thaum.json configuration
+  cache.js         tiny LRU for normalize+parse
+  normalize.js     messy-whitespace normalization (rewrite system, idempotent)
+  rewrite.js       priority-ordered term-rewriting engine with provenance
   diff-parser.js   multi-format diff -> internal ops
+  anchors.js       content anchoring, unification tiers, certificates, verification
+  unify.js         token lexer + token-level unification matcher
+  lang-profile.js  per-language lexical facts + syntax scanner
   intents.js       simple NL commands
-  tool-adapter.js  ops -> schema-adapted tool_calls
-  respond.js       turn decision, loop termination, token accounting
-  server.js        HTTP + OpenAI SSE protocol
-test/              37 node:test tests
+  shell-policy.js  effect-based shell policy over shell-effects
+  safety.js        sensitive-path policy + secret scan
+  review.js        deterministic diff lint
+  metrics.js       quantized, hash-chained usage counts (local only)
+  learn.js         deterministic proposals over the metrics ledger
+  reverse.js       reverse patch computation
+  history.js       confirmed-patch ring (optionally persisted)
+  tool-adapter.js  ops -> schema-adapted tool_calls, DEFAULT_TOOLS, toUnified
+  respond.js       turn decision, repair/verify, loop termination, token accounting
+  interop.js       /v1/responses + /v1/messages translation
+  sessions.js      Responses previous_response_id store
+  apply.js         transactional on-disk application, journal, lock, recover
+  server.js        HTTP + SSE + metrics + persistence
+  cli.js           thaum CLI
+  mcp.js           MCP stdio server
+test/              164 node:test tests
 examples/          opencode configs, sample diffs, curl smoke test
 scripts/demo.js    offline parse + token demo
 ```

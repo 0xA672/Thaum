@@ -1,0 +1,274 @@
+// Deterministic, local-only usage evidence.
+//
+// Every response already contains a verdict about the paste (which anchoring
+// tier fired, whether it was stale, which dialect and language spoke, which
+// normalization rules ran). This module keeps those verdicts as counts and
+// quantized tags so the service can notice how it is used without profiling
+// anyone:
+//
+//   * tags are a fixed vocabulary; unknown keys are dropped;
+//   * values are short lowercase tokens, never paths or file contents;
+//   * durations/tokens go into fixed histograms, not raw values;
+//   * the ring buffer is flushed to `.thaum/metrics.jsonl` as a hash chain
+//     (same scheme as the apply journal), so `thaum audit` verifies both;
+//   * nothing leaves the machine.
+
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync,
+} from 'node:fs';
+import { join } from 'node:path';
+
+const BUCKETS = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000];
+const MAX_PENDING = 200;
+const RING_MAX = 2000;
+
+// Fixed tag vocabulary. Anything else is dropped, so a caller cannot smuggle a
+// path or a line of source into the ledger.
+const TAG_KEYS = new Set([
+  'tier', 'outcome', 'format', 'strategy', 'intent', 'dialect', 'lang',
+  'cached', 'warnings', 'ok', 'action', 'code', 'le',
+]);
+
+const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
+
+let seq = 0;
+let pending = [];
+const counters = new Map();
+const histograms = new Map();
+let ring = [];
+
+function canonical(tags) {
+  return Object.keys(tags || {}).sort().map((k) => `${k}=${tags[k]}`).join(',');
+}
+
+function sanitizeTags(tags) {
+  const out = {};
+  for (const [k, v] of Object.entries(tags || {})) {
+    if (!TAG_KEYS.has(k) || v == null) continue;
+    const s = typeof v === 'boolean' ? (v ? '1' : '0') : String(v);
+    if (SAFE.test(s)) out[k] = s;
+  }
+  return out;
+}
+
+function pushRow(name, tags) {
+  const row = { seq: seq++, at: new Date().toISOString(), name, tags };
+  pending.push(row);
+  if (pending.length > MAX_PENDING) pending.shift();
+  ring.push(row);
+  if (ring.length > RING_MAX) ring = ring.slice(-RING_MAX);
+}
+
+/** Count one event. Tags are quantized against the fixed vocabulary. */
+export function record(name, tags = {}) {
+  const t = sanitizeTags(tags);
+  const key = `${name}|${canonical(t)}`;
+  const hit = counters.get(key);
+  if (hit) hit.count += 1;
+  else counters.set(key, { name, tags: t, count: 1 });
+  pushRow(name, t);
+}
+
+/** Observe a numeric value in a fixed histogram (milliseconds, tokens, counts). */
+export function observe(name, value, tags = {}) {
+  if (!Number.isFinite(value)) return;
+  const t = sanitizeTags(tags);
+  const key = `${name}|${canonical(t)}`;
+  let h = histograms.get(key);
+  if (!h) {
+    h = { name, tags: t, buckets: {}, count: 0, sum: 0 };
+    for (const b of BUCKETS) h.buckets[b] = 0;
+    h.buckets.inf = 0;
+    histograms.set(key, h);
+  }
+  h.count += 1;
+  h.sum += value;
+  const bucket = BUCKETS.find((b) => value <= b) ?? 'inf';
+  h.buckets[bucket] += 1;
+  pushRow(name, { ...t, le: String(bucket) });
+}
+
+/** Snapshot of the in-memory counters, histograms and recent rows. */
+export function snapshot() {
+  return {
+    counters: [...counters.values()].map((c) => ({ ...c })),
+    histograms: [...histograms.values()].map((h) => ({ ...h, buckets: { ...h.buckets } })),
+    recent: ring.slice(-50),
+    pending: pending.length,
+    seq,
+  };
+}
+
+const metricName = (name) => `thaum_${String(name).replace(/[^a-z0-9_]/gi, '_')}`;
+
+function labels(tags) {
+  const entries = Object.entries(tags || {});
+  if (!entries.length) return '';
+  return `{${entries.map(([k, v]) => `${k}="${String(v).replace(/["\\]/g, '_')}"`).join(',')}}`;
+}
+
+/** Prometheus text exposition for the in-memory snapshot. */
+export function prometheus(snap = snapshot()) {
+  const lines = [];
+  const seen = new Set();
+  for (const c of snap.counters) {
+    const name = `${metricName(c.name)}_total`;
+    if (!seen.has(name)) {
+      lines.push(`# TYPE ${name} counter`);
+      seen.add(name);
+    }
+    lines.push(`${name}${labels(c.tags)} ${c.count}`);
+  }
+  for (const h of snap.histograms) {
+    const base = metricName(h.name);
+    if (!seen.has(base)) {
+      lines.push(`# TYPE ${base} histogram`);
+      seen.add(base);
+    }
+    let cumulative = 0;
+    for (const b of BUCKETS) {
+      cumulative += h.buckets[b] || 0;
+      lines.push(`${base}_bucket${labels({ ...h.tags, le: String(b) })} ${cumulative}`);
+    }
+    cumulative += h.buckets.inf || 0;
+    lines.push(`${base}_bucket${labels({ ...h.tags, le: '+Inf' })} ${cumulative}`);
+    lines.push(`${base}_sum${labels(h.tags)} ${h.sum}`);
+    lines.push(`${base}_count${labels(h.tags)} ${h.count}`);
+  }
+  return lines.join('\n');
+}
+
+function metricsPath(root, opts = {}) {
+  return join(root, opts.journalDir || '.thaum', 'metrics.jsonl');
+}
+
+function lastHash(file) {
+  if (!existsSync(file)) return '';
+  const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+  if (!lines.length) return '';
+  try {
+    return String(JSON.parse(lines[lines.length - 1]).hash || '');
+  } catch {
+    return '';
+  }
+}
+
+/** Append pending rows as a hash chain. Safe to call with an empty buffer. */
+export function flush(root, opts = {}) {
+  if (!pending.length) return { written: 0, file: null };
+  const dir = join(root, opts.journalDir || '.thaum');
+  mkdirSync(dir, { recursive: true });
+  const file = metricsPath(root, opts);
+  let prev = lastHash(file);
+  const lines = [];
+  for (const row of pending) {
+    const body = { seq: row.seq, at: row.at, name: row.name, tags: row.tags, prev };
+    const hash = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+    lines.push(JSON.stringify({ ...body, hash }));
+    prev = hash;
+  }
+  appendFileSync(file, `${lines.join('\n')}\n`);
+  const written = lines.length;
+  pending = [];
+  return { written, file };
+}
+
+/** Read the persisted ledger (empty when nothing was flushed yet). */
+export function readMetrics(root, opts = {}) {
+  const file = metricsPath(root, opts);
+  if (!existsSync(file)) return [];
+  const rows = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      rows.push(JSON.parse(line));
+    } catch {
+      // A malformed line is left out; audit reports the break as a missing link.
+    }
+  }
+  return rows;
+}
+
+/** Verify the metrics hash chain exactly like the apply journal. */
+export function auditMetrics(root, opts = {}) {
+  const rows = readMetrics(root, opts);
+  let prev = '';
+  for (let i = 0; i < rows.length; i += 1) {
+    const { hash, ...body } = rows[i];
+    const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+    if (hash !== expect) {
+      return { ok: false, entries: rows.length, at: i, expected: expect, found: hash || null };
+    }
+    prev = hash;
+  }
+  return { ok: true, entries: rows.length, head: prev };
+}
+
+function saltFor(root) {
+  const dir = join(root, '.thaum');
+  const file = join(dir, 'salt');
+  if (existsSync(file)) return readFileSync(file, 'utf8').trim();
+  mkdirSync(dir, { recursive: true });
+  const salt = randomBytes(16).toString('hex');
+  try {
+    writeFileSync(file, salt, { flag: 'wx' });
+    return salt;
+  } catch {
+    return existsSync(file) ? readFileSync(file, 'utf8').trim() : salt;
+  }
+}
+
+/** One-way tag for text that must not be stored (unknown intent lines). */
+export function hashTag(root, value) {
+  return createHash('sha256').update(saltFor(root) + String(value)).digest('hex').slice(0, 12);
+}
+
+/** Record the verdicts already computed for a response. */
+export function recordOutcome(result, extra = {}) {
+  const meta = result?.meta || {};
+  const tags = {
+    format: meta.format,
+    strategy: meta.strategy,
+    intent: meta.intent,
+    dialect: extra.dialect,
+    cached: meta.cache,
+    warnings: (meta.warnings || []).length,
+  };
+  record('response', tags);
+  for (const r of meta.receipts || []) {
+    record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique' });
+  }
+  if (Number.isFinite(extra.ms)) observe('response_ms', extra.ms, { dialect: extra.dialect });
+  if (Number.isFinite(meta.inTokens)) observe('in_tokens', meta.inTokens);
+  if (Number.isFinite(meta.outTokens)) observe('out_tokens', meta.outTokens);
+  if (extra.root && pending.length >= MAX_PENDING) flush(extra.root, extra.cfg || {});
+}
+
+/** Record explicit satisfaction and flush immediately (rare, valuable). */
+export function recordFeedback(ok, warnings, root, opts = {}) {
+  record('feedback', { ok: ok === 'bad' ? 'bad' : 'ok', warnings: Number(warnings) || 0 });
+  if (root) flush(root, opts);
+}
+
+/** Aggregated counts for `thaum stats` / `GET /stats`. */
+export function summary(root, opts = {}) {
+  const counts = new Map();
+  for (const row of readMetrics(root, opts)) {
+    const key = `${row.name} ${canonical(row.tags)}`.trim();
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return {
+    entries: [...counts.values()].reduce((a, b) => a + b, 0),
+    counts: [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([key, count]) => ({ key, count })),
+  };
+}
+
+/** Test helper: drop all in-memory state. */
+export function reset() {
+  seq = 0;
+  pending = [];
+  counters.clear();
+  histograms.clear();
+  ring = [];
+}

@@ -1,0 +1,388 @@
+#!/usr/bin/env node
+// Thaum CLI. Pure reuse of the same modules the server uses, so a diff can be
+// inspected, reviewed, normalized, reversed, undone or applied without a
+// harness.
+//
+//   thaum serve [--port 8787] [--host 127.0.0.1]
+//   thaum apply patch.diff [--root .] [--dry-run] [--prefer patch|edit|bash]
+//                          [--print-diff] [--json] [--force]
+//   thaum reverse patch.diff [--json]
+//   thaum undo [--apply] [--root .] [--json]
+//   thaum recover [--root .]
+//   thaum normalize messy.txt [--explain]
+//   thaum parse patch.diff [--explain] [--json]
+//   thaum review patch.diff [--json]
+//   thaum init
+//   thaum --print-config | --version
+
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { config, MODELS } from './config.js';
+import { normalizeText } from './normalize.js';
+import { parseAny } from './diff-parser.js';
+import { planCalls, canonicalPatch, toUnified, DEFAULT_TOOLS } from './tool-adapter.js';
+import { reviewOps, reviewText } from './review.js';
+import { reverseOps } from './reverse.js';
+import { applyOpsToDisk, recoverLast, auditJournal } from './apply.js';
+import { lastConfirmed, rememberApplied, confirmAllPending } from './history.js';
+import { summary as metricsSummary, auditMetrics, recordFeedback } from './metrics.js';
+import { propose, accept, learnText } from './learn.js';
+import { createAppServer } from './server.js';
+
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+
+const HELP = `thaum ${pkg.version} - deterministic diff -> harness tool calls
+
+usage:
+  thaum serve [--port N] [--host H]       start the OpenAI-compatible server
+  thaum apply <file|-> [options]          parse, review and apply a diff on disk
+  thaum reverse <file|->                  print the reverse patch
+  thaum undo [--apply]                    invert the last confirmed patch
+  thaum recover                           restore the last apply from the journal
+  thaum audit                             verify the journal and metrics hash chains
+  thaum stats [--json]                    show the local metrics ledger summary
+  thaum learn [--dry-run|--accept N]      propose config changes from the ledger
+  thaum feedback ok|bad                   tag this install's last verdict
+  thaum normalize <file|-> [--explain]    print the cleaned-up diff
+  thaum parse <file|-> [--explain]        print format, ops and planned calls
+  thaum review <file|->                   deterministic lint of the diff
+  thaum init                              scaffold thaum.json and .gitignore
+  thaum --print-config                    show effective configuration
+  thaum --version
+
+options:
+  --root <dir>      repository root (also accepts absolute paths inside it)
+  --prefer <mode>   auto | patch | edit | bash
+  --dry-run         parse and plan, do not write
+  --print-diff      print a git-apply-able unified diff instead of writing
+  --apply           with undo: write the inverse to disk
+  --json            machine-readable output
+  --explain         include normalization decisions
+  --force           apply despite review errors, and allow overwriting files
+  -h, --help        this text`;
+
+function parseArgs(argv) {
+  const opts = { _: [] };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--root') opts.root = argv[++i];
+    else if (a === '--prefer') opts.prefer = argv[++i];
+    else if (a === '--port') opts.port = Number(argv[++i]);
+    else if (a === '--host') opts.host = argv[++i];
+    else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--print-diff') opts.printDiff = true;
+    else if (a === '--apply') opts.apply = true;
+    else if (a === '--accept') opts.accept = Number(argv[++i]);
+    else if (a === '--min-evidence') opts.minEvidence = Number(argv[++i]);
+    else if (a === '--json') opts.json = true;
+    else if (a === '--explain') opts.explain = true;
+    else if (a === '--force') opts.force = true;
+    else if (a === '--print-config') opts.printConfig = true;
+    else if (a === '-v' || a === '--version') opts.version = true;
+    else if (a === '-h' || a === '--help') opts.help = true;
+    else opts._.push(a);
+  }
+  return opts;
+}
+
+function readInput(file) {
+  if (!file || file === '-') return readFileSync(0, 'utf8');
+  return readFileSync(resolve(file), 'utf8');
+}
+
+function fail(message, code = 1) {
+  process.stderr.write(`thaum: ${message}\n`);
+  process.exit(code);
+}
+
+function effectiveConfig(opts) {
+  return {
+    ...config,
+    ...(opts.root ? { root: opts.root } : {}),
+    ...(opts.prefer ? { prefer: opts.prefer } : {}),
+  };
+}
+
+function planLines(parsed, plan) {
+  const lines = [`format: ${parsed.format}  ops: ${parsed.ops.length}  strategy: ${plan.strategy}`];
+  for (const c of plan.calls) {
+    const args = JSON.stringify(c.args);
+    lines.push(`${c.name}(${args.length > 200 ? `${args.slice(0, 200)}...` : args})`);
+  }
+  for (const w of [...parsed.warnings, ...plan.notes]) lines.push(`warning: ${w}`);
+  return lines.join('\n');
+}
+
+function cmdApply(opts) {
+  const file = opts._[1];
+  if (!file) fail('apply needs a file (or - for stdin)');
+  const cfg = effectiveConfig(opts);
+  const raw = readInput(file);
+  const parsed = parseAny(normalizeText(raw, cfg), cfg);
+  if (!parsed.ops.length) fail('no actionable operations found in the input');
+
+  const report = reviewOps(parsed.ops, cfg);
+  const plan = planCalls(parsed.ops, DEFAULT_TOOLS, cfg);
+
+  if (opts.printDiff) {
+    const notes = [];
+    process.stdout.write(toUnified(parsed.ops, notes));
+    for (const n of [...notes, ...parsed.warnings]) process.stderr.write(`note: ${n}\n`);
+    return;
+  }
+
+  if (!report.ok && !opts.force) {
+    process.stderr.write(`${reviewText(report)}\n`);
+    fail('review found problems; re-run with --force to apply anyway', 2);
+  }
+
+  const root = opts.root || cfg.root || process.cwd();
+  const result = applyOpsToDisk(parsed.ops, {
+    root,
+    dryRun: opts.dryRun === true,
+    force: opts.force === true,
+    fuzzy: cfg.fuzzyReanchor === true,
+  });
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops: parsed.ops, plan, review: report, result }, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${planLines(parsed, plan)}\n`);
+    for (const r of result.results) {
+      const target = r.path || `${r.from} -> ${r.to}`;
+      process.stdout.write(`  ${opts.dryRun ? 'would ' : ''}${r.action} ${target}\n`);
+    }
+    for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
+    process.stdout.write(`${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} operation(s) under ${root}\n`);
+  }
+  if (result.errors.length) process.exit(1);
+  if (!opts.dryRun) {
+    rememberApplied(parsed.normalized, parsed.ops);
+    confirmAllPending();
+  }
+}
+
+function cmdReverse(opts) {
+  const file = opts._[1];
+  if (!file) fail('reverse needs a file (or - for stdin)');
+  const cfg = effectiveConfig(opts);
+  const parsed = parseAny(normalizeText(readInput(file), cfg), cfg);
+  const reversed = reverseOps(parsed.ops);
+  if (!reversed.ops.length) fail(`nothing to reverse\n${reversed.warnings.join('\n')}`);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ ops: reversed.ops, warnings: reversed.warnings }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(canonicalPatch(reversed.ops, []));
+  for (const w of reversed.warnings) process.stderr.write(`warning: ${w}\n`);
+}
+
+function cmdUndo(opts) {
+  const cfg = effectiveConfig(opts);
+  const last = lastConfirmed();
+  if (!last) {
+    fail('no confirmed patch to undo in this process (set historyFile in thaum.json to persist across runs)');
+  }
+  const reversed = reverseOps(last.ops);
+  if (!reversed.ops.length) fail(`nothing to undo\n${reversed.warnings.join('\n')}`);
+
+  if (opts.apply) {
+    const root = opts.root || cfg.root || process.cwd();
+    const result = applyOpsToDisk(reversed.ops, { root, force: true, fuzzy: cfg.fuzzyReanchor === true });
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify({ ops: reversed.ops, result }, null, 2)}\n`);
+    } else {
+      for (const r of result.results) process.stdout.write(`  ${r.action} ${r.path || `${r.from} -> ${r.to}`}\n`);
+      for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
+    }
+    if (result.errors.length) process.exit(1);
+    return;
+  }
+
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ ops: reversed.ops, warnings: reversed.warnings }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(canonicalPatch(reversed.ops, []));
+  for (const w of reversed.warnings) process.stderr.write(`warning: ${w}\n`);
+}
+
+function cmdRecover(opts) {
+  const root = opts.root || process.cwd();
+  const result = recoverLast(root);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    for (const r of result.results) process.stdout.write(`  ${r.action} ${r.path}\n`);
+    for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
+    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}\n`);
+  }
+  if (result.errors.length) process.exit(1);
+}
+
+function cmdAudit(opts) {
+  const root = opts.root || process.cwd();
+  const journal = auditJournal(root);
+  const metrics = auditMetrics(root);
+  const ok = journal.ok && metrics.ok;
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, ok }, null, 2)}\n`);
+  } else {
+    process.stdout.write(`journal: ${journal.ok ? `ok (${journal.entries} entries)` : `BROKEN at entry ${journal.at}`}\n`);
+    process.stdout.write(`metrics: ${metrics.ok ? `ok (${metrics.entries} entries)` : `BROKEN at entry ${metrics.at}`}\n`);
+  }
+  if (!ok) process.exit(1);
+}
+
+function cmdStats(opts) {
+  const root = opts.root || process.cwd();
+  const summary = metricsSummary(root);
+  const audit = auditMetrics(root);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ summary, audit }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`metrics: ${summary.entries} row(s) in .thaum/metrics.jsonl (chain ${audit.ok ? 'ok' : 'BROKEN'})\n`);
+  for (const row of summary.counts) process.stdout.write(`  ${row.count}\t${row.key}\n`);
+}
+
+function cmdLearn(opts) {
+  const root = opts.root || process.cwd();
+  const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
+  if (opts.accept) {
+    const signed = accept(root, opts.accept, { minEvidence });
+    process.stdout.write(`accepted proposal ${signed.id}: ${signed.key}=${JSON.stringify(signed.value)} -> ${signed.file}\n`);
+    return;
+  }
+  const proposals = propose(root, { minEvidence });
+  const total = metricsSummary(root).entries;
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ proposals, total }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`${learnText(proposals, total)}\n`);
+}
+
+function cmdFeedback(opts) {
+  const value = String(opts._[1] || '').toLowerCase();
+  if (value !== 'ok' && value !== 'bad') fail("feedback needs 'ok' or 'bad'");
+  const root = opts.root || process.cwd();
+  recordFeedback(value, 0, root);
+  process.stdout.write(`recorded feedback: ${value}\n`);
+}
+
+function cmdNormalize(opts) {
+  const file = opts._[1];
+  if (!file) fail('normalize needs a file (or - for stdin)');
+  const norm = normalizeText(readInput(file), effectiveConfig(opts));
+  process.stdout.write(`${norm.text}\n`);
+  if (opts.explain) process.stderr.write(`${JSON.stringify({ stats: norm.stats, warnings: norm.warnings }, null, 2)}\n`);
+}
+
+function cmdParse(opts) {
+  const file = opts._[1];
+  if (!file) fail('parse needs a file (or - for stdin)');
+  const cfg = effectiveConfig(opts);
+  const parsed = parseAny(normalizeText(readInput(file), cfg), { ...cfg, explain: opts.explain });
+  const plan = planCalls(parsed.ops, DEFAULT_TOOLS, cfg);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops: parsed.ops, plan, warnings: parsed.warnings, decisions: parsed.decisions, stats: parsed.stats }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`${planLines(parsed, plan)}\n`);
+  if (opts.explain) {
+    process.stderr.write(`${JSON.stringify({ decisions: parsed.decisions, stats: parsed.stats }, null, 2)}\n`);
+  }
+}
+
+function cmdReview(opts) {
+  const file = opts._[1];
+  if (!file) fail('review needs a file (or - for stdin)');
+  const cfg = effectiveConfig(opts);
+  const parsed = parseAny(normalizeText(readInput(file), cfg), cfg);
+  const report = reviewOps(parsed.ops, cfg);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ report, normalized: parsed.normalized }, null, 2)}\n`);
+  } else {
+    process.stdout.write(`${reviewText(report)}\n`);
+    for (const w of parsed.warnings) process.stdout.write(`  note: ${w}\n`);
+  }
+  if (!report.ok) process.exitCode = 1;
+}
+
+function cmdInit() {
+  const cwd = process.cwd();
+  const file = join(cwd, 'thaum.json');
+  if (existsSync(file)) {
+    process.stdout.write(`thaum.json already exists at ${file}\n`);
+  } else {
+    const scaffold = {
+      prefer: 'auto',
+      preflightRead: false,
+      verify: false,
+      root: '.',
+      historyFile: '.thaum/history.json',
+      scanSecrets: true,
+    };
+    writeFileSync(file, `${JSON.stringify(scaffold, null, 2)}\n`);
+    process.stdout.write(`wrote ${file}\n`);
+  }
+  const gi = join(cwd, '.gitignore');
+  const current = existsSync(gi) ? readFileSync(gi, 'utf8') : '';
+  if (!/(^|\n)\.thaum\/(\n|$)/.test(current)) {
+    writeFileSync(gi, `${current}${current && !current.endsWith('\n') ? '\n' : ''}.thaum/\n`);
+    process.stdout.write(`added .thaum/ to ${gi}\n`);
+  }
+  process.stdout.write('next: thaum serve, or point opencode at http://127.0.0.1:8787/v1\n');
+}
+
+function cmdServe(opts) {
+  const overrides = { ...config, ...(opts.port ? { port: opts.port } : {}), ...(opts.host ? { host: opts.host } : {}) };
+  const server = createAppServer(overrides);
+  server.listen(overrides.port, overrides.host, () => {
+    process.stdout.write(`[symbolic] Thaum ${pkg.version} listening on http://${overrides.host}:${overrides.port}/v1\n`);
+  });
+  const shutdown = () => server.close(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.version) {
+    process.stdout.write(`${pkg.version}\n`);
+    return;
+  }
+  if (opts.printConfig) {
+    process.stdout.write(`${JSON.stringify({ version: pkg.version, config, models: MODELS }, null, 2)}\n`);
+    return;
+  }
+  if (opts.help) {
+    process.stdout.write(`${HELP}\n`);
+    return;
+  }
+  const cmd = opts._[0];
+  switch (cmd) {
+    case 'serve': return cmdServe(opts);
+    case 'apply': return cmdApply(opts);
+    case 'reverse': return cmdReverse(opts);
+    case 'undo': return cmdUndo(opts);
+    case 'recover': return cmdRecover(opts);
+    case 'audit': return cmdAudit(opts);
+    case 'stats': return cmdStats(opts);
+    case 'learn': return cmdLearn(opts);
+    case 'feedback': return cmdFeedback(opts);
+    case 'normalize': return cmdNormalize(opts);
+    case 'parse': return cmdParse(opts);
+    case 'review': return cmdReview(opts);
+    case 'init': return cmdInit(opts);
+    case undefined: {
+      process.stdout.write(`${HELP}\n`);
+      return;
+    }
+    default:
+      return fail(`unknown command: ${cmd}\n\n${HELP}`);
+  }
+}
+
+main();

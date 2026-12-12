@@ -68,7 +68,7 @@ test('pure insertion without context falls back to a line-number shell script', 
   const { calls, notes } = planCalls(ops, OPENCODE_TOOLS);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].name, 'bash');
-  assert.match(calls[0].args.command, /^python3 -c/);
+  assert.match(calls[0].args.command, /^(?:node -e|python3 -c)/);
   assert.ok(notes.some((n) => /no context/.test(n)));
 });
 

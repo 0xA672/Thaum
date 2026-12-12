@@ -1,20 +1,38 @@
 {
-  "name": "Thaum",
-  "version": "1.0.0",
+  "name": "@0xa672/thaum",
+  "version": "1.3.1",
   "description": "Deterministic OpenAI-compatible endpoint that turns user diffs into harness tool calls (opencode v2), with zero model inference.",
   "type": "module",
   "engines": {
     "node": ">=18"
   },
   "bin": {
-    "Thaum": "./src/server.js"
+    "thaum": "src/cli.js",
+    "thaum-mcp": "src/mcp.js"
   },
   "scripts": {
-    "start": "node src/server.js",
+    "start": "node src/cli.js serve",
+    "serve": "node src/cli.js serve",
+    "mcp": "node src/mcp.js",
     "test": "node --test test/*.test.js",
     "demo": "node scripts/demo.js"
   },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "diff",
+    "patch",
+    "opencode",
+    "openai",
+    "mcp",
+    "deterministic",
+    "shell-effects"
+  ],
   "license": "MIT",
-  "dependencies": {},
-  "devDependencies": {}
+  "dependencies": {
+    "shell-effects": "^0.1.0"
+  }
 }

@@ -1,0 +1,99 @@
+// Measure -> propose -> sign -> data -> behaviour.
+//
+// This module never infers anything from free text. It counts rows in the local
+// metrics ledger, turns thresholds into concrete configuration proposals, and
+// writes an accepted proposal into `thaum.json` as data. A human signs; the
+// next process reads the same deterministic config it always did.
+
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { readMetrics } from './metrics.js';
+
+function configPath(root) {
+  return join(root, 'thaum.json');
+}
+
+/** Read thaum.json as a plain object (empty when absent). */
+export function readConfig(root) {
+  const file = configPath(root);
+  if (!existsSync(file)) return {};
+  const raw = readFileSync(file, 'utf8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${file} must contain a JSON object`);
+  }
+  return parsed;
+}
+
+/**
+ * Deterministic proposals from the metrics ledger. No model, no sampling:
+ * the same ledger always yields the same list.
+ * @returns {Array<{id:number, kind:string, key:string, value:any, evidence:number, reason:string}>}
+ */
+export function propose(root, opts = {}) {
+  const rows = readMetrics(root, opts);
+  const min = Number.isFinite(opts.minEvidence) ? Number(opts.minEvidence) : 2;
+  const current = opts.currentConfig || readConfig(root);
+
+  const count = (pred) => rows.filter(pred).length;
+  const badClean = count((r) => r.name === 'feedback'
+    && r.tags?.ok === 'bad'
+    && r.tags?.warnings === '0');
+  const stale = count((r) => r.name === 'anchor'
+    && (r.tags?.tier === 'stale' || r.tags?.outcome === 'not-unique'));
+
+  const out = [];
+  if (badClean >= min && current.verify !== true) {
+    out.push({
+      kind: 'set-config',
+      key: 'verify',
+      value: true,
+      evidence: badClean,
+      reason: `${badClean} 'bad' feedback row(s) arrived with no warnings: the service was confidently wrong. `
+        + 'Verifying the touched files after applying closes that gap.',
+    });
+  }
+  if (stale >= min && current.preflightRead !== true) {
+    out.push({
+      kind: 'set-config',
+      key: 'preflightRead',
+      value: true,
+      evidence: stale,
+      reason: `${stale} anchor(s) were stale or ambiguous. Reading the file before planning makes the anchor come from real bytes.`,
+    });
+  }
+
+  out.sort((a, b) => b.evidence - a.evidence || a.key.localeCompare(b.key));
+  return out.map((p, i) => ({ id: i + 1, ...p }));
+}
+
+/**
+ * Write one proposal into thaum.json. Only `set-config` proposals are
+ * applicable; anything else is refused rather than guessed.
+ */
+export function accept(root, id, opts = {}) {
+  const proposals = propose(root, opts);
+  const chosen = proposals.find((p) => p.id === Number(id));
+  if (!chosen) throw new Error(`no proposal ${id}; run \`thaum learn\` to list them`);
+  if (chosen.kind !== 'set-config') throw new Error(`proposal ${id} is not auto-applicable`);
+
+  const file = configPath(root);
+  const cfg = readConfig(root);
+  cfg[chosen.key] = chosen.value;
+  writeFileSync(file, `${JSON.stringify(cfg, null, 2)}\n`);
+  return { ...chosen, file };
+}
+
+/** Render proposals as terse text for the CLI. */
+export function learnText(proposals, totalRows) {
+  if (!proposals.length) {
+    return `learn: no proposals (${totalRows} ledger row(s), nothing above threshold)`;
+  }
+  const lines = [`learn: ${proposals.length} proposal(s) from ${totalRows} ledger row(s)`];
+  for (const p of proposals) {
+    lines.push(`  ${p.id}. ${p.kind} ${p.key}=${JSON.stringify(p.value)}  evidence: ${p.evidence}`);
+    lines.push(`     ${p.reason}`);
+  }
+  return lines.join('\n');
+}

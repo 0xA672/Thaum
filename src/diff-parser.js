@@ -33,11 +33,32 @@ function unquote(s) {
   return s.replace(/^["'`]|["'`]$/g, '');
 }
 
-export function cleanPath(p) {
+function rootPrefix(opts = {}) {
+  if (!opts.root) return null;
+  const r = unquote(String(opts.root).replace(/\\/g, '/')).replace(/\/+$/, '').normalize('NFC');
+  return r || null;
+}
+
+/**
+ * @param {string} p raw path from a diff or NL command
+ * @param {{root?: string, stripAbsolute?: boolean}} [opts] absolute-path policy
+ */
+export function cleanPath(p, opts = {}) {
   if (!p) return null;
-  let s = unquote(String(p).trim()).replace(/\\/g, '/').replace(/^\.\//, '');
+  let s = unquote(String(p).trim()).replace(/\\/g, '/').replace(/^\.\//, '').normalize('NFC');
   if (!s || s.includes('\0') || s.includes('\n') || s.includes('\r')) return null;
-  if (s.startsWith('/') || s.startsWith('~') || /^[a-z]:/i.test(s)) return null;
+  const absolute = s.startsWith('/') || s.startsWith('~') || /^[a-z]:/i.test(s);
+  if (absolute) {
+    const root = rootPrefix(opts);
+    if (root && (s === root || s.startsWith(`${root}/`))) {
+      s = s.slice(root.length).replace(/^\/+/, '');
+    } else if (opts.stripAbsolute) {
+      s = s.replace(/^[a-z]:/i, '').replace(/^\/+/, '');
+    } else {
+      return null;
+    }
+  }
+  if (s.startsWith('~')) return null;
   const parts = s.split('/').filter(Boolean);
   if (!parts.length || parts.some((x) => x === '..' || x === '.')) return null;
   return parts.join('/');
@@ -62,7 +83,8 @@ export function hunkNew(hunk) {
 export function parseAny(input, opts = {}) {
   const norm = typeof input === 'string' || input == null ? normalizeText(input ?? '', opts) : input;
   const lines = norm.lines;
-  const warnings = [];
+  const warnings = Array.isArray(norm.warnings) ? [...norm.warnings] : [];
+  const decisions = [];
   let res;
 
   if (/^\*\*\* Begin Patch/m.test(norm.text)) {
@@ -77,11 +99,46 @@ export function parseAny(input, opts = {}) {
     res = { ops: [], format: 'unknown' };
   }
 
-  const ops = sanitizeOps(res.ops, warnings);
+  const ops = sanitizeOps(res.ops, warnings, { ...opts, decisions });
   if (res.format !== 'unknown' && !ops.length) {
     warnings.push('recognized a diff shape but could not extract any file operation');
   }
-  return { ...res, ops, warnings, normalized: norm.text };
+  const merged = mergeHunks(ops);
+  return {
+    ...res,
+    ops: merged,
+    warnings,
+    normalized: norm.text,
+    decisions: opts.explain ? decisions : undefined,
+    stats: norm.stats,
+  };
+}
+
+/** Merge hunks that are exactly adjacent (fewer edit calls, less drift). */
+export function mergeHunks(ops) {
+  const out = [];
+  for (const op of ops || []) {
+    if (op.kind !== 'update' || !Array.isArray(op.hunks) || op.hunks.length < 2) {
+      out.push(op);
+      continue;
+    }
+    const merged = [];
+    for (const h of op.hunks) {
+      const prev = merged[merged.length - 1];
+      const prevOld = prev ? prev.changes.filter((c) => c.type !== 'add').length : 0;
+      const adjacent = prev
+        && prev.startOld != null
+        && h.startOld != null
+        && h.startOld === prev.startOld + prevOld;
+      if (adjacent) {
+        prev.changes = [...prev.changes, ...h.changes];
+        continue;
+      }
+      merged.push({ ...h, changes: [...h.changes] });
+    }
+    out.push({ ...op, hunks: merged });
+  }
+  return out;
 }
 
 function isUnified(lines) {
@@ -96,24 +153,55 @@ function isWholeFile(lines, norm) {
   return lines.length >= 2 && lines.slice(0, 5).some((l) => extractPathHint(l));
 }
 
-export function sanitizeOps(ops, warnings) {
+export function sanitizeOps(ops, warnings, opts = {}) {
   const out = [];
+  const decisions = Array.isArray(opts.decisions) ? opts.decisions : null;
   for (const op of ops || []) {
-    const path = op.kind === 'move' ? cleanPath(op.from) : cleanPath(op.path);
-    const to = op.kind === 'move' ? cleanPath(op.to) : null;
+    const rawPath = op.kind === 'move' ? op.from : op.path;
+    const path = cleanPath(rawPath, opts);
+    const to = op.kind === 'move' ? cleanPath(op.to, opts) : null;
     if (!path || (op.kind === 'move' && !to)) {
-      warnings.push(`rejected unsafe or missing path: ${op.path || op.from || '(empty)'}`);
+      warnings.push(`rejected unsafe or missing path: ${rawPath || '(empty)'}`);
+      decisions?.push({ step: 'path', path: rawPath, ok: false, reason: 'unsafe or missing' });
       continue;
+    }
+    if (path !== String(rawPath ?? '').replace(/\\/g, '/')) {
+      decisions?.push({ step: 'path', from: rawPath, to: path, reason: 'rewritten' });
     }
     const copy = { ...op, path, ...(to ? { to } : {}) };
     if (op.kind === 'update') {
-      copy.hunks = (op.hunks || []).filter((h) => hunkOld(h) !== hunkNew(h));
-      if (!copy.hunks.length) {
-        warnings.push(`skipped no-op update on ${path}`);
-        continue;
+      const kept = [];
+      for (const h of op.hunks || []) {
+        if (hunkOld(h) !== hunkNew(h)) { kept.push(h); continue; }
+        const adds = h.changes.filter((c) => c.type === 'add').map((c) => c.text);
+        const dels = h.changes.filter((c) => c.type === 'del').map((c) => c.text);
+        const wsOnly = adds.length > 0 && dels.length > 0 && adds.join('\n') === dels.join('\n');
+        warnings.push(wsOnly
+          ? `skipped whitespace-only change in ${path}: oldString === newString after normalization; `
+            + 'set SYMBOLIC_KEEP_TRAILING_WS=1 to keep byte-exact bodies'
+          : `skipped empty no-op hunk in ${path}`);
+        decisions?.push({ step: 'hunk', path, ok: false, reason: wsOnly ? 'whitespace-only' : 'empty' });
       }
+      copy.hunks = kept;
+      if (!copy.hunks.length) continue;
     }
     out.push(copy);
+  }
+
+  // Case-colliding paths silently overwrite each other on case-insensitive filesystems.
+  const byLower = new Map();
+  for (const op of out) {
+    const p = op.kind === 'move' ? op.to : op.path;
+    if (!p) continue;
+    const key = p.toLowerCase();
+    if (!byLower.has(key)) byLower.set(key, new Set());
+    byLower.get(key).add(p);
+  }
+  for (const set of byLower.values()) {
+    if (set.size > 1) {
+      warnings.push(`case-colliding paths in one patch: ${[...set].join(' vs ')} `
+        + '(they address the same file on macOS/Windows)');
+    }
   }
   return out;
 }
@@ -152,10 +240,16 @@ function parseUnified(lines, warnings, opts) {
       ops.push({ kind: 'delete', path: cur.path });
     } else if (cur.isNew) {
       const adds = cur.hunks.flatMap((h) => h.changes.filter((c) => c.type === 'add' || c.type === 'ctx').map((c) => c.text));
-      ops.push({ kind: 'add', path: cur.path, content: adds.join('\n') + (cur.noNL ? '' : '\n') });
+      const add = { kind: 'add', path: cur.path, content: adds.join('\n') + (cur.noNL ? '' : '\n') };
+      if (cur.newMode) add.mode = cur.newMode;
+      ops.push(add);
     } else {
       if (cur.renameTo) ops.push({ kind: 'move', from: cur.renameFrom || cur.path, to: cur.renameTo });
-      if (cur.hunks.length) ops.push({ kind: 'update', path: cur.renameTo || cur.path, hunks: cur.hunks });
+      if (cur.hunks.length) {
+        const update = { kind: 'update', path: cur.renameTo || cur.path, hunks: cur.hunks };
+        if (cur.oldMode || cur.newMode) update.modeChange = { old: cur.oldMode, new: cur.newMode };
+        ops.push(update);
+      }
     }
     cur = null;
   };
@@ -183,8 +277,13 @@ function parseUnified(lines, warnings, opts) {
       continue;
     }
     if (/^(?:new file mode|deleted file mode|old mode|new mode|similarity index|dissimilarity index|index |Binary files |GIT binary patch)/.test(line)) {
-      if (/^new file mode/.test(line)) ensureCur().isNew = true;
+      if (/^new file mode/.test(line)) {
+        ensureCur().isNew = true;
+        ensureCur().newMode = line.replace(/^new file mode\s*/, '').trim();
+      }
       if (/^deleted file mode/.test(line)) ensureCur().isDeleted = true;
+      if (/^old mode /.test(line)) ensureCur().oldMode = line.slice(9).trim();
+      if (/^new mode /.test(line)) ensureCur().newMode = line.slice(9).trim();
       if (/^Binary files/.test(line)) warnings.push('binary diffs are not supported');
       sawHeader = true;
       continue;
@@ -309,6 +408,10 @@ function parseBeginPatch(lines, warnings) {
     }
     if (/^\*\*\* End of File/.test(line)) {
       if (cur.kind === 'add') cur.noNL = true;
+      if (cur.kind === 'update') {
+        if (!hunk) hunk = { changes: [], header: null, startOld: null, startNew: null };
+        hunk.atEof = true;
+      }
       continue;
     }
     if (cur.kind === 'add') {

@@ -1,0 +1,7 @@
+node_modules
+.git
+.atomcode
+test
+examples
+scripts
+*.log

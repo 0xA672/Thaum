@@ -1,0 +1,251 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { decide, classifyFailure } from '../src/respond.js';
+import { clearHistory } from '../src/history.js';
+
+const fn = (name, props, required = []) => ({
+  type: 'function',
+  function: { name, parameters: { type: 'object', properties: Object.fromEntries(props.map((p) => [p, {}])), required } },
+});
+
+const TOOLS = [
+  fn('edit', ['path', 'oldString', 'newString'], ['path', 'oldString', 'newString']),
+  fn('write', ['path', 'content'], ['path', 'content']),
+  fn('bash', ['command'], ['command']),
+  fn('read', ['path'], ['path']),
+];
+
+const DIFF = [
+  '--- a/src/app.js',
+  '+++ b/src/app.js',
+  '@@ -1,2 +1,2 @@',
+  ' const a = 1;',
+  '-const b = 2;',
+  '+const b = 3;',
+].join('\n');
+
+const cfg = { prefer: 'auto', defaultPath: '', keepTrailingWs: false };
+const req = (messages, extra = {}) => ({ model: 'symbolic-edit', messages, tools: TOOLS, ...extra });
+
+const assistantCall = (call, name) => ({
+  role: 'assistant',
+  content: null,
+  tool_calls: [{ id: call.id, type: 'function', function: { name, arguments: JSON.stringify(call.args) } }],
+});
+
+test('classifyFailure separates repairable failures from permission problems', () => {
+  assert.equal(classifyFailure('Error: oldString not found in file'), 'not_found');
+  assert.equal(classifyFailure('string to replace not unique'), 'not_found');
+  assert.equal(classifyFailure('oldString matches multiple regions'), 'ambiguous');
+  assert.equal(classifyFailure('permission denied'), 'permission');
+  assert.equal(classifyFailure('ENOENT: no such file'), 'missing_file');
+  assert.equal(classifyFailure('something odd'), 'unknown');
+});
+
+test('failed edit -> repair read -> rebuilt edit -> terminate', () => {
+  const turn1 = decide(req([{ role: 'user', content: DIFF }]), cfg);
+  assert.equal(turn1.mode, 'tools');
+  assert.equal(turn1.toolCalls[0].name, 'edit');
+  const edit = turn1.toolCalls[0];
+  const editMessage = assistantCall(edit, 'edit');
+
+  const messages2 = [
+    { role: 'user', content: DIFF },
+    editMessage,
+    { role: 'tool', tool_call_id: edit.id, content: 'Error: oldString not found in file' },
+  ];
+  const turn2 = decide(req(messages2), cfg);
+  assert.equal(turn2.mode, 'tools');
+  assert.equal(turn2.toolCalls[0].name, 'read');
+  assert.match(turn2.toolCalls[0].id, /^sym_repair_read_/);
+
+  const read = turn2.toolCalls[0];
+  const messages3 = [
+    ...messages2,
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: '1: \tconst a = 1;\n2: \tconst b = 2;' },
+  ];
+  const turn3 = decide(req(messages3), cfg);
+  assert.equal(turn3.mode, 'tools');
+  assert.equal(turn3.toolCalls[0].name, 'edit');
+  assert.match(turn3.toolCalls[0].id, /^sym_repair_/);
+  assert.equal(turn3.toolCalls[0].args.oldString, '\tconst a = 1;\n\tconst b = 2;');
+  assert.equal(turn3.toolCalls[0].args.newString, '\tconst a = 1;\n\tconst b = 3;');
+
+  const fix = turn3.toolCalls[0];
+  const messages4 = [
+    ...messages3,
+    assistantCall(fix, 'edit'),
+    { role: 'tool', tool_call_id: fix.id, content: 'File edited successfully.' },
+  ];
+  const turn4 = decide(req(messages4), cfg);
+  assert.equal(turn4.mode, 'text');
+  assert.match(turn4.text, /Applied 1 change/);
+  assert.doesNotMatch(turn4.text, /reported an error/);
+});
+
+test('a permission failure is not "repaired", it is reported', () => {
+  const edit = { id: 'call_perm', name: 'edit', args: { path: 'src/app.js', oldString: 'x', newString: 'y' } };
+  const messages = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'Error: permission denied' },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'text');
+  assert.match(result.text, /permission/);
+});
+
+test('a read result that merely mentions "error" does not count as a failure', () => {
+  const read = { id: 'call_read', name: 'read', args: { path: 'logs/app.log' } };
+  const messages = [
+    { role: 'user', content: 'read the log' },
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: 'error: boom\nstack trace follows' },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'text');
+  assert.doesNotMatch(result.text, /reported/i);
+});
+
+test('structured is_error marks a mutating result as failed', () => {
+  const edit = { id: 'call_s', name: 'edit', args: { path: 'src/app.js', oldString: 'x', newString: 'y' } };
+  const messages = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'all good really', is_error: true },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.match(result.text, /reported/);
+});
+
+test('verify reads the touched files and then confirms the change', () => {
+  const verifyCfg = { ...cfg, verify: true };
+  const turn1 = decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
+  const edit = turn1.toolCalls[0];
+
+  const messages2 = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
+  ];
+  const turn2 = decide(req(messages2), verifyCfg);
+  assert.equal(turn2.mode, 'tools');
+  assert.equal(turn2.toolCalls[0].name, 'read');
+  assert.match(turn2.toolCalls[0].id, /^sym_verify_read_/);
+
+  const read = turn2.toolCalls[0];
+  const messages3 = [
+    ...messages2,
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n2: const b = 3;' },
+  ];
+  const turn3 = decide(req(messages3), verifyCfg);
+  assert.equal(turn3.mode, 'text');
+  assert.match(turn3.text, /Verified 1 change/);
+});
+
+test('a failed verification emits a corrective edit', () => {
+  const verifyCfg = { ...cfg, verify: true };
+  const turn1 = decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
+  const edit = turn1.toolCalls[0];
+  const messages2 = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
+  ];
+  const turn2 = decide(req(messages2), verifyCfg);
+  const read = turn2.toolCalls[0];
+  const messages3 = [
+    ...messages2,
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n2: const b = 2;' },
+  ];
+  const turn3 = decide(req(messages3), verifyCfg);
+  assert.equal(turn3.mode, 'tools');
+  assert.match(turn3.toolCalls[0].id, /^sym_fix/);
+});
+
+test('an acknowledgement recalls the diff from an earlier turn', () => {
+  const messages = [
+    { role: 'user', content: DIFF },
+    { role: 'assistant', content: 'Applied to src/app.js.' },
+    { role: 'user', content: 'apply' },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'tools');
+  assert.equal(result.meta.source, 'user-recall');
+  assert.equal(result.toolCalls[0].args.path, 'src/app.js');
+});
+
+test('an acknowledgement recalls a fenced diff from an assistant message', () => {
+  const messages = [
+    { role: 'user', content: 'what would you change?' },
+    { role: 'assistant', content: `Here:\n\`\`\`diff\n${DIFF}\n\`\`\`` },
+    { role: 'user', content: 'go ahead' },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'tools');
+  assert.equal(result.meta.source, 'assistant');
+  assert.equal(result.toolCalls[0].name, 'edit');
+});
+
+test('a fresh diff after older tool results is still applied', () => {
+  const stale = { id: 'call_old', name: 'edit', args: { path: 'src/old.js', oldString: 'x', newString: 'y' } };
+  const messages = [
+    { role: 'user', content: 'change src/old.js' },
+    assistantCall(stale, 'edit'),
+    { role: 'tool', tool_call_id: stale.id, content: 'File edited successfully.' },
+    { role: 'user', content: DIFF },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'tools');
+  assert.equal(result.toolCalls[0].args.path, 'src/app.js');
+});
+
+test('undo emits the inverse of the last confirmed patch', () => {
+  clearHistory();
+  const first = decide(req([{ role: 'user', content: DIFF }]), cfg);
+  assert.equal(first.mode, 'tools');
+  const edit = first.toolCalls[0];
+  const confirmed = decide(req([
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
+  ]), cfg);
+  assert.equal(confirmed.mode, 'text');
+
+  const undo = decide(req([{ role: 'user', content: 'undo' }]), cfg);
+  assert.equal(undo.mode, 'tools');
+  assert.match(undo.toolCalls[0].id, /^sym_undo_/);
+  assert.equal(undo.toolCalls[0].args.oldString, 'const a = 1;\nconst b = 3;');
+  assert.equal(undo.toolCalls[0].args.newString, 'const a = 1;\nconst b = 2;');
+});
+
+test('undo refuses when the patch was only planned, never confirmed', () => {
+  clearHistory();
+  decide(req([{ role: 'user', content: DIFF }]), cfg);
+  const undo = decide(req([{ role: 'user', content: 'undo' }]), cfg);
+  assert.equal(undo.mode, 'text');
+  assert.match(undo.text, /No confirmed patch/);
+});
+
+test('parallel_tool_calls:false emits one call per turn', () => {
+  const twoFiles = [
+    '--- a/a.js', '+++ b/a.js', '@@ -1 +1 @@', '-a1', '+a2',
+    '--- a/b.js', '+++ b/b.js', '@@ -1 +1 @@', '-b1', '+b2',
+  ].join('\n');
+  const turn1 = decide(req([{ role: 'user', content: twoFiles }], { parallel_tool_calls: false }), cfg);
+  assert.equal(turn1.mode, 'tools');
+  assert.equal(turn1.toolCalls.length, 1);
+  assert.equal(turn1.toolCalls[0].args.path, 'a.js');
+
+  const messages = [
+    { role: 'user', content: twoFiles },
+    assistantCall(turn1.toolCalls[0], 'edit'),
+    { role: 'tool', tool_call_id: turn1.toolCalls[0].id, content: 'File edited successfully.' },
+  ];
+  const turn2 = decide(req(messages, { parallel_tool_calls: false }), cfg);
+  assert.equal(turn2.mode, 'tools');
+  assert.equal(turn2.toolCalls[0].args.path, 'b.js');
+});

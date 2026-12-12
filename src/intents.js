@@ -2,6 +2,72 @@
 // this service is symbolic, not a reasoning model. Anything ambiguous gets a
 // short clarification instead of a hallucinated plan.
 
+import { shellVerdict } from './shell-policy.js';
+import { lastConfirmed } from './history.js';
+import { reverseOps } from './reverse.js';
+
+export { shellVerdict };
+
+// Deterministic nearest-intent lookup: the unknown bucket should suggest, not shrug.
+const INTENT_WORDS = [
+  'apply', 'run', 'read', 'list', 'grep', 'create', 'delete', 'rename',
+  'replace', 'undo', 'help', 'recover', 'audit', 'normalize', 'review', 'parse',
+];
+
+const SUGGESTIONS = {
+  apply: 'paste the diff itself (unified / git / *** Begin Patch / SEARCH-REPLACE) and I will turn it into edits',
+  run: 'say `run <command>`; only the first line is executed',
+  read: 'say `read <path>`',
+  list: 'say `list <glob>`',
+  grep: 'say `grep for <text>`',
+  create: 'say `create file <path>`',
+  delete: 'say `delete file <path>`',
+  rename: 'say `rename <a> to <b>`',
+  replace: 'say `replace "old" with "new" in <path>`',
+  undo: 'say `undo` after a confirmed apply',
+  help: 'say `help` for the full command list',
+  recover: 'run `thaum recover --root .`',
+  audit: 'run `thaum audit --root .`',
+  normalize: 'run `thaum normalize <file>`',
+  review: 'run `thaum review <patch>`',
+  parse: 'run `thaum parse <patch>`',
+};
+
+function editDistance(a, b) {
+  const s = String(a);
+  const t = String(b);
+  if (s === t) return 0;
+  let prev = Array.from({ length: t.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= s.length; i += 1) {
+    const row = [i];
+    for (let j = 1; j <= t.length; j += 1) {
+      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (s[i - 1] === t[j - 1] ? 0 : 1));
+    }
+    prev = row;
+  }
+  return prev[t.length];
+}
+
+function nearestIntent(word) {
+  const w = String(word || '').toLowerCase();
+  if (w.length < 3) return null;
+  let best = null;
+  for (const intent of INTENT_WORDS) {
+    const distance = editDistance(w, intent);
+    if (!best || distance < best.distance) best = { intent, distance };
+  }
+  if (!best || best.distance > 2) return null;
+  return best.intent;
+}
+
+function runCommand(cmd) {
+  const verdict = shellVerdict(cmd);
+  if (verdict) {
+    return { ops: [], directTool: null, reply: `Refusing: ${verdict}.`, intent: 'blocked' };
+  }
+  return { ops: [], directTool: { kind: 'bash', values: { command: cmd } }, reply: null, intent: 'run-command' };
+}
+
 const HELP = [
   'symbolic endpoint ready. Paste a diff (unified/git, *** Begin Patch, or SEARCH/REPLACE),',
   'or one of these commands:',
@@ -52,7 +118,22 @@ export function parseIntent(input) {
     return { ops: [], directTool: null, reply: 'Ready for the next diff or command.', intent: 'ack' };
   }
   if (/\b(?:undo|revert|roll ?back)\b/i.test(first)) {
-    return { ops: [], directTool: null, reply: 'I do not keep file history. Send the reverse diff and I will apply it.', intent: 'undo' };
+    const last = lastConfirmed();
+    if (!last) {
+      return {
+        ops: [], directTool: null, intent: 'undo',
+        reply: 'No confirmed patch is available to undo. Apply a patch with verify on, or send the reverse diff; `thaum reverse` can compute one from the original.',
+      };
+    }
+    const reversed = reverseOps(last.ops || []);
+    if (!reversed.ops.length) {
+      const tag = last.hash ? String(last.hash).slice(0, 8) : 'unknown';
+      return {
+        ops: [], directTool: null, intent: 'undo',
+        reply: `The last confirmed patch (${tag}) has no invertible operations — it may contain a whole-file write. Send the reverse diff instead.`,
+      };
+    }
+    return { ops: reversed.ops, directTool: null, reply: null, intent: 'undo' };
   }
 
   // create file <path> [with content: ...]  (content may be on following lines)
@@ -117,18 +198,26 @@ export function parseIntent(input) {
     };
   }
 
-  // run / execute <command>
-  m = /^(?:please\s+)?(?:run|execute|exec|shell)\s+(.+)$/is.exec(text.trim());
-  if (m) {
-    return { ops: [], directTool: { kind: 'bash', values: { command: m[1].trim() } }, reply: null, intent: 'run-command' };
-  }
+  // run / execute <command> — first line only, so a pasted diff is never executed.
+  m = /^(?:please\s+)?(?:run|execute|exec|shell)\s+(.+)$/i.exec(first.trim());
+  if (m) return runCommand(m[1].trim());
   if (/^(?:npm|pnpm|yarn|bun|node|python3?|pytest|go|cargo|make|git|ls|cat|echo|rg|grep|tsc|vitest|jest|curl|docker)\b/i.test(first)) {
-    return { ops: [], directTool: { kind: 'bash', values: { command: text.trim() } }, reply: null, intent: 'run-command' };
+    return runCommand(text.trim().split('\n')[0].trim());
   }
 
   if (/^(?:what|why|how|explain|summarize|analyze|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
     return { ops: [], directTool: null, reply: NON_REASONING, intent: 'question' };
   }
 
+  const word = String(first).split(/\s+/)[0].replace(/[^a-z]/gi, '');
+  const near = nearestIntent(word);
+  if (near) {
+    return {
+      ops: [],
+      directTool: null,
+      intent: 'unknown',
+      reply: `I didn't understand "${word}". Closest known command: ${near} — ${SUGGESTIONS[near]}. Or say \`help\`.`,
+    };
+  }
   return { ops: [], directTool: null, reply: HELP, intent: 'unknown' };
 }

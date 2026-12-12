@@ -1,0 +1,435 @@
+// Apply parsed ops to the real filesystem. Shared by the CLI and the MCP
+// server so both honour the same path containment, re-anchoring and journaling
+// rules. This is the only module that writes files.
+//
+// Guarantees:
+//   * validation is done entirely in memory first; a bad op writes nothing;
+//   * `add` never clobbers, `write` always overwrites, `move` never lands on
+//     an existing target unless `force`;
+//   * an ambiguous anchor is re-anchored (grown context), not blindly applied;
+//   * the dominant EOL and any BOM are preserved, binary files are refused;
+//   * containment is checked through symlinks, not just lexically;
+//   * writes are temp-file + rename, with a backup and a journal entry under
+//     `.thaum/` so `recover` can undo a crashed run.
+
+import {
+  readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
+  chmodSync, realpathSync, openSync, closeSync, unlinkSync,
+} from 'node:fs';
+import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { hunkOld, hunkNew } from './diff-parser.js';
+import { locate, reanchorHunk, isTruncated } from './anchors.js';
+import { detectProfile } from './lang-profile.js';
+import { reviewOps } from './review.js';
+import { config } from './config.js';
+
+const sha1 = (buf) => createHash('sha1').update(buf).digest('hex');
+
+/** Replace exactly one occurrence without interpreting `$` in the replacement. */
+function replaceFirst(text, needle, replacement) {
+  const i = text.indexOf(needle);
+  if (i < 0) return text;
+  return text.slice(0, i) + replacement + text.slice(i + needle.length);
+}
+
+/**
+ * Resolve a repo-relative path and refuse anything that escapes the root,
+ * including through a symlinked ancestor.
+ */
+export function containedPath(root, p) {
+  const base = resolve(root);
+  const abs = resolve(base, p);
+  const rel = relative(base, abs);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null;
+
+  let probe = abs;
+  const tail = [];
+  while (!existsSync(probe)) {
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    tail.unshift(basename(probe));
+    probe = parent;
+  }
+  let realProbe;
+  let realBase;
+  try {
+    realProbe = realpathSync(probe);
+    realBase = realpathSync(base);
+  } catch {
+    return null;
+  }
+  const realAbs = tail.length ? resolve(realProbe, ...tail) : realProbe;
+  const realRel = relative(realBase, realAbs);
+  if (!realRel || realRel.startsWith('..') || isAbsolute(realRel)) return null;
+  return abs;
+}
+
+function detectEol(text) {
+  const crlf = (text.match(/\r\n/g) || []).length;
+  const lf = (text.match(/\n/g) || []).length - crlf;
+  return crlf > 0 && crlf >= lf ? '\r\n' : '\n';
+}
+
+function readTextFile(abs) {
+  const buf = readFileSync(abs);
+  if (buf.includes(0)) return { binary: true, buf };
+  let text = buf.toString('utf8');
+  const bom = text.charCodeAt(0) === 0xfeff;
+  if (bom) text = text.slice(1);
+  return { binary: false, buf, text: text.replace(/\r\n?/g, '\n'), bom, eol: detectEol(text) };
+}
+
+function encodeText(text, { bom = false, eol = '\n' } = {}) {
+  return `${bom ? '\uFEFF' : ''}${String(text).replace(/\n/g, eol)}`;
+}
+
+function writeAtomic(abs, content) {
+  mkdirSync(dirname(abs) || '.', { recursive: true });
+  const tmp = `${abs}.thaum-${process.pid}-${Date.now()}.tmp`;
+  writeFileSync(tmp, content);
+  renameSync(tmp, abs);
+}
+
+function modeNumber(mode) {
+  if (mode == null) return null;
+  const n = parseInt(String(mode).slice(-4), 8);
+  return Number.isFinite(n) ? n : null;
+}
+
+/* --------------------------------- journal -------------------------------- */
+
+export function journalDir(root) {
+  return config.journalDir ? resolve(root, config.journalDir) : join(root, '.thaum');
+}
+
+export function journalEntries(root) {
+  const file = join(journalDir(root), 'journal.jsonl');
+  try {
+    return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}
+
+function backupBuffer(root, buf) {
+  const dir = join(journalDir(root), 'backups');
+  mkdirSync(dir, { recursive: true });
+  const h = sha1(buf);
+  const file = join(dir, h);
+  if (!existsSync(file)) writeFileSync(file, buf);
+  return h;
+}
+
+function appendJournal(root, entry, prevHash = '') {
+  const dir = journalDir(root);
+  mkdirSync(dir, { recursive: true });
+  const body = { ...entry, prev: prevHash };
+  const hash = createHash('sha256').update(prevHash + JSON.stringify(body)).digest('hex');
+  writeFileSync(join(dir, 'journal.jsonl'), `${JSON.stringify({ ...body, hash })}\n`, { flag: 'a' });
+  return hash;
+}
+
+/** Walk the journal and check every link in the hash chain. */
+export function auditJournal(root) {
+  const entries = journalEntries(root);
+  let prev = '';
+  for (let i = 0; i < entries.length; i += 1) {
+    const { hash, ...body } = entries[i];
+    const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
+    if (hash !== expect) {
+      return { ok: false, entries: entries.length, at: i, expected: expect, found: hash || null };
+    }
+    prev = hash;
+  }
+  return { ok: true, entries: entries.length, head: prev };
+}
+
+/** Restore the most recent apply transaction (all journal rows sharing a txn). */
+export function recoverLast(root) {
+  const entries = journalEntries(root);
+  if (!entries.length) return { restored: 0, results: [], errors: ['no journal entries to recover'] };
+  const txn = entries[entries.length - 1].txn;
+  const slice = entries.filter((e) => e.txn === txn).reverse();
+  const results = [];
+  const errors = [];
+  for (const e of slice) {
+    const abs = containedPath(root, e.path);
+    if (!abs) { errors.push(`refusing path outside root: ${e.path}`); continue; }
+    if (!e.backup) {
+      if (existsSync(abs)) { rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); }
+      continue;
+    }
+    const file = join(journalDir(root), 'backups', e.backup);
+    if (!existsSync(file)) { errors.push(`missing backup ${e.backup} for ${e.path}`); continue; }
+    mkdirSync(dirname(abs) || '.', { recursive: true });
+    writeAtomic(abs, readFileSync(file));
+    results.push({ path: e.path, action: 'restored' });
+  }
+  return { txn, restored: results.length, results, errors };
+}
+
+/* ----------------------------------- lock --------------------------------- */
+
+function withLock(root, fn) {
+  const dir = journalDir(root);
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, 'lock');
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lock, 'wx');
+      writeFileSync(fd, String(process.pid));
+      closeSync(fd);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      let pid = 0;
+      try { pid = Number(readFileSync(lock, 'utf8').trim()); } catch { pid = 0; }
+      let alive = false;
+      if (pid) {
+        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+      }
+      if (alive) throw new Error(`another apply is running in ${root} (pid ${pid})`);
+      try { unlinkSync(lock); } catch { /* stale lock already gone */ }
+      continue;
+    }
+    try {
+      return fn();
+    } finally {
+      try { unlinkSync(lock); } catch { /* lock already released */ }
+    }
+  }
+  throw new Error('could not acquire the apply lock');
+}
+
+/* ---------------------------------- apply --------------------------------- */
+
+/**
+ * @returns {{applied:number, dryRun:boolean, results:Array, errors:string[], blocked?:boolean, journal?:string}}
+ */
+export function applyOpsToDisk(ops, opts = {}) {
+  const {
+    root = process.cwd(), dryRun = false, force = false, review = false, fuzzy = false,
+  } = opts;
+  const rootAbs = resolve(root);
+  const results = [];
+  const errors = [];
+  const state = new Map();
+  const touched = [];
+
+  const getState = (abs) => {
+    if (state.has(abs)) return state.get(abs);
+    if (existsSync(abs)) {
+      const read = readTextFile(abs);
+      const st = { abs, original: read.buf, binary: read.binary, text: read.text, bom: read.bom, eol: read.eol, deleted: false, mode: null };
+      state.set(abs, st);
+      return st;
+    }
+    const st = { abs, original: null, binary: false, text: null, bom: false, eol: '\n', deleted: false, mode: null };
+    state.set(abs, st);
+    return st;
+  };
+
+  const mark = (st) => {
+    if (!touched.includes(st.abs)) touched.push(st.abs);
+  };
+
+  if (review) {
+    const report = reviewOps(ops, {});
+    if (!report.ok) {
+      return {
+        applied: 0,
+        dryRun,
+        results: [],
+        errors: report.issues.filter((i) => i.level === 'error').map((i) => i.message),
+        blocked: true,
+      };
+    }
+  }
+
+  for (const op of ops || []) {
+    const primary = op.kind === 'move' ? op.from : op.path;
+    if (!primary) { errors.push(`operation ${op.kind} has no path`); continue; }
+    const abs = containedPath(rootAbs, primary);
+    if (!abs) { errors.push(`refusing path outside root: ${primary}`); continue; }
+
+    if (op.kind === 'add' || op.kind === 'write') {
+      const st = getState(abs);
+      if (st.binary) { errors.push(`${op.path} is a binary file; refusing to write`); continue; }
+      if (op.kind === 'add' && st.original && !force) {
+        errors.push(`${op.path} already exists; use force to overwrite an existing file`);
+        continue;
+      }
+      st.text = String(op.content ?? '');
+      st.deleted = false;
+      st.mode = modeNumber(op.mode);
+      mark(st);
+      results.push({ kind: op.kind, path: op.path, action: op.kind === 'add' && !st.original ? 'create' : 'write' });
+      continue;
+    }
+
+    if (op.kind === 'delete') {
+      const st = getState(abs);
+      if (st.original == null) { errors.push(`cannot delete ${op.path}: file does not exist`); continue; }
+      st.text = null;
+      st.deleted = true;
+      mark(st);
+      results.push({ kind: 'delete', path: op.path, action: 'delete' });
+      continue;
+    }
+
+    if (op.kind === 'move') {
+      const toAbs = containedPath(rootAbs, op.to);
+      if (!toAbs) { errors.push(`refusing move target outside root: ${op.to}`); continue; }
+      const from = getState(abs);
+      const to = getState(toAbs);
+      if (from.original == null) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
+      if (to.original && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
+      to.text = from.text;
+      to.deleted = false;
+      to.bom = from.bom;
+      to.eol = from.eol;
+      to.mode = from.mode;
+      from.text = null;
+      from.deleted = true;
+      mark(from);
+      mark(to);
+      results.push({ kind: 'move', from: primary, to: op.to, action: 'rename' });
+      continue;
+    }
+
+    if (op.kind === 'update') {
+      const st = getState(abs);
+      if (st.binary) { errors.push(`${op.path} is a binary file; refusing to edit`); continue; }
+      if (st.original == null) {
+        if (dryRun) { results.push({ kind: 'update', path: op.path, action: 'would-edit', missing: true }); continue; }
+        errors.push(`cannot update ${op.path}: file does not exist`);
+        continue;
+      }
+      let text = st.text;
+      let changed = 0;
+      let already = 0;
+      const profile = detectProfile(op.path, text, opts);
+      const anchorOpts = profile ? { fuzzy, profile } : { fuzzy };
+      if (op.modeChange?.new) {
+        const mode = modeNumber(op.modeChange.new);
+        if (mode != null) { st.mode = mode; mark(st); }
+      }
+      for (const h of op.hunks || []) {
+        const old = hunkOld(h);
+        const want = hunkNew(h);
+        if (old === want && !h.atEof) continue;
+
+        if (!old && h.atEof) {
+          const re = reanchorHunk(text, h, anchorOpts);
+          if (!re) { errors.push(`cannot apply the end-of-file append to ${op.path}`); continue; }
+          const rebuilt = { ...h, changes: re.changes };
+          const a = hunkOld(rebuilt);
+          const b = hunkNew(rebuilt);
+          if (a === b) { already += 1; continue; }
+          text = text.split(a).join(b);
+          changed += 1;
+          continue;
+        }
+        if (!old) { errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`); continue; }
+
+        const loc = locate(text, old, anchorOpts);
+        if (loc.count === 0) {
+          if (want && locate(text, want, anchorOpts).count >= 1) {
+            already += 1;
+            results.push({ kind: 'update', path: op.path, action: 'already-applied' });
+            continue;
+          }
+          const re = reanchorHunk(text, h, anchorOpts);
+          if (!re) { errors.push(`oldString not found in ${op.path}`); continue; }
+          const rebuilt = { ...h, changes: re.changes };
+          const a = hunkOld(rebuilt);
+          const b = hunkNew(rebuilt);
+          if (a === b) { already += 1; continue; }
+          text = text.split(a).join(b);
+          changed += 1;
+          continue;
+        }
+        if (loc.count > 1 && op.replaceAll !== true) {
+          const re = reanchorHunk(text, h, anchorOpts);
+          if (!re) {
+            errors.push(`oldString matches ${loc.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
+            continue;
+          }
+          const rebuilt = { ...h, changes: re.changes };
+          const a = hunkOld(rebuilt);
+          const b = hunkNew(rebuilt);
+          if (a === b) { already += 1; continue; }
+          text = text.split(a).join(b);
+          changed += 1;
+          continue;
+        }
+        const before = text;
+        text = op.replaceAll === true ? text.split(old).join(want) : replaceFirst(text, old, want);
+        if (text === before) { already += 1; continue; }
+        changed += 1;
+      }
+      if (changed) {
+        st.text = text;
+        mark(st);
+        results.push({ kind: 'update', path: op.path, action: 'edit', hunks: changed });
+      } else if (already && !results.some((r) => r.path === op.path && r.action === 'already-applied')) {
+        results.push({ kind: 'update', path: op.path, action: 'already-applied' });
+      }
+      continue;
+    }
+
+    errors.push(`unknown operation kind: ${op.kind}`);
+  }
+
+  const applied = results.filter((r) => r.action !== 'already-applied' && r.action !== 'would-edit').length;
+  if (errors.length || dryRun) return { applied, dryRun, results, errors };
+
+  const txn = `${Date.now().toString(36)}-${process.pid}`;
+  const journalPath = join(journalDir(rootAbs), 'journal.jsonl');
+
+  withLock(rootAbs, () => {
+    const existing = journalEntries(rootAbs);
+    let prevHash = existing.length ? String(existing[existing.length - 1].hash || '') : '';
+    // Write non-deleted files first, deletions last, so a crash leaves extra
+    // files rather than a hole. Every row carries the same txn id.
+    const ordered = [...touched].sort((a, b) => {
+      const sa = state.get(a);
+      const sb = state.get(b);
+      return Number(sa.deleted) - Number(sb.deleted);
+    });
+    for (const abs of ordered) {
+      const st = state.get(abs);
+      const rel = relative(rootAbs, abs).replace(/\\/g, '/');
+      if (st.deleted) {
+        const backup = st.original ? backupBuffer(rootAbs, st.original) : null;
+        prevHash = appendJournal(rootAbs, {
+          txn, at: new Date().toISOString(), op: 'delete', path: rel, before: backup, after: null, backup,
+        }, prevHash);
+        if (existsSync(abs)) rmSync(abs, { force: true });
+        continue;
+      }
+      const next = encodeText(st.text, { bom: st.bom, eol: st.eol });
+      const nextBuf = Buffer.from(next, 'utf8');
+      if (st.original && st.original.equals(nextBuf)) continue;
+      const backup = st.original ? backupBuffer(rootAbs, st.original) : null;
+      prevHash = appendJournal(rootAbs, {
+        txn,
+        at: new Date().toISOString(),
+        op: st.original ? 'write' : 'create',
+        path: rel,
+        before: backup,
+        after: sha1(nextBuf),
+        backup,
+        mode: st.mode,
+      }, prevHash);
+      writeAtomic(abs, nextBuf);
+      if (st.mode != null) {
+        try { chmodSync(abs, st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+      }
+    }
+  });
+
+  return { applied, dryRun, results, errors, journal: journalPath };
+}
+
+export { detectEol, encodeText };

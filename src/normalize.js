@@ -1,13 +1,21 @@
-// Input hygiene for user-pasted diffs.
+// Input hygiene for user-pasted diffs, expressed as a term-rewriting system.
 //
 // Design rule: structural noise (indentation, quote gutters, CRLF, wrappers,
 // trailing spaces on header lines) is removed, but the bytes *inside* added,
 // removed and context lines are preserved verbatim. Trimming those would make
 // oldString stop matching the real file and silently break the edit.
+//
+// The rules below are applied by rewrite.js in priority order until no rule
+// fires. Each application is recorded in `stats.rewrites`, so a normalization
+// can be explained as a derivation. Custom per-repo rules can be supplied in
+// `opts.rules` (thaum.json `rules`), which run after the built-ins.
+
+import { runRules } from './rewrite.js';
 
 const FENCE = /^\s*(`{3,}|~{3,})\s*([A-Za-z0-9_+-]*)\s*$/;
 const STRUCTURAL = /^(?:--- |\+\+\+ |@@ |diff |index |\*\*\* |new file mode|deleted file mode|old mode|new mode|rename |similarity |dissimilarity |<<<<<<<|=======|>>>>>>>|Binary files |GIT binary patch|\\ No newline|Index: |=== )/;
 const WRAPPER = /^(?:-----+\s*(?:BEGIN|END)\s*(?:PATCH|DIFF)\s*-----+|<\/?(?:diff|patch|changes)>\s*|\[\/?(?:diff|patch)\]\s*)$/i;
+const LINE_NUMBER_GUTTER = /^\s*\d+\s*[|│:]\s?/;
 
 // How "diff-like" a block of lines is. Used to decide whether dedenting or
 // stripping a quote gutter is safe rather than mangling a code snippet.
@@ -68,51 +76,214 @@ function stripPrefixes(lines, re, build) {
   return lines;
 }
 
+function stripRule(lines, re, build) {
+  const next = stripPrefixes(lines, re, build);
+  return next === lines ? null : next;
+}
+
+function dedentRule(lines) {
+  const next = dedentIfHelpful(lines);
+  return next === lines ? null : next;
+}
+
+/** The built-in derivation: priority order mirrors the old pass order. */
+export function builtinRules(opts = {}) {
+  return [
+    {
+      name: 'unwrap-outer-fence',
+      priority: 10,
+      apply(lines, ctx) {
+        const fenceIdx = lines.map((l, i) => (FENCE.test(l) ? i : -1)).filter((i) => i >= 0);
+        const outer = fenceIdx.length >= 2
+          && fenceIdx[0] <= 5
+          && fenceIdx[fenceIdx.length - 1] >= lines.length - 6;
+        if (!outer) return null;
+        ctx.state.hadFences = true;
+        return lines.filter((_, i) => !fenceIdx.includes(i));
+      },
+      provenance: { kind: 'structure', note: 'markdown fence unwrapped' },
+    },
+    {
+      name: 'leading-whitespace',
+      priority: 20,
+      match: /^[\s\u00A0\u3000\u2007\u202F]+/,
+      rewrite(line) { return replaceLeadingExotic(line); },
+      provenance: { kind: 'bytes', note: 'NBSP / full-width leading spaces made ASCII' },
+    },
+    {
+      name: 'drop-wrapper',
+      priority: 30,
+      match: WRAPPER,
+      rewrite() { return null; },
+      provenance: { kind: 'structure', note: 'BEGIN/END PATCH or <diff> wrapper removed' },
+    },
+    {
+      name: 'strip-quote-gutter',
+      priority: 40,
+      apply(lines, ctx) {
+        const next = stripRule(lines, /^\s*>\s?/, (l) => l.replace(/^\s*>\s?/, ''));
+        if (next) ctx.state.strippedQuotes = true;
+        return next;
+      },
+      provenance: { kind: 'gutter', note: '"> " quote prefix removed' },
+    },
+    {
+      name: 'strip-pipe-gutter',
+      priority: 50,
+      apply(lines, ctx) {
+        const next = stripRule(lines, /^\s*[│|]\s?/, (l) => l.replace(/^\s*[│|]\s?/, ''));
+        if (next) ctx.state.strippedGutters = true;
+        return next;
+      },
+      provenance: { kind: 'gutter', note: '"│ " gutter removed' },
+    },
+    {
+      name: 'dedent-after-gutters',
+      priority: 60,
+      apply(lines, ctx) {
+        const next = dedentRule(lines);
+        if (next) ctx.state.dedented = true;
+        return next;
+      },
+      provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
+    },
+    {
+      name: 'strip-line-number-gutter',
+      priority: 70,
+      precondition: (lines, ctx) => ctx.opts.gutter !== false,
+      apply(lines, ctx) {
+        const next = stripRule(lines, LINE_NUMBER_GUTTER, (l) => l.replace(LINE_NUMBER_GUTTER, ''));
+        if (next) ctx.state.strippedGutters = true;
+        return next;
+      },
+      provenance: { kind: 'gutter', note: '"12 | " line-number gutter removed' },
+    },
+    {
+      name: 'dedent-final',
+      priority: 80,
+      apply(lines, ctx) {
+        const next = dedentRule(lines);
+        if (next) ctx.state.dedented = true;
+        return next;
+      },
+      provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
+    },
+    {
+      name: 'trim-structural-whitespace',
+      priority: 90,
+      match: STRUCTURAL,
+      rewrite(line) { return line.replace(/[ \t]+$/, ''); },
+      provenance: { kind: 'bytes', note: 'trailing whitespace on a header line' },
+    },
+    {
+      name: 'trim-body-whitespace',
+      priority: 100,
+      precondition: (lines, ctx) => ctx.opts.keepTrailingWs !== true,
+      match: /^[+\- ]/,
+      rewrite(line) { return line.replace(/[ \t]+$/, ''); },
+      provenance: { kind: 'bytes', note: 'trailing whitespace on a diff body line' },
+    },
+    {
+      name: 'trim-blank-edges',
+      priority: 110,
+      apply(lines) {
+        let start = 0;
+        let end = lines.length;
+        while (start < end && lines[start].trim() === '') start += 1;
+        while (end > start && lines[end - 1].trim() === '') end -= 1;
+        if (start === 0 && end === lines.length) return null;
+        return lines.slice(start, end);
+      },
+      provenance: { kind: 'structure', note: 'leading/trailing blank lines removed' },
+    },
+  ];
+}
+
+/** Compile declarative `rules` from thaum.json into line rules. */
+export function customRules(rules = []) {
+  const out = [];
+  (Array.isArray(rules) ? rules : []).forEach((r, i) => {
+    if (!r || typeof r.match !== 'string' || typeof r.replace !== 'string') return;
+    let re;
+    try {
+      re = new RegExp(r.match, r.flags || '');
+    } catch {
+      return;
+    }
+    const replace = r.replace;
+    out.push({
+      name: r.name || `custom-${i}`,
+      priority: Number.isFinite(Number(r.priority)) ? Number(r.priority) : 200,
+      match: re,
+      rewrite(line) { return line.replace(re, replace); },
+      provenance: { kind: 'custom', note: r.description || 'project rewrite rule' },
+    });
+  });
+  return out;
+}
+
 /**
- * @returns {{text: string, lines: string[], hadFences: boolean}}
+ * @returns {{text: string, lines: string[], hadFences: boolean, warnings: string[], stats: object}}
  */
 export function normalizeText(input, opts = {}) {
   let text = String(input ?? '');
   text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   text = text.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '');
 
-  let lines = text.split('\n');
-  const fenceIdx = lines.map((l, i) => (FENCE.test(l) ? i : -1)).filter((i) => i >= 0);
-  // Only unwrap an outer wrapper: fences buried in file content must survive.
-  const hadFences = fenceIdx.length >= 2
-    && fenceIdx[0] <= 5
-    && fenceIdx[fenceIdx.length - 1] >= lines.length - 6;
-  if (hadFences) lines = lines.filter((_, i) => !fenceIdx.includes(i));
+  const warnings = [];
+  const inputLines = text.split('\n');
+  const stats = {
+    hadFences: false,
+    dedented: false,
+    strippedGutters: false,
+    strippedQuotes: false,
+    trimmedLines: [],
+    rewrites: [],
+  };
 
-  lines = lines.map(replaceLeadingExotic);
-  lines = lines.filter((l) => !WRAPPER.test(l));
-
-  // Chat paste artifacts: "> " quoting, "│ " gutters, "12 | " line numbers.
-  lines = stripPrefixes(lines, /^\s*>\s?/, (l) => l.replace(/^\s*>\s?/, ''));
-  lines = stripPrefixes(lines, /^\s*[│|]\s?/, (l) => l.replace(/^\s*[│|]\s?/, ''));
-  lines = dedentIfHelpful(lines);
-  if (opts.gutter !== false) {
-    lines = stripPrefixes(lines, /^\s*\d+\s*[|│:]\s?/, (l) => l.replace(/^\s*\d+\s*[|│:]\s?/, ''));
+  // Report trailing-whitespace removals in *input* coordinates: the line the
+  // user pasted, not a post-dedent index that no longer maps to their editor.
+  if (opts.keepTrailingWs !== true) {
+    inputLines.forEach((line, i) => {
+      if (/^[+\- ]/.test(line) && /[ \t]+$/.test(line)) stats.trimmedLines.push(i + 1);
+    });
   }
-  lines = dedentIfHelpful(lines);
 
-  // Control lines always lose trailing whitespace. Diff body lines also lose it
-  // by default because chat/email pastes nearly always add stray spaces that
-  // would make oldString stop matching. Opt out with keepTrailingWs.
-  const trimBody = opts.keepTrailingWs !== true;
-  lines = lines.map((l) => {
-    if (STRUCTURAL.test(l)) return l.replace(/[ \t]+$/, '');
-    if (trimBody && /^[+\- ]/.test(l)) return l.replace(/[ \t]+$/, '');
-    return l;
-  });
-  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop();
-  while (lines.length && lines[0].trim() === '') lines.shift();
+  const rules = [...builtinRules(opts), ...customRules(opts.rules)];
+  const result = runRules(inputLines, rules, opts);
+  const lines = result.lines;
 
-  return { text: lines.join('\n'), lines, hadFences };
+  stats.hadFences = !!result.state.hadFences;
+  stats.dedented = !!result.state.dedented;
+  stats.strippedGutters = !!result.state.strippedGutters;
+  stats.strippedQuotes = !!result.state.strippedQuotes;
+  stats.rewrites = result.steps.map((s) => ({ rule: s.rule, count: s.count, pass: s.pass }));
+  if (result.exhausted) warnings.push('normalization stopped at the pass limit; the result may not be a normal form');
+
+  if (stats.trimmedLines.length) {
+    const shown = stats.trimmedLines.slice(0, 5).join(', ');
+    const more = stats.trimmedLines.length > 5 ? ` and ${stats.trimmedLines.length - 5} more` : '';
+    warnings.push(
+      `removed trailing whitespace from ${stats.trimmedLines.length} diff line(s) at input line ${shown}${more}; `
+      + 'set SYMBOLIC_KEEP_TRAILING_WS=1 for byte-exact bodies',
+    );
+  }
+
+  return { text: lines.join('\n'), lines, hadFences: stats.hadFences, warnings, stats };
 }
 
 export function isDiffLike(input) {
   const norm = typeof input === 'string' ? normalizeText(input) : input;
   const lines = norm.lines || [];
   return diffScore(lines) >= 2 || /^\*\*\* Begin Patch/m.test(norm.text || '');
+}
+
+/** Extract the first fenced block from a message that looks like a diff. */
+export function firstFencedDiff(input) {
+  const text = String(input ?? '');
+  for (const m of text.matchAll(/(`{3,}|~{3,})[A-Za-z0-9_+-]*\n([\s\S]*?)\1/g)) {
+    const body = m[2];
+    if (isDiffLike(normalizeText(body))) return body;
+  }
+  return null;
 }

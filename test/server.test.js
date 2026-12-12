@@ -48,7 +48,7 @@ test('GET /health and /v1/models', async () => {
   const health = await (await fetch(base + '/health')).json();
   assert.equal(health.ok, true);
   const models = await (await fetch(base + '/v1/models')).json();
-  assert.deepEqual(models.data.map((m) => m.id).sort(), ['symbolic-echo', 'symbolic-edit']);
+  assert.deepEqual(models.data.map((m) => m.id).sort(), ['symbolic-echo', 'symbolic-edit', 'symbolic-review']);
 });
 
 test('non-streaming chat completion returns harness tool_calls', async () => {
@@ -166,4 +166,112 @@ test('optional API key protects the endpoint', async () => {
   });
   assert.equal(allowed.status, 200);
   await new Promise((resolve) => guarded.close(resolve));
+});
+
+test('POST /v1/responses returns a Responses object with function_call output', async () => {
+  const res = await post('/v1/responses', {
+    model: 'symbolic-edit',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: DIFF }] }],
+    tools: [{
+      type: 'function',
+      name: 'edit',
+      parameters: {
+        type: 'object',
+        properties: { path: {}, oldString: {}, newString: {} },
+        required: ['path', 'oldString', 'newString'],
+      },
+    }],
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.object, 'response');
+  assert.equal(body.output[0].type, 'function_call');
+  assert.equal(body.output[0].name, 'edit');
+  assert.equal(JSON.parse(body.output[0].arguments).path, 'src/app.js');
+});
+
+test('POST /v1/messages returns Anthropic tool_use', async () => {
+  const body = await (await post('/v1/messages', {
+    model: 'claude-x',
+    max_tokens: 100,
+    messages: [{ role: 'user', content: [{ type: 'text', text: DIFF }] }],
+    tools: [{
+      name: 'edit',
+      input_schema: {
+        type: 'object',
+        properties: { path: {}, oldString: {}, newString: {} },
+        required: ['path', 'oldString', 'newString'],
+      },
+    }],
+  })).json();
+  assert.equal(body.type, 'message');
+  assert.equal(body.stop_reason, 'tool_use');
+  assert.equal(body.content[0].type, 'tool_use');
+});
+
+test('GET /v1/models/:id, /metrics and unknown model', async () => {
+  const one = await (await fetch(base + '/v1/models/symbolic-edit')).json();
+  assert.equal(one.id, 'symbolic-edit');
+  const missing = await fetch(base + '/v1/models/nope');
+  assert.equal(missing.status, 404);
+  const metrics = await (await fetch(base + '/metrics')).text();
+  assert.match(metrics, /thaum_requests_total/);
+});
+
+test('a non-JSON content type is rejected with 415', async () => {
+  const res = await fetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain' },
+    body: 'hello',
+  });
+  assert.equal(res.status, 415);
+});
+
+test('warnings are exposed as a count and as details', async () => {
+  const messy = '--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-x   \n+y\n';
+  const res = await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: messy }],
+    tools: TOOLS,
+  });
+  assert.equal(res.status, 200);
+  assert.ok(Number(res.headers.get('x-symbolic-warnings')) >= 1);
+  assert.ok(res.headers.get('x-symbolic-warning-details'));
+  assert.ok(res.headers.get('x-symbolic-duration-ms'));
+  assert.ok(res.headers.get('x-request-id'));
+});
+
+test('/reverse and /review endpoints', async () => {
+  const rev = await (await post('/reverse', { text: DIFF })).json();
+  assert.match(rev.patch, /\*\*\* Begin Patch/);
+  assert.match(rev.patch, /\+const b = 2;/);
+  assert.match(rev.patch, /-const b = 3;/);
+
+  const review = await (await post('/review', { text: DIFF })).json();
+  assert.equal(review.report.ok, true);
+});
+
+test('POST /undo, /healthz and /readyz', async () => {
+  const undo = await (await post('/undo', {})).json();
+  assert.ok(Array.isArray(undo.ops));
+  assert.equal(typeof undo.patch, 'string');
+  assert.ok(Array.isArray(undo.warnings));
+
+  const hz = await (await fetch(base + '/healthz')).json();
+  assert.equal(hz.ok, true);
+  const rz = await (await fetch(base + '/readyz')).json();
+  assert.equal(rz.status, 'ready');
+});
+
+test('cache status and server timing are exposed', async () => {
+  const body = {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  };
+  const first = await post('/v1/chat/completions', body);
+  const second = await post('/v1/chat/completions', body);
+  assert.ok(['HIT', 'MISS'].includes(first.headers.get('x-symbolic-cache')));
+  assert.equal(second.headers.get('x-symbolic-cache'), 'HIT');
+  assert.match(second.headers.get('server-timing') || '', /thaum;dur=/);
 });
