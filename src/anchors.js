@@ -37,14 +37,16 @@ const lead = (s) => (s.match(/^[ \t]*/) || [''])[0];
 const collapse = (s) => String(s).replace(/\s+/g, ' ').trim();
 const squash = (s) => String(s).replace(/\s+/g, '');
 
+// A harness appends its notice at the *tail* of what it returned, so every
+// marker is anchored there. Matching anywhere in the text instead would flag
+// any file that merely mentions a marker — this file's own source did.
 const TRUNCATION = [
-  /\.{3}\s*\[\s*truncated\s*\]/i,
-  /\[\s*truncated\s*\]/i,
-  /\(\s*\d+\s+more\s+lines?\s*\)/i,
-  /\.\.\.\s*\(\s*\d+\s+(?:more|additional)\b/i,
-  /\[\.{3}\]/,
-  /<truncated>/i,
-  /\[\s*output\s+truncated/i,
+  /(?:\.{3}|\[\.{3}\])\s*\[\s*truncated\s*\]\s*$/i,
+  /\[\s*truncated\s*\]\s*$/i,
+  /\(\s*\d+\s+more\s+lines?\s*\)\s*$/i,
+  /\.\.\.\s*\(\s*\d+\s+(?:more|additional)\b[^)\n]*\)\s*$/i,
+  /<truncated>\s*$/i,
+  /\[\s*output\s+truncated[^\]\n]*\]\s*$/i,
 ];
 
 /** True when a tool result looks like it was cut off by the harness. */
@@ -52,6 +54,8 @@ export function isTruncated(text) {
   const s = String(text ?? '');
   return TRUNCATION.some((re) => re.test(s));
 }
+
+const TRUNCATED_REASON = 'the read result looks truncated, so it cannot anchor or verify this edit — read the file again with offset/limit and re-send';
 
 // Gutter dialects are data, not code: add a row to support a new harness.
 const GUTTERS = [
@@ -433,11 +437,14 @@ function pickText(texts, old, opts) {
 
 /**
  * Validate every update hunk against the file text the harness returned and
- * rewrite the repairable ones. Non-update ops pass through untouched.
+ * rewrite the repairable ones. Non-update ops pass through untouched. An op
+ * whose only read text looks truncated is refused (dropped and listed in
+ * `refused`) rather than passed through unanchored.
  */
 export function anchorOps(ops, fileTexts, opts = {}) {
   const warnings = [];
   const out = [];
+  const refused = [];
   for (const op of ops || []) {
     if (op.kind !== 'update' || !Array.isArray(op.hunks)) { out.push(op); continue; }
     const all = textsFor(fileTexts, op.path);
@@ -448,8 +455,15 @@ export function anchorOps(ops, fileTexts, opts = {}) {
     const profile = detectProfile(op.path, texts[0] || '', opts);
     const local = profile ? { ...opts, profile } : opts;
     if (!texts.length) {
-      if (all.length) warnings.push(`read result for ${op.path} looks truncated; refusing to anchor against a partial file — request the missing lines (read with offset/limit) and re-send`);
-      out.push(op);
+      // No read at all is fine — the harness's own edit tool will check the
+      // oldString. A read that came back cut off is not: anchoring against the
+      // visible part would emit an oldString from a partial file and "verify" it
+      // against the same partial text. Drop the op and say so; passing it
+      // through unanchored is how a bad edit escapes unreviewed.
+      if (!all.length) { out.push(op); continue; }
+      const reason = `read result for ${op.path} looks truncated; refusing to anchor against a partial file — request the missing lines (read with offset/limit) and re-send`;
+      warnings.push(reason);
+      refused.push({ path: op.path, reason });
       continue;
     }
 
@@ -532,7 +546,7 @@ export function anchorOps(ops, fileTexts, opts = {}) {
     if (!hunks.length) continue; // every hunk was already applied
     out.push({ ...op, hunks });
   }
-  return { ops: out, warnings };
+  return { ops: out, warnings, refused };
 }
 
 /**
@@ -551,13 +565,21 @@ export function verifyOps(ops, fileTexts, opts = {}) {
   const applied = [];
   for (const op of ops || []) {
     if (op.kind === 'add' || op.kind === 'write') {
-      const texts = textsFor(fileTexts, op.path).filter((t) => !isTruncated(t));
-      if (texts.length) { confirmed.push(op.path); applied.push(op.path); }
+      const all = textsFor(fileTexts, op.path);
+      const texts = all.filter((t) => !isTruncated(t));
+      if (texts.length) { confirmed.push(op.path); applied.push(op.path); continue; }
+      if (all.length) problems.push({ path: op.path, reason: TRUNCATED_REASON });
       continue;
     }
     if (op.kind !== 'update') continue;
-    const texts = textsFor(fileTexts, op.path).filter((t) => !isTruncated(t));
-    if (!texts.length) continue;
+    const all = textsFor(fileTexts, op.path);
+    const texts = all.filter((t) => !isTruncated(t));
+    if (!texts.length) {
+      // A cut-off read-back proves nothing either way: reporting it as clean
+      // would confirm a patch nobody checked, so it is a problem, not a skip.
+      if (all.length) problems.push({ path: op.path, reason: TRUNCATED_REASON });
+      continue;
+    }
     const profile = detectProfile(op.path, texts[0] || '', opts);
     const local = profile ? { ...opts, profile } : opts;
 

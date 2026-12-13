@@ -308,6 +308,12 @@ function failureText(hist) {
   return `A tool reported ${String(f.reason).replace(/_/g, ' ')} (${hint}). No changes were applied by this service.`;
 }
 
+function refusalText(refused) {
+  const paths = [...new Set(refused.map((r) => r.path).filter(Boolean))];
+  const which = paths.length === 1 ? 'that file' : 'those files';
+  return `the read result for ${paths.join(', ')} looks truncated, so it cannot anchor or verify this edit. Read ${which} again with offset/limit and re-send the change`;
+}
+
 function terminalText(hist) {
   if (hist.errored) return failureText(hist);
   if (!hist.successfulMutations) return 'No changes were applied by this service.';
@@ -446,6 +452,11 @@ export function decide(body, opts = {}) {
     const targets = parsed.ops.filter((op) => bad.has(op.path));
     const anchored = anchorOps(targets.length ? targets : parsed.ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
+    if (anchored.refused.length) {
+      return textResult(`Verification failed for ${[...bad].join(', ')} — ${refusalText(anchored.refused)}`, {
+        ...meta, format: 'truncated-read', ops: 0,
+      }, inTokens);
+    }
     const fix = planCalls(anchored.ops, tools, { ...opts, prefer: 'edit', idPrefix: 'sym_fix' });
     warnings.push(...fix.notes);
     if (fix.calls.length) {
@@ -470,6 +481,13 @@ export function decide(body, opts = {}) {
     const targets = failingOps(parsed.ops, hist.failures);
     const anchored = anchorOps(targets, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
+    if (anchored.refused.length) {
+      return textResult(
+        `The edit could not be rebuilt: ${refusalText(anchored.refused)}`,
+        { ...meta, format: 'truncated-read', ops: 0 },
+        inTokens,
+      );
+    }
     const plan = planCalls(anchored.ops, tools, { ...opts, idPrefix: 'sym_repair' });
     warnings.push(...plan.notes);
     if (plan.calls.length) {
@@ -600,6 +618,13 @@ export function decide(body, opts = {}) {
     const anchored = anchorOps(ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     ops = anchored.ops;
+    // A truncated read cannot anchor an edit. Dropping the op would report a
+    // success for a file nothing touched, so refuse and ask for the missing lines.
+    if (anchored.refused.length) {
+      return textResult(`Refused: ${refusalText(anchored.refused)}`, {
+        ...meta, format: 'truncated-read', ops: 0,
+      }, inTokens);
+    }
   }
   meta.ops = ops.length;
   meta.receipts = receiptsOf(ops);

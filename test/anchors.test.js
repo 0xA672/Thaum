@@ -133,6 +133,68 @@ test('truncated read results are detected and never anchored', () => {
   const { ops } = parseAny(DIFF);
   const anchored = anchorOps(ops, new Map([['x.js', ['... [truncated]']]]));
   assert.ok(anchored.warnings.some((w) => /truncated/.test(w)));
+  // The op is refused, not emitted unanchored: an unanchored edit lands unchecked.
+  assert.deepEqual(anchored.ops, []);
+  assert.deepEqual(anchored.refused.map((r) => r.path), ['x.js']);
+  // A cut-off read-back can never be reported as verified either.
+  const v = verifyOps(ops, new Map([['x.js', ['... [truncated]']]]));
+  assert.deepEqual(v.confirmed, []);
+  assert.match(v.problems[0].reason, /truncated/);
+});
+
+test('a file that merely mentions a truncation marker is not truncated', () => {
+  // The bug: this file's own source matched its own TRUNCATION table, so it
+  // could never be anchored, verified, or re-anchored.
+  const source = [
+    'const TRUNCATION = [',
+    '  /<truncated>/i,',
+    '  /\\.\\.\\.\\s*\\[\\s*truncated\\s*\\]/i,',
+    '  /\\(\\s*\\d+\\s+more\\s+lines?\\s*\\)/i,',
+    '  /\\[\\s*transcript\\s*\\]/i,',
+    '];',
+    'export const note = [...args]; // (3 more lines) ... (5 more) [truncated] <truncated>',
+    'export function isTruncated(text) { return TRUNCATION.some((re) => re.test(text)); }',
+  ].join('\n');
+  assert.equal(isTruncated(source), false);
+  // Notices at the tail still count, with or without a trailing newline.
+  assert.equal(isTruncated(`${source}\n... [truncated]`), true);
+  assert.equal(isTruncated('a\n(3 more lines)\n'), true);
+  assert.equal(isTruncated('<truncated>\n'), true);
+  assert.equal(isTruncated('... (5 more lines)'), true);
+  // A marker mid-file is a mention, not a cut-off.
+  assert.equal(isTruncated('(3 more lines)\nconst a = 1;'), false);
+});
+
+test('an edit to a file that mentions truncation can still be anchored and verified', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../src/anchors.js', import.meta.url), 'utf8');
+  assert.ok(source.includes('const TRUNCATION = ['), 'fixture drifted');
+  assert.equal(isTruncated(source), false);
+
+  const op = {
+    kind: 'update',
+    path: 'src/anchors.js',
+    hunks: [{
+      changes: [
+        { type: 'del', text: 'const TRUNCATION = [' },
+        { type: 'add', text: 'const TRUNCATION = [ // test' },
+      ],
+      startOld: null,
+      startNew: null,
+    }],
+  };
+  const anchored = anchorOps([op], new Map([['src/anchors.js', [source]]]));
+  assert.deepEqual(anchored.refused, []);
+  assert.equal(anchored.ops.length, 1);
+  assert.equal(anchored.ops[0].hunks[0].receipt.tier, 'exact');
+  assert.equal(hunkNew(anchored.ops[0].hunks[0]), 'const TRUNCATION = [ // test');
+
+  const after = source.replace('const TRUNCATION = [', 'const TRUNCATION = [ // test');
+  const v = verifyOps(anchored.ops, new Map([['src/anchors.js', [after]]]), {
+    preTexts: new Map([['src/anchors.js', [source]]]),
+  });
+  assert.deepEqual(v.problems, []);
+  assert.deepEqual(v.confirmed, ['src/anchors.js']);
 });
 
 test('stripLineNumbers handles cat -n and rejects non-monotonic numbers', () => {

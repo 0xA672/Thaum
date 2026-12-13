@@ -172,6 +172,55 @@ test('a failed verification emits a corrective edit', () => {
   assert.match(turn3.toolCalls[0].id, /^sym_fix/);
 });
 
+test('a truncated read-back is refused, never reported as verified', () => {
+  const verifyCfg = { ...cfg, verify: true };
+  const edit = decide(req([{ role: 'user', content: DIFF }]), verifyCfg).toolCalls[0];
+  const messages2 = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
+  ];
+  const read = decide(req(messages2), verifyCfg).toolCalls[0];
+  const messages3 = [
+    ...messages2,
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n... [truncated]' },
+  ];
+  const turn3 = decide(req(messages3), verifyCfg);
+  assert.equal(turn3.mode, 'text');
+  assert.equal(turn3.meta.format, 'truncated-read');
+  assert.match(turn3.text, /truncated/);
+  assert.match(turn3.text, /offset\/limit/);
+  assert.doesNotMatch(turn3.text, /Verified/);
+});
+
+test('a read-back that merely mentions a truncation marker still verifies', () => {
+  // The bug: markers matched anywhere, so any file containing them — this
+  // repo's own src/anchors.js — could never be confirmed or anchored.
+  const verifyCfg = { ...cfg, verify: true };
+  const edit = decide(req([{ role: 'user', content: DIFF }]), verifyCfg).toolCalls[0];
+  const messages2 = [
+    { role: 'user', content: DIFF },
+    assistantCall(edit, 'edit'),
+    { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
+  ];
+  const read = decide(req(messages2), verifyCfg).toolCalls[0];
+  const readBack = [
+    '1: const a = 1;',
+    '2: const b = 3;',
+    '3: // (3 more lines) ... [truncated] <truncated> [...]',
+    '4: const c = 4;',
+  ].join('\n');
+  const messages3 = [
+    ...messages2,
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: readBack },
+  ];
+  const turn3 = decide(req(messages3), verifyCfg);
+  assert.equal(turn3.mode, 'text');
+  assert.match(turn3.text, /Verified 1 change/);
+});
+
 test('an acknowledgement recalls the diff from an earlier turn', () => {
   const messages = [
     { role: 'user', content: DIFF },
