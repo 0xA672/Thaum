@@ -55,12 +55,33 @@ export function rememberApplied(patchText, ops) {
   save();
 }
 
-/** Mark every planned patch confirmed after a successful mutating tool result. */
-export function confirmAllPending() {
+/**
+ * Mark planned patches confirmed after a successful mutating tool result.
+ *
+ * `paths` narrows the confirmation to entries that touch one of those files. A
+ * blanket confirm is how an unrelated planned patch got silently treated as
+ * landed and became an undo target, so callers with per-path results pass them.
+ */
+export function confirmAllPending(paths = null) {
   load();
+  const wanted = paths ? new Set([...paths].filter(Boolean)) : null;
+  if (wanted && !wanted.size) return;
+  const touches = (entry) => {
+    if (!wanted) return true;
+    for (const op of entry.ops || []) {
+      if (op.kind === 'move') {
+        if (wanted.has(op.from) || wanted.has(op.to)) return true;
+        continue;
+      }
+      if (wanted.has(op.path)) return true;
+    }
+    return false;
+  };
   let changed = false;
   for (const e of entries) {
-    if (e.status !== 'confirmed') { e.status = 'confirmed'; changed = true; }
+    if (e.status === 'confirmed' || !touches(e)) continue;
+    e.status = 'confirmed';
+    changed = true;
   }
   if (changed) save();
 }

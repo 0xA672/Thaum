@@ -158,7 +158,11 @@ function cmdApply(opts) {
   if (result.errors.length) process.exit(1);
   if (!opts.dryRun) {
     rememberApplied(parsed.normalized, parsed.ops);
-    confirmAllPending();
+    const mutated = result.results
+      .filter((r) => r.action !== 'already-applied' && r.action !== 'would-edit')
+      .map((r) => r.path || r.to)
+      .filter(Boolean);
+    confirmAllPending(mutated);
   }
 }
 

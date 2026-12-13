@@ -9,11 +9,13 @@ import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName,
 } from './tool-adapter.js';
 import { anchorOps, verifyOps, candidateTexts } from './anchors.js';
+import { preImages } from './apply.js';
+import { resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
 import { reverseOps } from './reverse.js';
 import { rememberApplied, confirmAllPending, lastConfirmed } from './history.js';
-import { createLru, hashText } from './cache.js';
+import { createLru, hashText, configFingerprint } from './cache.js';
 
 const approxTokens = (s) => Math.ceil(String(s ?? '').length / 4);
 
@@ -138,13 +140,19 @@ function analyzeHistory(messages) {
   }
 
   const failures = [];
+  const mutatedPaths = new Set();
   let successfulMutations = 0;
   for (const { m, id, text } of toolMsgs) {
     const call = callById.get(id);
     if (!call || isHelperKind(call.kind)) continue;
     const structured = structuredError(m);
     const looksError = structured === true || (structured === null && FAILURE_RE.test(text));
-    if (!looksError) { successfulMutations += 1; continue; }
+    if (!looksError) {
+      successfulMutations += 1;
+      const p = pathOf(call.args);
+      if (p) mutatedPaths.add(normalizePath(p));
+      continue;
+    }
     failures.push({
       id,
       kind: call.kind,
@@ -221,6 +229,7 @@ function analyzeHistory(messages) {
     fixAttempted,
     mutatingCallCount,
     successfulMutations,
+    mutatedPaths,
     editsAfterUser,
     toolResults: toolMsgs.length > 0,
     errored: unresolved.length > 0,
@@ -332,8 +341,24 @@ function toolsResult(calls, meta, inTokens) {
   };
 }
 
+/**
+ * Pre-images of the files we last wrote, keyed by path. They are the base of the
+ * three-way merge that repairs a stale hunk, so they are only loaded for update
+ * ops and never persist anything.
+ */
+function preImageBases(opts) {
+  if (opts.repairStale === false) return null;
+  try {
+    const map = preImages(opts.root ? resolve(opts.root) : process.cwd());
+    return map.size ? map : null;
+  } catch (err) {
+    if (process.env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] pre-images unavailable: ${err.message}`);
+    return null;
+  }
+}
+
 function parseCached(payload, opts) {
-  const key = `${opts.keepTrailingWs ? 1 : 0}:${opts.gutter === false ? 0 : 1}:${opts.root || ''}:${hashText(payload)}`;
+  const key = `${configFingerprint(opts)}:${hashText(payload)}`;
   const hit = PARSE_CACHE.get(key);
   if (hit) return { ...hit, cached: true };
   const norm = normalizeText(payload, opts);
@@ -397,6 +422,8 @@ export function decide(body, opts = {}) {
   const meta = {
     model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens, cache: cached ? 'HIT' : 'MISS',
   };
+  const bases = parsed.ops.some((o) => o.kind === 'update') ? preImageBases(opts) : null;
+  const anchorOpts = bases ? { ...opts, bases } : opts;
 
   // symbolic-review: deterministic lint, never tool calls.
   if (model.includes('review') || body.symbolic_review === true) {
@@ -410,14 +437,14 @@ export function decide(body, opts = {}) {
   if (hist.verifyPending && !hist.fixAttempted) {
     const checked = verifyOps(parsed.ops, hist.fileTexts, { ...opts, preTexts: hist.preTexts });
     if (!checked.problems.length) {
-      confirmAllPending();
+      confirmAllPending(checked.confirmed);
       return textResult(`Verified ${checked.confirmed.length || parsed.ops.length} change(s).`, {
         ...meta, format: 'verified', ops: parsed.ops.length,
       }, inTokens);
     }
     const bad = new Set(checked.problems.map((p) => p.path));
     const targets = parsed.ops.filter((op) => bad.has(op.path));
-    const anchored = anchorOps(targets.length ? targets : parsed.ops, hist.fileTexts, opts);
+    const anchored = anchorOps(targets.length ? targets : parsed.ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     const fix = planCalls(anchored.ops, tools, { ...opts, prefer: 'edit', idPrefix: 'sym_fix' });
     warnings.push(...fix.notes);
@@ -441,7 +468,7 @@ export function decide(body, opts = {}) {
   // --- repair turn: we asked for the file, now rebuild the failing edit --------
   if (hist.repairPending && !hist.repairAttempted) {
     const targets = failingOps(parsed.ops, hist.failures);
-    const anchored = anchorOps(targets, hist.fileTexts, opts);
+    const anchored = anchorOps(targets, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     const plan = planCalls(anchored.ops, tools, { ...opts, idPrefix: 'sym_repair' });
     warnings.push(...plan.notes);
@@ -504,7 +531,7 @@ export function decide(body, opts = {}) {
         }
       }
     }
-    if (hist.successfulMutations > 0 && !hist.errored) confirmAllPending();
+    if (hist.successfulMutations > 0 && !hist.errored) confirmAllPending(hist.mutatedPaths);
     return textResult(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
   }
 
@@ -570,7 +597,7 @@ export function decide(body, opts = {}) {
   }
 
   if (ops.some((o) => o.kind === 'update')) {
-    const anchored = anchorOps(ops, hist.fileTexts, opts);
+    const anchored = anchorOps(ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     ops = anchored.ops;
   }

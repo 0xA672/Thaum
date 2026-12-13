@@ -145,6 +145,32 @@ export function auditJournal(root) {
   return { ok: true, entries: entries.length, head: prev };
 }
 
+/**
+ * Latest pre-image per path, read from the content-addressed backups.
+ *
+ * A backup is the file exactly as it was before our last write, which is the
+ * bytes the harness read when the patch was written. That makes it the base of a
+ * three-way merge: base = pre-image, current = the file now, desired = the patch.
+ * @returns {Map<string, string>} repo-relative path -> file text
+ */
+export function preImages(root, opts = {}) {
+  const limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Number(opts.limit) : 16;
+  const out = new Map();
+  const entries = journalEntries(root);
+  for (let i = entries.length - 1; i >= 0 && out.size < limit; i -= 1) {
+    const e = entries[i];
+    if (!e.backup || out.has(e.path)) continue;
+    try {
+      const buf = readFileSync(join(journalDir(root), 'backups', e.backup));
+      if (buf.includes(0)) continue; // binary files are not merge bases
+      out.set(e.path, buf.toString('utf8'));
+    } catch {
+      // A pruned backup is not an error: the hunk simply stays stale.
+    }
+  }
+  return out;
+}
+
 /** Restore the most recent apply transaction (all journal rows sharing a txn). */
 export function recoverLast(root) {
   const entries = journalEntries(root);
@@ -202,6 +228,39 @@ function withLock(root, fn) {
 }
 
 /* ---------------------------------- apply --------------------------------- */
+
+/**
+ * Results for a patch that already landed: the same ops hash exists in the
+ * journal and every file that transaction wrote still holds exactly those bytes.
+ * Anything else (a file changed underneath, a missing row) falls through to a
+ * real apply, so a replay can never mask drift.
+ */
+function replayOf(root, idem) {
+  if (!idem) return null;
+  const entries = journalEntries(root);
+  let at = -1;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].idem === idem) { at = i; break; }
+  }
+  if (at < 0) return null;
+  const txn = entries[at].txn;
+  const results = [];
+  for (const row of entries.filter((e) => e.txn === txn)) {
+    const abs = containedPath(root, row.path);
+    if (!abs) return null;
+    if (row.after == null) {
+      if (existsSync(abs)) return null;
+    } else {
+      try {
+        if (sha1(readFileSync(abs)) !== row.after) return null;
+      } catch {
+        return null;
+      }
+    }
+    results.push({ kind: row.op === 'delete' ? 'delete' : 'update', path: row.path, action: 'already-applied' });
+  }
+  return results.length ? results : null;
+}
 
 /**
  * @returns {{applied:number, dryRun:boolean, results:Array, errors:string[], blocked?:boolean, journal?:string}}
@@ -384,47 +443,79 @@ export function applyOpsToDisk(ops, opts = {}) {
   const applied = results.filter((r) => r.action !== 'already-applied' && r.action !== 'would-edit').length;
   if (errors.length || dryRun) return { applied, dryRun, results, errors };
 
-  const txn = `${Date.now().toString(36)}-${process.pid}`;
   const journalPath = join(journalDir(rootAbs), 'journal.jsonl');
+  // Hash of the ops themselves: an agent that retries the same patch is
+  // recognized as already applied at the transaction level, instead of writing a
+  // duplicate transaction (and a duplicate backup) on every retry.
+  const idem = sha1(JSON.stringify(ops || []));
+  const replay = replayOf(rootAbs, idem);
+  if (replay) {
+    return {
+      applied: 0, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
+    };
+  }
+
+  const txn = `${Date.now().toString(36)}-${process.pid}`;
 
   withLock(rootAbs, () => {
     const existing = journalEntries(rootAbs);
     let prevHash = existing.length ? String(existing[existing.length - 1].hash || '') : '';
-    // Write non-deleted files first, deletions last, so a crash leaves extra
-    // files rather than a hole. Every row carries the same txn id.
-    const ordered = [...touched].sort((a, b) => {
-      const sa = state.get(a);
-      const sb = state.get(b);
-      return Number(sa.deleted) - Number(sb.deleted);
-    });
+    // Non-deleted files first, deletions last, so a crash leaves extra files
+    // rather than a hole. Every row carries the same txn id.
+    const ordered = [...touched].sort(
+      (a, b) => Number(state.get(a).deleted) - Number(state.get(b).deleted),
+    );
+
+    const plan = [];
     for (const abs of ordered) {
       const st = state.get(abs);
       const rel = relative(rootAbs, abs).replace(/\\/g, '/');
-      if (st.deleted) {
-        const backup = st.original ? backupBuffer(rootAbs, st.original) : null;
-        prevHash = appendJournal(rootAbs, {
-          txn, at: new Date().toISOString(), op: 'delete', path: rel, before: backup, after: null, backup,
-        }, prevHash);
-        if (existsSync(abs)) rmSync(abs, { force: true });
-        continue;
-      }
-      const next = encodeText(st.text, { bom: st.bom, eol: st.eol });
-      const nextBuf = Buffer.from(next, 'utf8');
+      if (st.deleted) { plan.push({ abs, rel, st, nextBuf: null }); continue; }
+      const nextBuf = Buffer.from(encodeText(st.text, { bom: st.bom, eol: st.eol }), 'utf8');
       if (st.original && st.original.equals(nextBuf)) continue;
-      const backup = st.original ? backupBuffer(rootAbs, st.original) : null;
+      plan.push({ abs, rel, st, nextBuf });
+    }
+
+    // Phase 1: stage every new body next to its target. Nothing in the worktree
+    // changes until all of them are staged, so a failure here (disk full, a
+    // permission, a name collision) leaves the tree exactly as it was instead of
+    // half-applied.
+    const staged = [];
+    try {
+      for (const p of plan) {
+        if (!p.nextBuf) continue;
+        mkdirSync(dirname(p.abs) || '.', { recursive: true });
+        p.tmp = `${p.abs}.thaum-${process.pid}-${Date.now()}.tmp`;
+        writeFileSync(p.tmp, p.nextBuf);
+        staged.push(p);
+      }
+    } catch (err) {
+      for (const s of staged) {
+        try { rmSync(s.tmp, { force: true }); } catch { /* temp already gone */ }
+      }
+      throw err;
+    }
+
+    // Phase 2: journal the whole transaction, then move everything into place.
+    for (const p of plan) {
+      const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
       prevHash = appendJournal(rootAbs, {
         txn,
+        idem,
         at: new Date().toISOString(),
-        op: st.original ? 'write' : 'create',
-        path: rel,
+        op: p.nextBuf ? (p.st.original ? 'write' : 'create') : 'delete',
+        path: p.rel,
         before: backup,
-        after: sha1(nextBuf),
+        after: p.nextBuf ? sha1(p.nextBuf) : null,
         backup,
-        mode: st.mode,
+        mode: p.st.mode,
       }, prevHash);
-      writeAtomic(abs, nextBuf);
-      if (st.mode != null) {
-        try { chmodSync(abs, st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+    }
+    for (const p of plan) {
+      if (!p.nextBuf) { if (existsSync(p.abs)) rmSync(p.abs, { force: true }); continue; }
+      renameSync(p.tmp, p.abs);
+      if (p.st.mode != null) {
+        try { chmodSync(p.abs, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
       }
     }
   });

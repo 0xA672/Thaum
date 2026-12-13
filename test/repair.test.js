@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decide, classifyFailure } from '../src/respond.js';
-import { clearHistory } from '../src/history.js';
+import {
+  clearHistory, rememberApplied, confirmAllPending, recallApplied,
+} from '../src/history.js';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { applyOpsToDisk } from '../src/apply.js';
 
 const fn = (name, props, required = []) => ({
   type: 'function',
@@ -230,6 +236,17 @@ test('undo refuses when the patch was only planned, never confirmed', () => {
   assert.match(undo.text, /No confirmed patch/);
 });
 
+test('confirmation is scoped to the paths that actually changed', () => {
+  clearHistory();
+  rememberApplied('patch-a', [{ kind: 'update', path: 'a.js', hunks: [] }]);
+  rememberApplied('patch-b', [{ kind: 'update', path: 'b.js', hunks: [] }]);
+  confirmAllPending(new Set(['a.js']));
+  assert.equal(recallApplied('patch-a').status, 'confirmed');
+  // The unrelated patch never landed, so undo must not treat it as a target.
+  assert.equal(recallApplied('patch-b').status, 'planned');
+  clearHistory();
+});
+
 test('parallel_tool_calls:false emits one call per turn', () => {
   const twoFiles = [
     '--- a/a.js', '+++ b/a.js', '@@ -1 +1 @@', '-a1', '+a2',
@@ -248,4 +265,34 @@ test('parallel_tool_calls:false emits one call per turn', () => {
   const turn2 = decide(req(messages, { parallel_tool_calls: false }), cfg);
   assert.equal(turn2.mode, 'tools');
   assert.equal(turn2.toolCalls[0].args.path, 'b.js');
+});
+
+test('a stale paste is repaired from the journal pre-image end to end', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'thaum-repair-'));
+  writeFileSync(join(dir, 'app.js'), 'line1\nline2\nline3\nline4\n');
+  // Our earlier write produced the current file; its pre-image is what the paste
+  // was written against, so the journal already holds the three-way base.
+  applyOpsToDisk(
+    [{ kind: 'write', path: 'app.js', content: 'LINE1\nline2\nline3\nline4\n' }],
+    { root: dir },
+  );
+
+  const stale = [
+    '--- a/app.js', '+++ b/app.js', '@@ -1,4 +1,4 @@',
+    ' line1', ' line2', '-line3', '+LINE3', ' line4',
+  ].join('\n');
+  const read = { id: 'call_read_app', name: 'read', args: { path: 'app.js' } };
+  const messages = [
+    { role: 'user', content: 'look at app.js' },
+    assistantCall(read, 'read'),
+    { role: 'tool', tool_call_id: read.id, content: 'LINE1\nline2\nline3\nline4\n' },
+    { role: 'user', content: stale },
+  ];
+
+  const result = decide(req(messages), { ...cfg, root: dir });
+  assert.equal(result.mode, 'tools');
+  assert.equal(result.toolCalls[0].name, 'edit');
+  assert.equal(result.toolCalls[0].args.oldString, 'LINE1\nline2\nline3\nline4\n');
+  assert.equal(result.toolCalls[0].args.newString, 'LINE1\nline2\nLINE3\nline4\n');
+  assert.ok(result.meta.warnings.some((w) => /repaired by a three-way merge/.test(w)));
 });

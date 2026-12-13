@@ -238,6 +238,11 @@ export function recordOutcome(result, extra = {}) {
   record('response', tags);
   for (const r of meta.receipts || []) {
     record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique' });
+    // How far the anchor sat from where the paste said it belonged, and how much
+    // context had to be grown to make it unique. These are the per-hunk signals
+    // `thaum learn` proposes per-repo settings from.
+    if (Number.isFinite(r.drift)) observe('anchor_drift', r.drift, { tier: r.tier });
+    if (Number.isFinite(r.pad)) observe('anchor_pad', r.pad, { tier: r.tier });
   }
   if (Number.isFinite(extra.ms)) observe('response_ms', extra.ms, { dialect: extra.dialect });
   if (Number.isFinite(meta.inTokens)) observe('in_tokens', meta.inTokens);

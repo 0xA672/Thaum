@@ -148,7 +148,9 @@ test('the failure lexicon tells the user what to do next', () => {
   const applied = anchorOps(ops, new Map([['x.js', ['new']]]));
   assert.match(applied.warnings.join('\n'), /nothing to do/);
 
-  const ambiguous = anchorOps(ops, new Map([['x.js', ['old\nold\nold']]]), { maxContext: 0 });
+  // Without a usable @@ header there is no prior, so true ambiguity still warns.
+  const noHeader = ops.map((op) => ({ ...op, hunks: op.hunks.map((h) => ({ ...h, startOld: null })) }));
+  const ambiguous = anchorOps(noHeader, new Map([['x.js', ['old\nold\nold']]]), { maxContext: 0 });
   assert.match(ambiguous.warnings.join('\n'), /replace all/);
 
   const truncated = anchorOps(ops, new Map([['x.js', ['old\n... [truncated]']]]));

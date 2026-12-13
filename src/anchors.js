@@ -8,8 +8,15 @@
 //   collapsed -> whitespace runs differ (tabs vs spaces, double spaces)
 //   fuzzy     -> only non-whitespace characters match (opt-in, always warns)
 //
+// Two pieces of evidence are used on top of that. The `@@ -N` header is a prior:
+// among ambiguous candidates it picks the one nearest the header's line, within a
+// drift window, and is ignored when it agrees with none of them. And when the
+// journal holds the pre-image of the file, a stale hunk is repaired by a
+// three-way merge (base -> current -> desired) instead of being refused.
+//
 // Outcomes:
 //   none + newString present -> already applied (not stale)
+//   none + pre-image         -> repaired by merge, or reported as a conflict
 //   none                     -> stale
 //   >1                       -> grow context until unique
 //
@@ -20,6 +27,7 @@ import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import { findTokenMatches } from './unify.js';
 import { detectProfile } from './lang-profile.js';
+import { merge3, changesBetween } from './merge3.js';
 
 const sha256 = (s) => createHash('sha256').update(String(s)).digest('hex');
 const digest = (s) => sha256(s).slice(0, 16);
@@ -97,17 +105,28 @@ export function candidateTexts(raw) {
   return out;
 }
 
+/**
+ * How many distinct places can this needle sit in? The unit is a line start, not
+ * a byte offset: two hits on the same line are one placement ("aa" inside "aaa"
+ * is not ambiguous), while a block repeated on consecutive lines is genuinely
+ * ambiguous. `locate`'s exact tier counts in the same unit, so an anchor that is
+ * unique here is never sent through re-anchoring as if it were not.
+ */
 export function countOccurrences(haystack, needle) {
   const hay = String(haystack ?? '');
   const target = String(needle ?? '');
   if (!target) return 0;
-  let count = 0;
+  const starts = new Set();
   let i = 0;
   while ((i = hay.indexOf(target, i)) !== -1) {
-    count += 1;
-    i += 1;
+    starts.add(lineStartOf(hay, i));
+    // Every further hit on this line maps to the same start, so resume at the
+    // next line instead of rescanning the rest of this one.
+    const nl = hay.indexOf('\n', i);
+    if (nl === -1) break;
+    i = nl + 1;
   }
-  return count;
+  return starts.size;
 }
 
 function lineStartOf(text, byteIndex) {
@@ -120,10 +139,14 @@ function tierIndices(lines, targetLines, keyFn) {
   const out = [];
   const n = targetLines.length;
   if (!n) return out;
-  for (let i = 0; i + n <= lines.length; i += 1) {
+  // Key each line once: the old shape recomputed the key of every file line for
+  // every candidate offset, which is O(lines * target) copies per tier.
+  const hay = lines.map((line) => keyFn(line));
+  const want = targetLines.map((line) => keyFn(line));
+  for (let i = 0; i + n <= hay.length; i += 1) {
     let ok = true;
     for (let j = 0; j < n; j += 1) {
-      if (keyFn(lines[i + j]) !== keyFn(targetLines[j])) { ok = false; break; }
+      if (hay[i + j] !== want[j]) { ok = false; break; }
     }
     if (ok) out.push(i);
   }
@@ -136,36 +159,104 @@ const KEY_FNS = {
   fuzzy: squash,
 };
 
+/**
+ * For an indentation-significant language a dedent is not "loose" whitespace:
+ * it changes which block the line belongs to, so a `loose`/`collapsed` match
+ * there would re-anchor a hunk into a different scope. Those tiers then require
+ * the same leading whitespace. Blank lines carry no indentation of their own, so
+ * they stay free to match.
+ */
+const withIndent = (keyFn) => (line) => {
+  const s = String(line);
+  return s.trim() ? `${lead(s)}\u0000${keyFn(s)}` : '';
+};
+
+const INDENT_KEY_FNS = {
+  loose: withIndent((s) => s.trim()),
+  collapsed: withIndent(collapse),
+  // fuzzy already drops all whitespace, so it cannot be tightened this way; it is
+  // opt-in and always warns.
+  fuzzy: squash,
+};
+
+function keyFns(opts) {
+  return opts?.profile?.indentSignificant ? INDENT_KEY_FNS : KEY_FNS;
+}
+
+/** How far the header's line number may drift before we stop trusting it. */
+const DRIFT_WINDOW = 200;
+
+/**
+ * The `@@ -N` header is a prior, not gospel. It decides only between candidates
+ * the content match already produced, and only inside `driftWindow` lines; when
+ * no candidate is that close the prior is discarded and content matching alone
+ * decides. That is what turns "matches N regions" into a confident anchor for
+ * the very common case of a repeated line (`}`, `return;`, a bare `import`).
+ */
+function narrowByPrior(indices, priorLine, window) {
+  if (!Number.isFinite(priorLine) || indices.length < 2) return null;
+  let best = null;
+  let drift = Infinity;
+  for (const start of indices) {
+    const d = Math.abs(start - priorLine);
+    if (d < drift) { drift = d; best = start; }
+  }
+  if (best == null || drift > window) return null;
+  return { start: best, drift };
+}
+
 /** Where does oldString sit in fileText, and how well does it match? */
 export function locate(fileText, oldString, opts = {}) {
   const text = String(fileText ?? '');
   const old = String(oldString ?? '');
   if (!old) return { kind: 'context-free', count: 0, indices: [] };
 
+  const prior = Number.isFinite(opts.startOld) ? Number(opts.startOld) - 1 : null;
+  const window = Number.isFinite(opts.driftWindow) ? opts.driftWindow : DRIFT_WINDOW;
+  const done = (kind, indices) => {
+    const narrowed = indices.length > 1 ? narrowByPrior(indices, prior, window) : null;
+    const picked = narrowed ? [narrowed.start] : indices;
+    const drift = prior != null && picked.length === 1 ? Math.abs(picked[0] - prior) : null;
+    return {
+      kind,
+      count: picked.length,
+      indices: picked,
+      candidates: indices.length,
+      prior: Boolean(narrowed),
+      drift,
+    };
+  };
+
   const exactStarts = [];
+  const seen = new Set();
   let i = 0;
   while ((i = text.indexOf(old, i)) !== -1) {
-    exactStarts.push(lineStartOf(text, i));
-    i += old.length;
+    const start = lineStartOf(text, i);
+    if (!seen.has(start)) { seen.add(start); exactStarts.push(start); }
+    // Hits further along this line share the start above; skip to the next line.
+    const nl = text.indexOf('\n', i);
+    if (nl === -1) break;
+    i = nl + 1;
   }
-  if (exactStarts.length) return { kind: 'exact', count: exactStarts.length, indices: exactStarts };
+  if (exactStarts.length) return done('exact', exactStarts);
 
   const lines = text.split('\n');
   const oldLines = old.split('\n');
+  const fns = keyFns(opts);
   const tiers = ['loose', 'collapsed'];
   for (const kind of tiers) {
-    const indices = tierIndices(lines, oldLines, KEY_FNS[kind]);
-    if (indices.length) return { kind, count: indices.length, indices };
+    const indices = tierIndices(lines, oldLines, fns[kind]);
+    if (indices.length) return done(kind, indices);
   }
   if (opts.unify !== false) {
     const indices = findTokenMatches(lines, oldLines, opts.profile);
-    if (indices.length) return { kind: 'unified', count: indices.length, indices };
+    if (indices.length) return done('unified', indices);
   }
   if (opts.fuzzy) {
-    const indices = tierIndices(lines, oldLines, KEY_FNS.fuzzy);
-    if (indices.length) return { kind: 'fuzzy', count: indices.length, indices };
+    const indices = tierIndices(lines, oldLines, fns.fuzzy);
+    if (indices.length) return done('fuzzy', indices);
   }
-  return { kind: 'none', count: 0, indices: [] };
+  return done('none', []);
 }
 
 function reindent(text, base) {
@@ -251,7 +342,7 @@ export function reanchorHunk(fileText, hunk, opts = {}) {
   const loc = locate(text, old, opts);
   const starts = [...new Set(loc.indices || [])].slice(0, 24);
   if (!starts.length) return null;
-  const keyFn = KEY_FNS[loc.kind] || KEY_FNS.loose;
+  const keyFn = keyFns(opts)[loc.kind] || keyFns(opts).loose;
   const countMatches = (targetLines) => (loc.kind === 'unified'
     ? findTokenMatches(lines, targetLines, opts.profile).length
     : tierIndices(lines, targetLines, keyFn).length);
@@ -286,6 +377,8 @@ export function reanchorHunk(fileText, hunk, opts = {}) {
         kind: loc.kind,
         unique: true,
         append: false,
+        drift: loc.drift ?? null,
+        prior: loc.prior === true,
       };
     }
   }
@@ -294,8 +387,38 @@ export function reanchorHunk(fileText, hunk, opts = {}) {
 
 function textsFor(fileTexts, path) {
   if (!fileTexts) return [];
-  if (typeof fileTexts.get === 'function') return fileTexts.get(path) || [];
-  return fileTexts[path] || [];
+  const raw = typeof fileTexts.get === 'function' ? fileTexts.get(path) : fileTexts[path];
+  if (!raw) return [];
+  return Array.isArray(raw) ? raw : [String(raw)];
+}
+
+const driftField = (loc) => (Number.isFinite(loc?.drift) ? { drift: loc.drift } : {});
+
+/**
+ * Repair a stale hunk from the pre-image instead of refusing it.
+ *
+ * `base` is the bytes our last write replaced, `current` is the file as it is
+ * now, and the desired text is the base with this hunk's oldString swapped for
+ * its newString. A clean three-way merge means the hunk's region was untouched
+ * under the paste, so the edit can land unchanged; a conflict is reported, never
+ * guessed at. Returns null when there is no usable pre-image, which leaves the
+ * hunk stale.
+ */
+function repairStale(baseText, currentText, hunk, opts) {
+  const old = hunkOld(hunk);
+  const want = hunkNew(hunk);
+  const base = String(baseText ?? '');
+  if (!base || !old || opts.repairStale === false) return null;
+  const baseLoc = locate(base, old, { ...opts, unify: false, startOld: null });
+  if (baseLoc.kind !== 'exact' || baseLoc.count !== 1) return null;
+  const at = base.indexOf(old);
+  if (at < 0) return null;
+  const desired = base.slice(0, at) + want + base.slice(at + old.length);
+  const current = String(currentText ?? '');
+  const merged = merge3(base, current, desired);
+  if (!merged.ok) return { conflict: true, conflicts: merged.conflicts, text: merged.text };
+  const changes = changesBetween(current, merged.text);
+  return { conflict: false, changes, edits: changes.filter((c) => c.type !== 'ctx').length };
 }
 
 function pickText(texts, old, opts) {
@@ -319,6 +442,9 @@ export function anchorOps(ops, fileTexts, opts = {}) {
     if (op.kind !== 'update' || !Array.isArray(op.hunks)) { out.push(op); continue; }
     const all = textsFor(fileTexts, op.path);
     const texts = all.filter((t) => !isTruncated(t));
+    // Pre-images of this path from the journal: the three-way base for merging a
+    // paste that is older than the file. Absent unless the caller supplies them.
+    const bases = textsFor(opts.bases, op.path).filter((t) => !isTruncated(t));
     const profile = detectProfile(op.path, texts[0] || '', opts);
     const local = profile ? { ...opts, profile } : opts;
     if (!texts.length) {
@@ -341,12 +467,27 @@ export function anchorOps(ops, fileTexts, opts = {}) {
         continue;
       }
 
-      const picked = pickText(texts, old, local);
+      // The hunk header's old-file line number is a prior for this hunk alone.
+      const hunkOpts = Number.isFinite(h.startOld) ? { ...local, startOld: h.startOld } : local;
+      const picked = pickText(texts, old, hunkOpts);
       if (!picked) {
         const want = hunkNew(h);
-        if (want && texts.some((t) => locate(t, want, local).count >= 1)) {
+        if (want && texts.some((t) => locate(t, want, hunkOpts).count >= 1)) {
           warnings.push(`already applied on ${op.path}: nothing to do — this already landed, so the harness re-sent it`);
           continue;
+        }
+        const repaired = repairStale(bases[0], texts[0], h, hunkOpts);
+        if (repaired && !repaired.conflict) {
+          warnings.push(`stale hunk on ${op.path} repaired by a three-way merge against the pre-image: the region the paste edits was untouched underneath, so the edit lands where it was meant to`);
+          hunks.push({
+            ...h,
+            changes: repaired.changes,
+            receipt: { tier: 'merge3', pad: 0, anchorSha: digest(old), unique: true },
+          });
+          continue;
+        }
+        if (repaired && repaired.conflict) {
+          warnings.push(`stale hunk on ${op.path}: the three-way merge against the pre-image conflicted in ${repaired.conflicts} region(s) — the paste and the file changed the same lines. Re-read ${op.path} and re-paste that region`);
         }
         warnings.push(`stale hunk on ${op.path}: oldString isn't in the file I read — the paste is older than the file. Re-paste with more context, or ask me to read ${op.path} first`);
         hunks.push({ ...h, receipt: { tier: 'stale', unique: false } });
@@ -354,11 +495,18 @@ export function anchorOps(ops, fileTexts, opts = {}) {
       }
 
       const { text, loc } = picked;
-      if (loc.kind === 'exact' && loc.count === 1) {
-        hunks.push({ ...h, receipt: { tier: 'exact', pad: 0, anchorSha: digest(old), unique: true } });
+      const narrowed = loc.prior === true && loc.candidates > 1;
+      if (narrowed) {
+        warnings.push(`used the @@ header as a prior on ${op.path}: ${loc.candidates} content matches, picked the one ${loc.drift} line(s) from the header, and grew context so the edit is unique`);
+      }
+      // A prior-narrowed anchor is unique to *us* but still ambiguous in the file,
+      // so it has to grow context: passing it through unchanged would hand the
+      // harness an oldString its own edit tool rejects as not unique.
+      if (!narrowed && loc.kind === 'exact' && loc.count === 1) {
+        hunks.push({ ...h, receipt: { tier: 'exact', pad: 0, anchorSha: digest(old), unique: true, ...driftField(loc) } });
         continue;
       }
-      const re = reanchorHunk(text, h, local);
+      const re = reanchorHunk(text, h, hunkOpts);
       if (!re) {
         if (loc.kind === 'fuzzy') {
           warnings.push(`fuzzy re-anchor failed on ${op.path}: the paste and the file differ by more than whitespace; re-read ${op.path} or add surrounding context`);
@@ -375,7 +523,9 @@ export function anchorOps(ops, fileTexts, opts = {}) {
       hunks.push({
         ...h,
         changes: re.changes,
-        receipt: { tier: re.kind || loc.kind, pad: re.pad ?? 0, anchorSha: digest(re.old), unique: true },
+        receipt: {
+          tier: re.kind || loc.kind, pad: re.pad ?? 0, anchorSha: digest(re.old), unique: true, ...driftField(re),
+        },
       });
     }
 
@@ -385,7 +535,16 @@ export function anchorOps(ops, fileTexts, opts = {}) {
   return { ops: out, warnings };
 }
 
-/** Exact check: newString present exactly once and the old region is gone. */
+/**
+ * Did this landed patch actually land?
+ *
+ * Presence is checked first with the pre-text path: apply the op to the text the
+ * harness read and compare normalized hashes. That is the strongest available
+ * evidence because it compares whole-file outcomes rather than substrings. The
+ * substring fallback asks only "is the newString here and the oldString gone",
+ * because requiring the newString to be *unique* is wrong: adding a line like `}`
+ * or `return;` lands a patch whose newString also occurs elsewhere in the file.
+ */
 export function verifyOps(ops, fileTexts, opts = {}) {
   const problems = [];
   const confirmed = [];
@@ -402,6 +561,24 @@ export function verifyOps(ops, fileTexts, opts = {}) {
     const profile = detectProfile(op.path, texts[0] || '', opts);
     const local = profile ? { ...opts, profile } : opts;
 
+    const presence = () => {
+      let ok = true;
+      let already = 0;
+      for (const h of op.hunks || []) {
+        const want = hunkNew(h);
+        const old = hunkOld(h);
+        if (!want) continue;
+        const wantPresent = texts.some((t) => locate(t, want, local).count >= 1);
+        const oldGone = !old || want.includes(old) || texts.every((t) => locate(t, old, local).count === 0);
+        if (wantPresent) already += 1;
+        if (!wantPresent || !oldGone) {
+          ok = false;
+          problems.push({ path: op.path, hunk: h, reason: !wantPresent ? 'newString missing' : 'oldString still present' });
+        }
+      }
+      return { ok, already };
+    };
+
     const pre = opts.preTexts && typeof opts.preTexts.get === 'function'
       ? (opts.preTexts.get(op.path) || [])
       : [];
@@ -416,33 +593,35 @@ export function verifyOps(ops, fileTexts, opts = {}) {
         const wantHash = normHash(appliedBefore.text);
         if (texts.some((t) => normHash(t) === wantHash)) { matched = true; break; }
       }
+      if (tried && matched) { confirmed.push(op.path); applied.push(op.path); continue; }
       if (tried) {
-        if (matched) { confirmed.push(op.path); applied.push(op.path); }
-        else problems.push({ path: op.path, reason: 'expected content hash mismatch' });
+        // A hash mismatch still leaves the presence question open: the read-back
+        // may be of a file another op also touched. Presence is weaker evidence
+        // but it is not a false negative, so it can rescue a landed patch — while
+        // a failed presence check reports the hash verdict, which is the precise
+        // one.
+        const before = problems.length;
+        const p = presence();
+        if (p.ok) { confirmed.push(op.path); if (p.already) applied.push(op.path); }
+        else {
+          problems.length = before;
+          problems.push({ path: op.path, reason: 'expected content hash mismatch' });
+        }
         continue;
       }
     }
 
-    let ok = true;
-    let already = 0;
-    for (const h of op.hunks) {
-      const want = hunkNew(h);
-      const old = hunkOld(h);
-      if (!want) continue;
-      const wantOnce = texts.some((t) => locate(t, want, local).count === 1);
-      const oldGone = !old || want.includes(old) || texts.every((t) => locate(t, old, local).count === 0);
-      if (wantOnce) already += 1;
-      if (!wantOnce || !oldGone) {
-        ok = false;
-        problems.push({ path: op.path, hunk: h, reason: !wantOnce ? 'newString missing' : 'oldString still present' });
-      }
-    }
-    if (ok) { confirmed.push(op.path); if (already) applied.push(op.path); }
+    const p = presence();
+    if (p.ok) { confirmed.push(op.path); if (p.already) applied.push(op.path); }
   }
   return { problems, confirmed, applied };
 }
 
-/** Apply update ops to a text in memory (used by the CLI and the journal). */
+/**
+ * Apply update ops to a text in memory (used by the CLI and the journal).
+ * An end-of-file append has no oldString, so it is anchored on the last line
+ * first — otherwise it would be skipped and hash verification could never see it.
+ */
 export function applyOpsToText(fileText, ops, opts = {}) {
   let text = String(fileText ?? '');
   for (const op of ops || []) {
@@ -452,7 +631,19 @@ export function applyOpsToText(fileText, ops, opts = {}) {
     for (const h of op.hunks || []) {
       const old = hunkOld(h);
       const want = hunkNew(h);
-      if (!old || old === want) continue;
+      if (!old) {
+        if (!h.atEof) continue;
+        const re = reanchorHunk(text, h, local);
+        if (!re) return { ok: false, reason: 'cannot anchor the end-of-file append', path: op.path, text };
+        if (re.old === re.new) continue;
+        if (!re.old) { text += re.new; continue; }
+        // The append anchors on the file's last line, which may repeat earlier in
+        // the file; splice at the last occurrence so an earlier line is untouched.
+        const at = text.lastIndexOf(re.old);
+        text = at < 0 ? `${text}${re.new}` : text.slice(0, at) + re.new + text.slice(at + re.old.length);
+        continue;
+      }
+      if (old === want) continue;
       const loc = locate(text, old, local);
       if (loc.count !== 1 && !op.replaceAll) return { ok: false, reason: `oldString matches ${loc.count} regions`, path: op.path, text };
       text = text.split(old).join(want);

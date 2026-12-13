@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   countOccurrences, locate, stripLineNumbers, candidateTexts,
-  reanchorHunk, anchorOps, verifyOps, isTruncated,
+  reanchorHunk, anchorOps, verifyOps, applyOpsToText, isTruncated,
 } from '../src/anchors.js';
 import { parseAny, hunkOld, hunkNew } from '../src/diff-parser.js';
 
@@ -17,13 +17,21 @@ const DIFF = [
 
 const TABBED = '\tconst a = 1;\n\tconst b = 2;\nconst c = 4;';
 
-test('countOccurrences counts every start position', () => {
-  assert.equal(countOccurrences('aXbXc', 'X'), 2);
-  // Overlapping hits matter: a repeated block must never look unique.
-  assert.equal(countOccurrences('aaaa', 'aa'), 3);
+test('countOccurrences counts distinct line-start placements', () => {
+  assert.equal(countOccurrences('aX\nbXc', 'X'), 2);
+  // Two hits on one line are one placement: "aa" fits inside "aaa" only by
+  // sharing characters, so the anchor is not ambiguous. This is the same unit
+  // locate() counts in.
+  assert.equal(countOccurrences('aaa', 'aa'), 1);
+  assert.equal(countOccurrences('aaaa', 'aa'), 1);
   assert.equal(countOccurrences('abc', ''), 0);
+  // A block repeated on consecutive lines really is ambiguous.
   const text = Array(30).fill('old').join('\n');
   assert.equal(countOccurrences(text, Array(16).fill('old').join('\n')), 15);
+  assert.equal(countOccurrences('}\n}\n}', '}\n}'), 2);
+  // ...and locate agrees with it.
+  assert.equal(locate(text, Array(16).fill('old').join('\n')).count, 15);
+  assert.equal(locate('aaa', 'aa').count, 1);
 });
 
 test('stripLineNumbers recovers file text from a read result', () => {
@@ -159,4 +167,107 @@ test('verifyOps prefers an exact expected-content hash over substring presence',
   const wrong = verifyOps(ops, new Map([['x.js', ['const a = 1;\nconst b = 4;']]]), { preTexts });
   assert.equal(wrong.problems.length, 1);
   assert.match(wrong.problems[0].reason, /expected content hash mismatch/);
+});
+
+test('the @@ header is a prior that resolves an ambiguous anchor', () => {
+  const file = '}\nbody\n}\nbody\n}\n';
+  const narrowed = locate(file, '}', { startOld: 3 }); // header line 3 -> index 2
+  assert.equal(narrowed.count, 1);
+  assert.equal(narrowed.indices[0], 2);
+  assert.equal(narrowed.drift, 0);
+  assert.equal(narrowed.candidates, 3);
+  assert.equal(narrowed.prior, true);
+
+  assert.equal(locate(file, '}').count, 3); // no header: still ambiguous
+
+  // A header further away than the drift window is discarded, never preferred.
+  const spread = `dup\n${Array(9).fill('pad').join('\n')}\ndup\n`;
+  const far = locate(spread, 'dup', { startOld: 5, driftWindow: 2 }); // prior line 4
+  assert.equal(far.count, 2);
+  const near = locate(spread, 'dup', { startOld: 5 });
+  assert.equal(near.count, 1);
+  assert.equal(near.indices[0], 0);
+});
+
+test('anchorOps disambiguates with the header and records the drift', () => {
+  const diff = ['--- a/x.js', '+++ b/x.js', '@@ -3,1 +3,1 @@', '-}', '+};', ''].join('\n');
+  const { ops } = parseAny(diff);
+  assert.equal(ops[0].hunks[0].startOld, 3);
+  const anchored = anchorOps(ops, new Map([['x.js', ['}\nbody\n}\nbody\n}\n']]]));
+  const receipt = anchored.ops[0].hunks[0].receipt;
+  assert.equal(receipt.tier, 'exact');
+  assert.equal(receipt.drift, 0);
+  assert.equal(receipt.unique, true);
+  assert.match(anchored.warnings.join('\n'), /@@ header as a prior/);
+  // The chosen '}' is ambiguous in the file, so context grows around it: the edit
+  // must be unique for the harness, not just unique to the prior.
+  assert.equal(hunkOld(anchored.ops[0].hunks[0]), 'body\n}\nbody');
+  assert.equal(hunkNew(anchored.ops[0].hunks[0]), 'body\n};\nbody');
+  assert.equal(locate(['}\nbody\n}\nbody\n}\n'].join('\n'), hunkOld(anchored.ops[0].hunks[0])).count, 1);
+});
+
+test('a stale hunk is repaired by a three-way merge against the pre-image', () => {
+  const base = 'line1\nline2\nline3\nline4\n';
+  const current = 'LINE1\nline2\nline3\nline4\n'; // changed underneath the paste
+  const hunk = {
+    changes: [
+      { type: 'ctx', text: 'line1' },
+      { type: 'ctx', text: 'line2' },
+      { type: 'del', text: 'line3' },
+      { type: 'add', text: 'LINE3' },
+      { type: 'ctx', text: 'line4' },
+    ],
+    startOld: 1,
+    startNew: 1,
+  };
+  const ops = [{ kind: 'update', path: 'x.js', hunks: [hunk] }];
+  const out = anchorOps(ops, new Map([['x.js', [current]]]), { bases: new Map([['x.js', [base]]]) });
+  assert.match(out.warnings.join('\n'), /repaired by a three-way merge/);
+  assert.equal(out.ops[0].hunks[0].receipt.tier, 'merge3');
+  assert.equal(hunkOld(out.ops[0].hunks[0]), current);
+  assert.equal(hunkNew(out.ops[0].hunks[0]), 'LINE1\nline2\nLINE3\nline4\n');
+});
+
+test('a stale hunk that overlaps the drift conflicts instead of merging', () => {
+  const base = 'line1\nline2\nline3\n';
+  const current = 'line1\nline2\nCHANGED\n';
+  const hunk = {
+    changes: [{ type: 'del', text: 'line3' }, { type: 'add', text: 'LINE3' }],
+    startOld: 3,
+    startNew: 3,
+  };
+  const ops = [{ kind: 'update', path: 'x.js', hunks: [hunk] }];
+  const out = anchorOps(ops, new Map([['x.js', [current]]]), { bases: new Map([['x.js', [base]]]) });
+  assert.match(out.warnings.join('\n'), /conflicted in 1 region/);
+  assert.match(out.warnings.join('\n'), /stale hunk/);
+  assert.equal(out.ops[0].hunks[0].receipt.tier, 'stale');
+});
+
+test('verifyOps confirms a landed one-line add even when the line is not unique', () => {
+  const op = {
+    kind: 'update',
+    path: 'x.js',
+    hunks: [{ changes: [{ type: 'add', text: '}' }], startOld: null, startNew: null }],
+  };
+  const after = new Map([['x.js', ['a', '}', 'b', '}'].join('\n')]]);
+  const v = verifyOps([op], after);
+  assert.deepEqual(v.problems, []);
+  assert.deepEqual(v.confirmed, ['x.js']);
+});
+
+test('an end-of-file append is visible to hash verification', () => {
+  const op = {
+    kind: 'update',
+    path: 'x.js',
+    hunks: [{ changes: [{ type: 'add', text: 'tail' }], atEof: true }],
+  };
+  const pre = new Map([['x.js', ['a\nb\n']]]);
+  const after = new Map([['x.js', ['a\nb\ntail\n']]]);
+  const v = verifyOps([op], after, { preTexts: pre });
+  assert.deepEqual(v.problems, []);
+  assert.deepEqual(v.confirmed, ['x.js']);
+
+  const applied = applyOpsToText('a\nb\n', [op]);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.text, 'a\nb\ntail\n');
 });

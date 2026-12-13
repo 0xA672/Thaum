@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync, statSync,
+  mkdtempSync, writeFileSync, readFileSync, existsSync, symlinkSync, statSync, readdirSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  applyOpsToDisk, recoverLast, containedPath, journalEntries, auditJournal,
+  applyOpsToDisk, recoverLast, containedPath, journalEntries, auditJournal, preImages,
 } from '../src/apply.js';
 import { parseAny } from '../src/diff-parser.js';
 import { normalizeText } from '../src/normalize.js';
@@ -186,4 +186,51 @@ test('the journal is a hash chain and audit detects tampering', () => {
   const broken = auditJournal(dir);
   assert.equal(broken.ok, false);
   assert.equal(broken.at, 0);
+});
+
+test('pre-images are kept so a stale hunk has a three-way base', () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'x.js'), 'one\n');
+  applyOpsToDisk([{ kind: 'write', path: 'x.js', content: 'two\n' }], { root: dir });
+  const pre = preImages(dir);
+  assert.equal(pre.get('x.js'), 'one\n');
+});
+
+test('retrying the same patch replays instead of journaling it again', () => {
+  const dir = tempDir();
+  const file = join(dir, 'x.js');
+  writeFileSync(file, 'one\n');
+  const ops = [{ kind: 'write', path: 'x.js', content: 'two\n' }];
+
+  const first = applyOpsToDisk(ops, { root: dir });
+  assert.equal(first.idempotent, undefined);
+  const rows = journalEntries(dir).length;
+
+  const again = applyOpsToDisk(ops, { root: dir });
+  assert.equal(again.idempotent, true);
+  assert.equal(again.applied, 0);
+  assert.equal(journalEntries(dir).length, rows);
+  assert.ok(again.results.every((r) => r.action === 'already-applied'));
+
+  // Drift under the retry falls through to a real apply, never a replay.
+  writeFileSync(file, 'three\n');
+  const drifted = applyOpsToDisk(ops, { root: dir });
+  assert.equal(drifted.idempotent, undefined);
+  assert.equal(readFileSync(file, 'utf8'), 'two\n');
+});
+
+test('a transaction leaves no staging files behind', () => {
+  const dir = tempDir();
+  writeFileSync(join(dir, 'a.js'), 'a\n');
+  writeFileSync(join(dir, 'b.js'), 'b\n');
+  const result = applyOpsToDisk([
+    { kind: 'write', path: 'a.js', content: 'A\n' },
+    { kind: 'write', path: 'b.js', content: 'B\n' },
+  ], { root: dir });
+  assert.deepEqual(result.errors, []);
+  assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'A\n');
+  assert.equal(readFileSync(join(dir, 'b.js'), 'utf8'), 'B\n');
+  const staged = [...readdirSync(dir), ...readdirSync(join(dir, '.thaum'))]
+    .filter((name) => name.includes('.thaum-') || name.endsWith('.tmp'));
+  assert.deepEqual(staged, []);
 });
