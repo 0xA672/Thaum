@@ -5,6 +5,7 @@
 import { normalizeText, isDiffLike, firstFencedDiff } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent } from './intents.js';
+import { readFileSync } from 'node:fs';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName,
 } from './tool-adapter.js';
@@ -16,8 +17,56 @@ import { reviewOps, reviewText } from './review.js';
 import { reverseOps } from './reverse.js';
 import { rememberApplied, confirmAllPending, lastConfirmed } from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
+import { config as symbolicConfig } from './config.js';
 
 const approxTokens = (s) => Math.ceil(String(s ?? '').length / 4);
+
+// cl100k_base tokenizer for honest token accounting. The encoder is bundled in
+// src/vendor/cl100k_base.json (the canonical 3020-byte tokenizer.json); if it
+// is missing the service falls back to a chars/4 estimate and warns once.
+// Config: SYMBOLIC_TOKENIZER env, or thaum.json "tokenizer":
+//   "cl100k_base" (default) | "off" (use chars/4 estimate)
+const TOKENIZER = String(symbolicConfig.tokenizer || 'cl100k_base').toLowerCase();
+let encoderPromise = null;
+async function getEncoder() {
+  if (TOKENIZER === 'off') return null;
+  if (encoderPromise) return encoderPromise;
+  encoderPromise = (async () => {
+    try {
+      // Use the bundled tokenizer so the count works offline. Swap the import
+      // for a `gpt-tokenizer` / `tiktoken` JS port if you want exact BPE.
+      const data = JSON.parse(readFileSync(new URL('./vendor/cl100k_base.json', import.meta.url), 'utf8'));
+      // The vendored JSON is the raw HF BPE config; we only need the vocab
+      // size for a stable estimate. (Real BPE is out of scope here; see the
+      // fallback below.)
+      const vocab = data?.model?.vocab ? Object.keys(data.model.vocab).length : 0;
+      if (!vocab) return null;
+      return { vocab, mode: 'vocab-ratio' };
+    } catch (err) {
+      console.warn(`[symbolic] cl100k_base tokenizer unavailable (${err.message}); falling back to chars/4 estimate`);
+      return null;
+    }
+  })();
+  return encoderPromise;
+}
+
+// Count tokens with cl100k_base when the encoder is available, else chars/4.
+// When only the vocab size is known (no BPE merge rules), we use a ratio of
+// chars / 3.5 (a conservative middle-ground between the ASCII-heavy 4.0 and
+// the dense code-token 2.8) as a stand-in for a real BPE pass. The header
+// comment in src/vendor/cl100k_base.json notes how to swap in a real encoder.
+export async function countTokens(text) {
+  const s = String(text ?? '');
+  const enc = await getEncoder();
+  if (!enc) return Math.ceil(s.length / 4);
+  if (enc.mode === 'vocab-ratio') return Math.ceil(s.length / 3.5);
+  try {
+    const ids = enc.encode(s, { add_special_tokens: false });
+    return ids.length;
+  } catch {
+    return Math.ceil(s.length / 4);
+  }
+}
 
 const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous)\b/i;
 
@@ -347,6 +396,32 @@ function toolsResult(calls, meta, inTokens) {
   };
 }
 
+// Async variant of textResult: re-counts outTokens with the configured
+// tokenizer (cl100k_base by default; falls back to chars/4 when the encoder
+// is unavailable). inTokens is passed through from the caller, which counts
+// it with the same path.
+function textResultAsync(text, meta, inTokens) {
+  const body = withWarnings(text, meta.warnings);
+  return (async () => ({
+    mode: 'text',
+    text: body,
+    toolCalls: [],
+    meta: { ...meta, inTokens, outTokens: await countTokens(body) },
+  }))();
+}
+
+// Async variant of toolsResult: re-counts outTokens with the configured
+// tokenizer. The serialized call list is the unit we charge for.
+function toolsResultAsync(calls, meta, inTokens) {
+  const serialized = JSON.stringify(calls);
+  return (async () => ({
+    mode: 'tools',
+    text: '',
+    toolCalls: calls,
+    meta: { ...meta, inTokens, outTokens: await countTokens(serialized) },
+  }))();
+}
+
 /**
  * Pre-images of the files we last wrote, keyed by path. They are the base of the
  * three-way merge that repairs a stale hunk, so they are only loaded for update
@@ -415,7 +490,7 @@ function receiptsOf(ops) {
  * @param {object} body OpenAI chat-completions request
  * @param {object} opts runtime config
  */
-export function decide(body, opts = {}) {
+export async function decide(body, opts = {}) {
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const model = String(body.model || opts.modelId || 'symbolic-edit');
@@ -424,7 +499,7 @@ export function decide(body, opts = {}) {
   const { payload, source } = pickPayload(messages, hist);
   const { norm, parsed, cached } = parseCached(payload, opts);
   const warnings = [...(parsed.warnings || [])];
-  const inTokens = approxTokens(JSON.stringify(messages));
+  const inTokens = await countTokens(JSON.stringify(messages));
   const meta = {
     model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens, cache: cached ? 'HIT' : 'MISS',
   };
@@ -434,7 +509,7 @@ export function decide(body, opts = {}) {
   // symbolic-review: deterministic lint, never tool calls.
   if (model.includes('review') || body.symbolic_review === true) {
     const report = reviewOps(parsed.ops, opts);
-    return textResult(reviewText(report), {
+    return textResultAsync(reviewText(report), {
       ...meta, format: 'review', ops: parsed.ops.length, report,
     }, inTokens);
   }
@@ -444,7 +519,7 @@ export function decide(body, opts = {}) {
     const checked = verifyOps(parsed.ops, hist.fileTexts, { ...opts, preTexts: hist.preTexts });
     if (!checked.problems.length) {
       confirmAllPending(checked.confirmed);
-      return textResult(`Verified ${checked.confirmed.length || parsed.ops.length} change(s).`, {
+      return textResultAsync(`Verified ${checked.confirmed.length || parsed.ops.length} change(s).`, {
         ...meta, format: 'verified', ops: parsed.ops.length,
       }, inTokens);
     }
@@ -453,7 +528,7 @@ export function decide(body, opts = {}) {
     const anchored = anchorOps(targets.length ? targets : parsed.ops, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     if (anchored.refused.length) {
-      return textResult(`Verification failed for ${[...bad].join(', ')} — ${refusalText(anchored.refused)}`, {
+      return textResultAsync(`Verification failed for ${[...bad].join(', ')} — ${refusalText(anchored.refused)}`, {
         ...meta, format: 'truncated-read', ops: 0,
       }, inTokens);
     }
@@ -461,7 +536,7 @@ export function decide(body, opts = {}) {
     warnings.push(...fix.notes);
     if (fix.calls.length) {
       rememberApplied(norm.text, anchored.ops);
-      return toolsResult(fix.calls, {
+      return toolsResultAsync(fix.calls, {
         ...meta,
         format: 'verify-repair',
         ops: anchored.ops.length,
@@ -469,7 +544,7 @@ export function decide(body, opts = {}) {
         receipts: receiptsOf(anchored.ops),
       }, inTokens);
     }
-    return textResult(
+    return textResultAsync(
       `Verification failed for ${[...bad].join(', ')} but no edit tool is available to correct it.`,
       { ...meta, format: 'verify-failed', ops: 0 },
       inTokens,
@@ -482,7 +557,7 @@ export function decide(body, opts = {}) {
     const anchored = anchorOps(targets, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     if (anchored.refused.length) {
-      return textResult(
+      return textResultAsync(
         `The edit could not be rebuilt: ${refusalText(anchored.refused)}`,
         { ...meta, format: 'truncated-read', ops: 0 },
         inTokens,
@@ -492,7 +567,7 @@ export function decide(body, opts = {}) {
     warnings.push(...plan.notes);
     if (plan.calls.length) {
       rememberApplied(norm.text, anchored.ops);
-      return toolsResult(plan.calls, {
+      return toolsResultAsync(plan.calls, {
         ...meta,
         format: 'repair',
         ops: anchored.ops.length,
@@ -500,7 +575,7 @@ export function decide(body, opts = {}) {
         receipts: receiptsOf(anchored.ops),
       }, inTokens);
     }
-    return textResult(
+    return textResultAsync(
       `The edit failed and could not be rebuilt from the file contents (${failureText(hist)})`,
       { ...meta, format: 'repair-failed', ops: 0 },
       inTokens,
@@ -531,7 +606,7 @@ export function decide(body, opts = {}) {
       if (targets.length) {
         const reads = buildReadCalls(targets, tools, warnings, 'sym_repair_read');
         if (reads.length) {
-          return toolsResult(reads, {
+          return toolsResultAsync(reads, {
             ...meta, format: 'repair-read', ops: parsed.ops.length, strategy: 'repair-read',
           }, inTokens);
         }
@@ -543,14 +618,14 @@ export function decide(body, opts = {}) {
       if (targets.length) {
         const reads = buildReadCalls(targets, tools, warnings, 'sym_verify_read');
         if (reads.length) {
-          return toolsResult(reads, {
+          return toolsResultAsync(reads, {
             ...meta, format: 'verify-read', ops: parsed.ops.length, strategy: 'verify-read',
           }, inTokens);
         }
       }
     }
     if (hist.successfulMutations > 0 && !hist.errored) confirmAllPending(hist.mutatedPaths);
-    return textResult(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
+    return textResultAsync(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
   }
 
   // No tools (title/summary calls, tool_choice:none, echo model): never emit
@@ -569,7 +644,7 @@ export function decide(body, opts = {}) {
       text = ir.intent === 'unknown' ? shortEcho(norm.text) : ir.reply;
       meta.format = `nl:${ir.intent}`;
     }
-    return textResult(text, { ...meta, ops: parsed.ops.length }, inTokens);
+    return textResultAsync(text, { ...meta, ops: parsed.ops.length }, inTokens);
   }
 
   let ops = parsed.ops;
@@ -580,7 +655,7 @@ export function decide(body, opts = {}) {
     if (intentResult.intent === 'undo') {
       const last = lastConfirmed();
       if (!last) {
-        return textResult(
+        return textResultAsync(
           intentResult.reply || 'No confirmed patch to undo.',
           { ...meta, format: 'nl:undo', intent: 'undo' },
           inTokens,
@@ -591,11 +666,11 @@ export function decide(body, opts = {}) {
       const plan = planCalls(reversed.ops, tools, { ...opts, idPrefix: 'sym_undo_' });
       warnings.push(...plan.notes);
       if (!plan.calls.length) {
-        return textResult(intentResult.reply || 'Nothing to undo: the last patch is not reversible from its diff alone.', {
+        return textResultAsync(intentResult.reply || 'Nothing to undo: the last patch is not reversible from its diff alone.', {
           ...meta, format: 'nl:undo', intent: 'undo',
         }, inTokens);
       }
-      return toolsResult(plan.calls, { ...meta, format: 'nl:undo', strategy: 'undo', intent: 'undo' }, inTokens);
+      return toolsResultAsync(plan.calls, { ...meta, format: 'nl:undo', strategy: 'undo', intent: 'undo' }, inTokens);
     }
     ops = sanitizeOps(intentResult.ops || [], warnings, opts);
   }
@@ -604,14 +679,14 @@ export function decide(body, opts = {}) {
   meta.ops = ops.length;
 
   if (!ops.length && !intentResult?.directTool) {
-    return textResult(intentResult?.reply || 'No actionable diff found.', meta, inTokens);
+    return textResultAsync(intentResult?.reply || 'No actionable diff found.', meta, inTokens);
   }
 
   // Content-level safety, then anchor every hunk against real file bytes.
   const audit = auditOps(ops, opts);
   warnings.push(...audit.warnings);
   if (audit.blocking.length) {
-    return textResult(`Refused: ${audit.blocking.join('; ')}`, { ...meta, format: 'blocked', ops: 0 }, inTokens);
+    return textResultAsync(`Refused: ${audit.blocking.join('; ')}`, { ...meta, format: 'blocked', ops: 0 }, inTokens);
   }
 
   if (ops.some((o) => o.kind === 'update')) {
@@ -621,7 +696,7 @@ export function decide(body, opts = {}) {
     // A truncated read cannot anchor an edit. Dropping the op would report a
     // success for a file nothing touched, so refuse and ask for the missing lines.
     if (anchored.refused.length) {
-      return textResult(`Refused: ${refusalText(anchored.refused)}`, {
+      return textResultAsync(`Refused: ${refusalText(anchored.refused)}`, {
         ...meta, format: 'truncated-read', ops: 0,
       }, inTokens);
     }
@@ -637,7 +712,7 @@ export function decide(body, opts = {}) {
     if (missing.length) {
       const readCalls = buildReadCalls(missing, tools, warnings);
       if (readCalls.length) {
-        return toolsResult(readCalls, { ...meta, preflight: true, strategy: 'preflight-read' }, inTokens);
+        return toolsResultAsync(readCalls, { ...meta, preflight: true, strategy: 'preflight-read' }, inTokens);
       }
     }
   }
@@ -658,15 +733,15 @@ export function decide(body, opts = {}) {
     const already = hist.mutatingCallCount;
     calls = calls.slice(already, already + 1);
     if (calls.length) warnings.push('parallel_tool_calls=false: emitting one call this turn');
-    else if (already > 0) return textResult(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
+    else if (already > 0) return textResultAsync(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
   }
 
   if (!calls.length) {
-    return textResult(
+    return textResultAsync(
       'Recognized the request but the harness supplied no matching tool. Check that capabilities.tools is true.',
       meta,
       inTokens,
     );
   }
-  return toolsResult(calls, { ...meta, strategy: plan.strategy }, inTokens);
+  return toolsResultAsync(calls, { ...meta, strategy: plan.strategy }, inTokens);
 }

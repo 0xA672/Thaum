@@ -106,6 +106,9 @@ export const config = {
   // stdout/stderr of the detached server; empty means .thaum/serve.log
   logFile: pick('SYMBOLIC_LOG_FILE', ''),
   journalDir: pick('SYMBOLIC_JOURNAL_DIR', ''),
+  // Token accounting: cl100k_base (default) | off (chars/4 estimate).
+  tokenizer: String(pick('SYMBOLIC_TOKENIZER', 'cl100k_base')),
+  // Where the apply journal and backups live.
   // Declarative per-project normalization rules.
   rules: Array.isArray(file.rules) ? file.rules : [],
   // Language profile: auto | off | js | py | go | rs | ...
@@ -120,6 +123,7 @@ const ENUMS = {
   logFormat: ['text', 'json'],
   shellDriver: ['node', 'python3'],
   shellPolicy: ['strict', 'balanced', 'off'],
+  tokenizer: ['cl100k_base', 'off'],
 };
 
 const KNOWN_KEYS = new Set([
@@ -130,7 +134,7 @@ const KNOWN_KEYS = new Set([
   'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
   'shellOpaqueAllow', 'shellAllowlist', 'fuzzyReanchor', 'historyFile',
   'pidFile', 'logFile',
-  'journalDir', 'rules', 'lang', 'languages',
+  'journalDir', 'tokenizer', 'rules', 'lang', 'languages',
 ]);
 
 const QUIET = !bool(pick('SYMBOLIC_LOG', true), true);

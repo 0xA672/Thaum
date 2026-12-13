@@ -69,13 +69,13 @@ test('chatToResponses renders function_call items and usage', () => {
   assert.equal(out.usage.input_tokens_details.cached_tokens, 0);
 });
 
-test('responses end to end: diff in, function_call out', () => {
+test('responses end to end: diff in, function_call out', async () => {
   const chat = responsesToChat({
     model: 'symbolic-edit',
     input: [{ role: 'user', content: DIFF }],
     tools: [editTool],
   });
-  const result = decide(chat, { prefer: 'auto', defaultPath: '' });
+  const result = await decide(chat, { prefer: 'auto', defaultPath: '' });
   const out = chatToResponses(result, { model: 'symbolic-edit' }, {});
   assert.equal(out.output[0].type, 'function_call');
   assert.equal(out.output[0].name, 'edit');
@@ -101,13 +101,13 @@ test('anthropicToChat maps tool_use and tool_result blocks', () => {
   assert.equal(chat.tool_choice.function.name, 'edit');
 });
 
-test('anthropic end to end: diff in, tool_use out', () => {
+test('anthropic end to end: diff in, tool_use out', async () => {
   const chat = anthropicToChat({
     model: 'claude-x',
     messages: [{ role: 'user', content: [{ type: 'text', text: DIFF }] }],
     tools: [{ name: 'edit', input_schema: { type: 'object', properties: {} } }],
   });
-  const result = decide(chat, { prefer: 'auto', defaultPath: '' });
+  const result = await decide(chat, { prefer: 'auto', defaultPath: '' });
   const out = chatToAnthropic(result, { model: 'claude-x' }, {});
   assert.equal(out.type, 'message');
   assert.equal(out.stop_reason, 'tool_use');

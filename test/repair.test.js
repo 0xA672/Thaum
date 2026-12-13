@@ -48,8 +48,8 @@ test('classifyFailure separates repairable failures from permission problems', (
   assert.equal(classifyFailure('something odd'), 'unknown');
 });
 
-test('failed edit -> repair read -> rebuilt edit -> terminate', () => {
-  const turn1 = decide(req([{ role: 'user', content: DIFF }]), cfg);
+test('failed edit -> repair read -> rebuilt edit -> terminate', async () => {
+  const turn1 = await decide(req([{ role: 'user', content: DIFF }]), cfg);
   assert.equal(turn1.mode, 'tools');
   assert.equal(turn1.toolCalls[0].name, 'edit');
   const edit = turn1.toolCalls[0];
@@ -60,7 +60,7 @@ test('failed edit -> repair read -> rebuilt edit -> terminate', () => {
     editMessage,
     { role: 'tool', tool_call_id: edit.id, content: 'Error: oldString not found in file' },
   ];
-  const turn2 = decide(req(messages2), cfg);
+  const turn2 = await decide(req(messages2), cfg);
   assert.equal(turn2.mode, 'tools');
   assert.equal(turn2.toolCalls[0].name, 'read');
   assert.match(turn2.toolCalls[0].id, /^sym_repair_read_/);
@@ -71,7 +71,7 @@ test('failed edit -> repair read -> rebuilt edit -> terminate', () => {
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: '1: \tconst a = 1;\n2: \tconst b = 2;' },
   ];
-  const turn3 = decide(req(messages3), cfg);
+  const turn3 = await decide(req(messages3), cfg);
   assert.equal(turn3.mode, 'tools');
   assert.equal(turn3.toolCalls[0].name, 'edit');
   assert.match(turn3.toolCalls[0].id, /^sym_repair_/);
@@ -84,50 +84,50 @@ test('failed edit -> repair read -> rebuilt edit -> terminate', () => {
     assistantCall(fix, 'edit'),
     { role: 'tool', tool_call_id: fix.id, content: 'File edited successfully.' },
   ];
-  const turn4 = decide(req(messages4), cfg);
+  const turn4 = await decide(req(messages4), cfg);
   assert.equal(turn4.mode, 'text');
   assert.match(turn4.text, /Applied 1 change/);
   assert.doesNotMatch(turn4.text, /reported an error/);
 });
 
-test('a permission failure is not "repaired", it is reported', () => {
+test('a permission failure is not "repaired", it is reported', async () => {
   const edit = { id: 'call_perm', name: 'edit', args: { path: 'src/app.js', oldString: 'x', newString: 'y' } };
   const messages = [
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'Error: permission denied' },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.equal(result.mode, 'text');
   assert.match(result.text, /permission/);
 });
 
-test('a read result that merely mentions "error" does not count as a failure', () => {
+test('a read result that merely mentions "error" does not count as a failure', async () => {
   const read = { id: 'call_read', name: 'read', args: { path: 'logs/app.log' } };
   const messages = [
     { role: 'user', content: 'read the log' },
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: 'error: boom\nstack trace follows' },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.equal(result.mode, 'text');
   assert.doesNotMatch(result.text, /reported/i);
 });
 
-test('structured is_error marks a mutating result as failed', () => {
+test('structured is_error marks a mutating result as failed', async () => {
   const edit = { id: 'call_s', name: 'edit', args: { path: 'src/app.js', oldString: 'x', newString: 'y' } };
   const messages = [
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'all good really', is_error: true },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.match(result.text, /reported/);
 });
 
-test('verify reads the touched files and then confirms the change', () => {
+test('verify reads the touched files and then confirms the change', async () => {
   const verifyCfg = { ...cfg, verify: true };
-  const turn1 = decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
+  const turn1 = await decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
   const edit = turn1.toolCalls[0];
 
   const messages2 = [
@@ -135,7 +135,7 @@ test('verify reads the touched files and then confirms the change', () => {
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
   ];
-  const turn2 = decide(req(messages2), verifyCfg);
+  const turn2 = await decide(req(messages2), verifyCfg);
   assert.equal(turn2.mode, 'tools');
   assert.equal(turn2.toolCalls[0].name, 'read');
   assert.match(turn2.toolCalls[0].id, /^sym_verify_read_/);
@@ -146,47 +146,47 @@ test('verify reads the touched files and then confirms the change', () => {
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n2: const b = 3;' },
   ];
-  const turn3 = decide(req(messages3), verifyCfg);
+  const turn3 = await decide(req(messages3), verifyCfg);
   assert.equal(turn3.mode, 'text');
   assert.match(turn3.text, /Verified 1 change/);
 });
 
-test('a failed verification emits a corrective edit', () => {
+test('a failed verification emits a corrective edit', async () => {
   const verifyCfg = { ...cfg, verify: true };
-  const turn1 = decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
+  const turn1 = await decide(req([{ role: 'user', content: DIFF }]), verifyCfg);
   const edit = turn1.toolCalls[0];
   const messages2 = [
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
   ];
-  const turn2 = decide(req(messages2), verifyCfg);
+  const turn2 = await decide(req(messages2), verifyCfg);
   const read = turn2.toolCalls[0];
   const messages3 = [
     ...messages2,
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n2: const b = 2;' },
   ];
-  const turn3 = decide(req(messages3), verifyCfg);
+  const turn3 = await decide(req(messages3), verifyCfg);
   assert.equal(turn3.mode, 'tools');
   assert.match(turn3.toolCalls[0].id, /^sym_fix/);
 });
 
-test('a truncated read-back is refused, never reported as verified', () => {
+test('a truncated read-back is refused, never reported as verified', async () => {
   const verifyCfg = { ...cfg, verify: true };
-  const edit = decide(req([{ role: 'user', content: DIFF }]), verifyCfg).toolCalls[0];
+  const edit = (await decide(req([{ role: 'user', content: DIFF }]), verifyCfg)).toolCalls[0];
   const messages2 = [
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
   ];
-  const read = decide(req(messages2), verifyCfg).toolCalls[0];
+  const read = (await decide(req(messages2), verifyCfg)).toolCalls[0];
   const messages3 = [
     ...messages2,
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: '1: const a = 1;\n... [truncated]' },
   ];
-  const turn3 = decide(req(messages3), verifyCfg);
+  const turn3 = await decide(req(messages3), verifyCfg);
   assert.equal(turn3.mode, 'text');
   assert.equal(turn3.meta.format, 'truncated-read');
   assert.match(turn3.text, /truncated/);
@@ -194,17 +194,17 @@ test('a truncated read-back is refused, never reported as verified', () => {
   assert.doesNotMatch(turn3.text, /Verified/);
 });
 
-test('a read-back that merely mentions a truncation marker still verifies', () => {
+test('a read-back that merely mentions a truncation marker still verifies', async () => {
   // The bug: markers matched anywhere, so any file containing them — this
   // repo's own src/anchors.js — could never be confirmed or anchored.
   const verifyCfg = { ...cfg, verify: true };
-  const edit = decide(req([{ role: 'user', content: DIFF }]), verifyCfg).toolCalls[0];
+  const edit = (await decide(req([{ role: 'user', content: DIFF }]), verifyCfg)).toolCalls[0];
   const messages2 = [
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
   ];
-  const read = decide(req(messages2), verifyCfg).toolCalls[0];
+  const read = (await decide(req(messages2), verifyCfg)).toolCalls[0];
   const readBack = [
     '1: const a = 1;',
     '2: const b = 3;',
@@ -216,36 +216,36 @@ test('a read-back that merely mentions a truncation marker still verifies', () =
     assistantCall(read, 'read'),
     { role: 'tool', tool_call_id: read.id, content: readBack },
   ];
-  const turn3 = decide(req(messages3), verifyCfg);
+  const turn3 = await decide(req(messages3), verifyCfg);
   assert.equal(turn3.mode, 'text');
   assert.match(turn3.text, /Verified 1 change/);
 });
 
-test('an acknowledgement recalls the diff from an earlier turn', () => {
+test('an acknowledgement recalls the diff from an earlier turn', async () => {
   const messages = [
     { role: 'user', content: DIFF },
     { role: 'assistant', content: 'Applied to src/app.js.' },
     { role: 'user', content: 'apply' },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.equal(result.mode, 'tools');
   assert.equal(result.meta.source, 'user-recall');
   assert.equal(result.toolCalls[0].args.path, 'src/app.js');
 });
 
-test('an acknowledgement recalls a fenced diff from an assistant message', () => {
+test('an acknowledgement recalls a fenced diff from an assistant message', async () => {
   const messages = [
     { role: 'user', content: 'what would you change?' },
     { role: 'assistant', content: `Here:\n\`\`\`diff\n${DIFF}\n\`\`\`` },
     { role: 'user', content: 'go ahead' },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.equal(result.mode, 'tools');
   assert.equal(result.meta.source, 'assistant');
   assert.equal(result.toolCalls[0].name, 'edit');
 });
 
-test('a fresh diff after older tool results is still applied', () => {
+test('a fresh diff after older tool results is still applied', async () => {
   const stale = { id: 'call_old', name: 'edit', args: { path: 'src/old.js', oldString: 'x', newString: 'y' } };
   const messages = [
     { role: 'user', content: 'change src/old.js' },
@@ -253,34 +253,34 @@ test('a fresh diff after older tool results is still applied', () => {
     { role: 'tool', tool_call_id: stale.id, content: 'File edited successfully.' },
     { role: 'user', content: DIFF },
   ];
-  const result = decide(req(messages), cfg);
+  const result = await decide(req(messages), cfg);
   assert.equal(result.mode, 'tools');
   assert.equal(result.toolCalls[0].args.path, 'src/app.js');
 });
 
-test('undo emits the inverse of the last confirmed patch', () => {
+test('undo emits the inverse of the last confirmed patch', async () => {
   clearHistory();
-  const first = decide(req([{ role: 'user', content: DIFF }]), cfg);
+  const first = await decide(req([{ role: 'user', content: DIFF }]), cfg);
   assert.equal(first.mode, 'tools');
   const edit = first.toolCalls[0];
-  const confirmed = decide(req([
+  const confirmed = await decide(req([
     { role: 'user', content: DIFF },
     assistantCall(edit, 'edit'),
     { role: 'tool', tool_call_id: edit.id, content: 'File edited successfully.' },
   ]), cfg);
   assert.equal(confirmed.mode, 'text');
 
-  const undo = decide(req([{ role: 'user', content: 'undo' }]), cfg);
+  const undo = await decide(req([{ role: 'user', content: 'undo' }]), cfg);
   assert.equal(undo.mode, 'tools');
   assert.match(undo.toolCalls[0].id, /^sym_undo_/);
   assert.equal(undo.toolCalls[0].args.oldString, 'const a = 1;\nconst b = 3;');
   assert.equal(undo.toolCalls[0].args.newString, 'const a = 1;\nconst b = 2;');
 });
 
-test('undo refuses when the patch was only planned, never confirmed', () => {
+test('undo refuses when the patch was only planned, never confirmed', async () => {
   clearHistory();
-  decide(req([{ role: 'user', content: DIFF }]), cfg);
-  const undo = decide(req([{ role: 'user', content: 'undo' }]), cfg);
+  await decide(req([{ role: 'user', content: DIFF }]), cfg);
+  const undo = await decide(req([{ role: 'user', content: 'undo' }]), cfg);
   assert.equal(undo.mode, 'text');
   assert.match(undo.text, /No confirmed patch/);
 });
@@ -296,12 +296,12 @@ test('confirmation is scoped to the paths that actually changed', () => {
   clearHistory();
 });
 
-test('parallel_tool_calls:false emits one call per turn', () => {
+test('parallel_tool_calls:false emits one call per turn', async () => {
   const twoFiles = [
     '--- a/a.js', '+++ b/a.js', '@@ -1 +1 @@', '-a1', '+a2',
     '--- a/b.js', '+++ b/b.js', '@@ -1 +1 @@', '-b1', '+b2',
   ].join('\n');
-  const turn1 = decide(req([{ role: 'user', content: twoFiles }], { parallel_tool_calls: false }), cfg);
+  const turn1 = await decide(req([{ role: 'user', content: twoFiles }], { parallel_tool_calls: false }), cfg);
   assert.equal(turn1.mode, 'tools');
   assert.equal(turn1.toolCalls.length, 1);
   assert.equal(turn1.toolCalls[0].args.path, 'a.js');
@@ -311,12 +311,12 @@ test('parallel_tool_calls:false emits one call per turn', () => {
     assistantCall(turn1.toolCalls[0], 'edit'),
     { role: 'tool', tool_call_id: turn1.toolCalls[0].id, content: 'File edited successfully.' },
   ];
-  const turn2 = decide(req(messages, { parallel_tool_calls: false }), cfg);
+  const turn2 = await decide(req(messages, { parallel_tool_calls: false }), cfg);
   assert.equal(turn2.mode, 'tools');
   assert.equal(turn2.toolCalls[0].args.path, 'b.js');
 });
 
-test('a stale paste is repaired from the journal pre-image end to end', () => {
+test('a stale paste is repaired from the journal pre-image end to end', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'thaum-repair-'));
   writeFileSync(join(dir, 'app.js'), 'line1\nline2\nline3\nline4\n');
   // Our earlier write produced the current file; its pre-image is what the paste
@@ -338,7 +338,7 @@ test('a stale paste is repaired from the journal pre-image end to end', () => {
     { role: 'user', content: stale },
   ];
 
-  const result = decide(req(messages), { ...cfg, root: dir });
+  const result = await decide(req(messages), { ...cfg, root: dir });
   assert.equal(result.mode, 'tools');
   assert.equal(result.toolCalls[0].name, 'edit');
   assert.equal(result.toolCalls[0].args.oldString, 'LINE1\nline2\nline3\nline4\n');

@@ -499,7 +499,7 @@ async function handle(req, res, cfg, stats) {
     const raw = await readBody(req, cfg.maxBody);
     let body;
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
-    const result = decide(body, reqCfg);
+    const result = await decide(body, reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
@@ -532,7 +532,7 @@ async function handle(req, res, cfg, stats) {
       const prior = recallSession(body.previous_response_id);
       if (prior) chat.messages = [...prior, ...chat.messages];
     }
-    const result = decide(chat, reqCfg);
+    const result = await decide(chat, reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
@@ -565,7 +565,7 @@ async function handle(req, res, cfg, stats) {
     let body;
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
     const chat = anthropicToChat(body);
-    const result = decide(chat, reqCfg);
+    const result = await decide(chat, reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
