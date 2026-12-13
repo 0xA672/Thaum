@@ -34,6 +34,47 @@ test('unified diff with two hunks -> one update op, exact old/new strings', () =
   assert.equal(hunkOld(ops[0].hunks[1]), 'function f() {\n  return 1;\n}');
 });
 
+test('a hunk body stops at the header counts; trailing prose is not context', () => {
+  // Absorbing the tail used to append text the file never had to oldString, so
+  // a correct hunk came back from the harness as "could not find oldString".
+  const diff = [
+    'Here is the patch:',
+    '',
+    '```diff',
+    'diff --git a/src/app.js b/src/app.js',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -1,2 +1,3 @@',
+    '+const added = 1;',
+    ' const a = 1;',
+    ' const b = 2;',
+    '```',
+    '',
+    'apply it',
+  ].join('\n');
+
+  const { ops } = parseAny(diff, TOOLS_FREE);
+  const h = ops[0].hunks[0];
+  assert.equal(h.changes.length, 3);
+  assert.equal(hunkOld(h), 'const a = 1;\nconst b = 2;');
+  assert.equal(hunkNew(h), 'const added = 1;\nconst a = 1;\nconst b = 2;');
+});
+
+test('a hunk whose counts are already used up keeps extra change lines', () => {
+  // Hand-written headers lie; context is trimmed, real changes never are.
+  const diff = [
+    '--- a/x.js',
+    '+++ b/x.js',
+    '@@ -1 +1 @@',
+    '-old',
+    '+new',
+    '-old2',
+    '+new2',
+  ].join('\n');
+  const { ops } = parseAny(diff, TOOLS_FREE);
+  assert.equal(hunkOld(ops[0].hunks[0]), 'old\nold2');
+});
+
 test('git new-file / deleted-file / rename headers', () => {
   const add = parseAny([
     'diff --git a/docs/new.md b/docs/new.md',

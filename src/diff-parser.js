@@ -228,6 +228,11 @@ function parseUnified(lines, warnings, opts) {
     if (hunk && hunk.changes.length) ensureCur().hunks.push(hunk);
     hunk = null;
   };
+  const usedOld = (h) => h.changes.reduce((n, c) => n + (c.type === 'add' ? 0 : 1), 0);
+  const usedNew = (h) => h.changes.reduce((n, c) => n + (c.type === 'del' ? 0 : 1), 0);
+  /** True once the body has accounted for every line the header promised. */
+  const hunkComplete = (h) => Number.isFinite(h.oldCount) && Number.isFinite(h.newCount)
+    && usedOld(h) >= h.oldCount && usedNew(h) >= h.newCount;
   const flushFile = () => {
     flushHunk();
     if (!cur) return;
@@ -305,8 +310,16 @@ function parseUnified(lines, warnings, opts) {
     }
     if (/^@@ /.test(line)) {
       flushHunk();
-      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      hunk = { changes: [], header: line, startOld: m ? Number(m[1]) : null, startNew: m ? Number(m[2]) : null };
+      const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      hunk = {
+        changes: [],
+        header: line,
+        startOld: m ? Number(m[1]) : null,
+        startNew: m ? Number(m[3]) : null,
+        // The header's counts bound the body; a bare `@@ -N` means one line.
+        oldCount: m ? (m[2] === undefined ? 1 : Number(m[2])) : null,
+        newCount: m ? (m[4] === undefined ? 1 : Number(m[4])) : null,
+      };
       ensureCur();
       continue;
     }
@@ -327,12 +340,17 @@ function parseUnified(lines, warnings, opts) {
     }
 
     if (hunk) {
-      if (line === '') { hunk.changes.push({ type: 'ctx', text: '' }); continue; }
+      if (/^(?:diff --git |\*\*\* |<<<<<<<|>>>>>>>|=======)/.test(line)) { flushHunk(); i--; continue; }
       const c = line[0];
+      // Past the header's counts the hunk is over: a blank line, prose or a
+      // stray fence there is not context. Absorbing it appended text the file
+      // never had to the oldString, so a correct hunk came back "could not find
+      // oldString". Add/del lines are still kept — hand-written counts lie.
+      if (c !== '+' && c !== '-' && hunkComplete(hunk)) { flushHunk(); continue; }
+      if (line === '') { hunk.changes.push({ type: 'ctx', text: '' }); continue; }
       if (c === '+') { hunk.changes.push({ type: 'add', text: line.slice(1) }); continue; }
       if (c === '-') { hunk.changes.push({ type: 'del', text: line.slice(1) }); continue; }
       if (c === ' ') { hunk.changes.push({ type: 'ctx', text: line.slice(1) }); continue; }
-      if (/^(?:diff --git |\*\*\* |<<<<<<<|>>>>>>>|=======)/.test(line)) { flushHunk(); i--; continue; }
       // Tolerant: a context line that lost its leading space.
       hunk.changes.push({ type: 'ctx', text: line });
       continue;

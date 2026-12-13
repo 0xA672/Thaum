@@ -165,6 +165,33 @@ test('a file that merely mentions a truncation marker is not truncated', () => {
   assert.equal(isTruncated('(3 more lines)\nconst a = 1;'), false);
 });
 
+test('a hunk followed by prose still anchors on an oldString the file contains', () => {
+  // The reported failure: the diff was correct, but the prose after it was
+  // absorbed into the hunk as context, so oldString ended in "apply it".
+  const msg = [
+    'Here is the patch:',
+    '',
+    '```diff',
+    '--- a/src/app.js',
+    '+++ b/src/app.js',
+    '@@ -1,2 +1,3 @@',
+    '+const added = 1;',
+    ' const a = 1;',
+    ' const b = 2;',
+    '```',
+    '',
+    'apply it',
+  ].join('\n');
+  const file = 'const a = 1;\nconst b = 2;\nconst c = 3;';
+  const { ops } = parseAny(msg);
+  const anchored = anchorOps(ops, new Map([['src/app.js', [file]]]));
+  assert.deepEqual(anchored.refused, []);
+  const emitted = anchored.ops[0].hunks[0];
+  assert.equal(emitted.receipt.tier, 'exact');
+  assert.equal(hunkOld(emitted), 'const a = 1;\nconst b = 2;');
+  assert.ok(file.includes(hunkOld(emitted)));
+});
+
 test('an edit to a file that mentions truncation can still be anchored and verified', async () => {
   const { readFileSync } = await import('node:fs');
   const source = readFileSync(new URL('../src/anchors.js', import.meta.url), 'utf8');
