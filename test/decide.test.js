@@ -25,9 +25,9 @@ const DIFF = [
 
 const req = (messages, extra = {}) => ({ model: 'symbolic-edit', messages, tools: TOOLS, ...extra });
 
-test('preflight read: turn 1 emits reads, turn 2 emits edits, turn 3 terminates', async () => {
+test('preflight read: turn 1 emits reads, turn 2 emits edits, turn 3 terminates', () => {
   const cfg = { preflightRead: true, prefer: 'auto', keepTrailingWs: false, defaultPath: '' };
-  const turn1 = await decide(req([{ role: 'user', content: DIFF }]), cfg);
+  const turn1 = decide(req([{ role: 'user', content: DIFF }]), cfg);
   assert.equal(turn1.mode, 'tools');
   assert.equal(turn1.toolCalls.length, 1);
   assert.equal(turn1.toolCalls[0].name, 'read');
@@ -39,7 +39,7 @@ test('preflight read: turn 1 emits reads, turn 2 emits edits, turn 3 terminates'
     { role: 'assistant', content: null, tool_calls: [{ id: readCall.id, type: 'function', function: { name: 'read', arguments: JSON.stringify(readCall.args) } }] },
     { role: 'tool', tool_call_id: readCall.id, content: '1: const a = 1;\n2: const b = 2;' },
   ];
-  const turn2 = await decide(req(messages2), cfg);
+  const turn2 = decide(req(messages2), cfg);
   assert.equal(turn2.mode, 'tools');
   assert.equal(turn2.toolCalls[0].name, 'edit');
 
@@ -49,19 +49,19 @@ test('preflight read: turn 1 emits reads, turn 2 emits edits, turn 3 terminates'
     { role: 'assistant', content: null, tool_calls: [{ id: editCall.id, type: 'function', function: { name: 'edit', arguments: JSON.stringify(editCall.args) } }] },
     { role: 'tool', tool_call_id: editCall.id, content: 'File edited successfully.' },
   ];
-  const turn3 = await decide(req(messages3), cfg);
+  const turn3 = decide(req(messages3), cfg);
   assert.equal(turn3.mode, 'text');
   assert.match(turn3.text, /Applied/);
 });
 
-test('a diff arriving in a tool result can be applied on the next turn', async () => {
+test('a diff arriving in a tool result can be applied on the next turn', () => {
   const toolDiff = '--- a/src/x.js\n+++ b/src/x.js\n@@ -1 +1 @@\n-old\n+new';
   const messages = [
     { role: 'user', content: 'read /tmp/change.diff and apply the patch from the output' },
     { role: 'assistant', content: null, tool_calls: [{ id: 'call_read', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: '/tmp/change.diff' }) } }] },
     { role: 'tool', tool_call_id: 'call_read', content: toolDiff },
   ];
-  const result = await decide(req(messages), { prefer: 'auto', defaultPath: '' });
+  const result = decide(req(messages), { prefer: 'auto', defaultPath: '' });
   assert.equal(result.mode, 'tools');
   assert.equal(result.meta.source, 'tool');
   assert.equal(result.toolCalls[0].name, 'edit');
@@ -69,8 +69,8 @@ test('a diff arriving in a tool result can be applied on the next turn', async (
   assert.equal(result.toolCalls[0].args.newString, 'new');
 });
 
-test('tool_choice:none yields a short deterministic text reply', async () => {
-  const result = await decide(req([{ role: 'user', content: 'ping' }], { tool_choice: 'none' }), { defaultPath: '' });
+test('tool_choice:none yields a short deterministic text reply', () => {
+  const result = decide(req([{ role: 'user', content: 'ping' }], { tool_choice: 'none' }), { defaultPath: '' });
   assert.equal(result.mode, 'text');
   assert.equal(result.toolCalls.length, 0);
   assert.match(result.text, /pong/);
