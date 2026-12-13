@@ -101,7 +101,10 @@ export const config = {
   fuzzyReanchor: bool(pick('SYMBOLIC_REANCHOR_FUZZY', false), false),
   // Where the applied-patch ring is persisted (defaults to .thaum/history.json).
   historyFile: pick('SYMBOLIC_HISTORY_FILE', ''),
-  // Where the apply journal and backups live.
+  // PID file for `thaum start`; empty means .thaum/serve.json
+  pidFile: pick('SYMBOLIC_PID_FILE', ''),
+  // stdout/stderr of the detached server; empty means .thaum/serve.log
+  logFile: pick('SYMBOLIC_LOG_FILE', ''),
   journalDir: pick('SYMBOLIC_JOURNAL_DIR', ''),
   // Declarative per-project normalization rules.
   rules: Array.isArray(file.rules) ? file.rules : [],
@@ -126,6 +129,7 @@ const KNOWN_KEYS = new Set([
   'maxCalls', 'shellFallback', 'shellDriver', 'blockDangerousShell',
   'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
   'shellOpaqueAllow', 'shellAllowlist', 'fuzzyReanchor', 'historyFile',
+  'pidFile', 'logFile',
   'journalDir', 'rules', 'lang', 'languages',
 ]);
 
