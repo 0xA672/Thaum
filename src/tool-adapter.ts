@@ -1,0 +1,570 @@
+// Turns internal file operations into OpenAI-style tool_calls, adapting to the
+// tool schemas the harness actually sent in this request. No hard-coded tool
+// names: if opencode renames `path` to `filePath`, or offers `patch` instead of
+// `edit`, this layer follows the schema.
+
+import { randomUUID } from 'node:crypto';
+import { hunkOld, hunkNew } from './diff-parser.js';
+import type { Hunk, IndexedTool, Op, Opts, Question, QuestionOption, ToolCall } from './types.js';
+
+const NAME_SETS: Record<string, string[]> = {
+  patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch'],
+  edit: ['edit', 'str_replace_editor', 'str_replace', 'replace_in_file', 'replace_string', 'edit_file', 'search_replace'],
+  write: ['write', 'write_file', 'create_file', 'fs_write', 'file_write'],
+  bash: ['bash', 'shell', 'execute', 'run_command', 'terminal', 'exec_command'],
+  read: ['read', 'read_file', 'view_file', 'cat_file'],
+  glob: ['glob', 'list', 'find_files', 'list_files'],
+  grep: ['grep', 'search', 'rg', 'search_files'],
+  // opencode v2 ships `question`; other harnesses spell the same idea
+  // differently, so the whole family is indexed by one kind.
+  ask: ['question', 'ask', 'ask_user', 'askuser', 'ask_user_question', 'askuserquestion',
+    'ask_question', 'askquestion', 'ask_followup_question', 'request_user_input',
+    'requestuserinput', 'clarify', 'elicit', 'elicitation'],
+};
+
+const ALIASES: Record<string, string[]> = {
+  path: ['path', 'filePath', 'file_path', 'filepath', 'file', 'filename', 'file_name', 'target', 'uri', 'relativePath', 'relative_path', 'targetFile', 'target_file'],
+  oldString: ['oldString', 'old_string', 'old_str', 'oldstr', 'old', 'before', 'search', 'find', 'original', 'existing', 'oldText', 'old_text', 'searchText'],
+  newString: ['newString', 'new_string', 'new_str', 'newstr', 'new', 'after', 'replacement', 'replace', 'updated', 'newText', 'new_text', 'replaceText'],
+  content: ['content', 'text', 'body', 'fileContent', 'file_content', 'data', 'code', 'source', 'contents'],
+  patchText: ['patchText', 'patch_text', 'patch', 'diff', 'input', 'patchContent', 'patch_content', 'patchInput'],
+  replaceAll: ['replaceAll', 'replace_all', 'all', 'global', 'everywhere'],
+  command: ['command', 'cmd', 'shell', 'script', 'bash', 'input', 'commandLine', 'command_line'],
+  pattern: ['pattern', 'query', 'regex', 'include', 'glob', 'search'],
+  // ask-shaped parameters
+  askQuestions: ['questions', 'question', 'prompts'],
+  askPrompt: ['question', 'prompt', 'message', 'text', 'body', 'content'],
+  askHeader: ['header', 'title', 'label', 'topic'],
+  askOptions: ['options', 'choices', 'answers', 'selection'],
+};
+
+// Bookkeeping / planning tools never stand in for a file edit. The ask family is
+// checked first so `question` is not swallowed by this filter.
+const BLOCKED = /todo|task|plan|invalid|batch|parallel|think/i;
+const ASKISH = /^(?:ask|question|clarify|elicit|request_?user|requestuserinput)/i;
+
+export function indexTools(tools: unknown[] = []): IndexedTool[] {
+  return (Array.isArray(tools) ? tools : []).map((t, i) => {
+    const fn = t && typeof t === 'object' ? ((t as any).function || t) : {};
+    const name = String(fn.name || (t as any)?.name || `tool_${i}`);
+    const schema = fn.parameters || fn.input_schema || (t as any)?.parameters || (t as any)?.input_schema || {};
+    const props = schema.properties && typeof schema.properties === 'object' ? Object.keys(schema.properties) : [];
+    const required = Array.isArray(schema.required) ? schema.required : [];
+    return { name, props, required, schema, raw: t } as IndexedTool;
+  }).filter((t) => t.name && (ASKISH.test(t.name) || !BLOCKED.test(t.name)));
+}
+
+export function pickTool(index: readonly IndexedTool[], kind: string | string[]): IndexedTool | null {
+  const names = Array.isArray(kind) ? kind : (NAME_SETS[kind] || [kind]);
+  for (const n of names) {
+    const hit = index.find((t) => t.name.toLowerCase() === n.toLowerCase());
+    if (hit) return hit;
+  }
+  for (const n of names) {
+    const hit = index.find((t) => t.name.toLowerCase().includes(n.toLowerCase()));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function findParam(tool: IndexedTool, logical: string): string | null {
+  const aliases = ALIASES[logical] || [logical];
+  const lower: Array<[string, string]> = tool.props.map((p) => [p, p.toLowerCase()]);
+  for (const a of aliases) {
+    const exact = lower.find(([, l]) => l === a.toLowerCase());
+    if (exact) return exact[0];
+  }
+  for (const a of aliases) {
+    const partial = lower.find(([, l]) => l.includes(a.toLowerCase()) || a.toLowerCase().includes(l));
+    if (partial) return partial[0];
+  }
+  return null;
+}
+
+export function buildArgs(
+  tool: IndexedTool,
+  values: Record<string, unknown>,
+  notes: string[] = [],
+): Record<string, unknown> | null {
+  const args: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(values)) {
+    if (val === undefined || val === null) continue;
+    const p = findParam(tool, key);
+    if (!p) {
+      notes.push(`tool ${tool.name}: no parameter maps to ${key}`);
+      continue;
+    }
+    args[p] = val;
+  }
+  const missing = tool.required.filter((r) => !(r in args));
+  if (missing.length) {
+    notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+    return null;
+  }
+  return args;
+}
+
+export function makeId(prefix = 'call') {
+  return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+}
+
+/* ------------------------- canonical *** Begin Patch ----------------------- */
+
+export function canonicalPatch(ops: readonly Op[], notes: string[] = []): string {
+  const out: string[] = ['*** Begin Patch'];
+  for (const op of ops) {
+    if (op.kind === 'add') {
+      out.push(`*** Add File: ${op.path}`);
+      for (const l of String(op.content).replace(/\n$/, '').split('\n')) out.push(`+${l}`);
+    } else if (op.kind === 'delete') {
+      out.push(`*** Delete File: ${op.path}`);
+    } else if (op.kind === 'move') {
+      out.push(`*** Update File: ${op.from}`, `*** Move to: ${op.to}`);
+    } else if (op.kind === 'update') {
+      out.push(`*** Update File: ${op.path}`);
+      if (op.moveTo) out.push(`*** Move to: ${op.moveTo}`);
+      for (const h of op.hunks) {
+        // Unified "@@ -1,3 +1,4 @@" is a line-number header, not an apply_patch
+        // context anchor, so it must not be copied into a patch body.
+        if (h.header && /^@@/.test(h.header) && !/^@@\s+-\d/.test(h.header)) out.push(h.header);
+        for (const c of h.changes) {
+          out.push(`${c.type === 'add' ? '+' : c.type === 'del' ? '-' : ' '}${c.text}`);
+        }
+      }
+    } else if (op.kind === 'write') {
+      notes.push(`whole-file write on ${op.path} cannot be expressed as a patch; use the write tool`);
+    }
+  }
+  out.push('*** End Patch');
+  return out.join('\n') + '\n';
+}
+
+/* ------------------------------ default schemas --------------------------- */
+
+/** Used by the CLI and MCP server when no harness schema is supplied. */
+export const DEFAULT_TOOLS = [
+  { type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: { path: {}, oldString: {}, newString: {}, replaceAll: {} }, required: ['path', 'oldString', 'newString'] } } },
+  { type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: {}, content: {} }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'patch', parameters: { type: 'object', properties: { patchText: {} }, required: ['patchText'] } } },
+  { type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: {} }, required: ['command'] } } },
+  { type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: {} }, required: ['path'] } } },
+];
+
+/* ------------------------------ unified output ---------------------------- */
+
+/** Render ops as a git-style unified diff that `git apply` accepts. */
+export function toUnified(ops: readonly Op[], notes: string[] = []): string {
+  const out: string[] = [];
+  for (const op of ops || []) {
+    if (op.kind === 'add') {
+      const lines = String(op.content ?? '').replace(/\n$/, '').split('\n');
+      out.push('--- /dev/null', `+++ b/${op.path}`, `@@ -0,0 +1,${lines.length} @@`);
+      for (const l of lines) out.push(`+${l}`);
+      continue;
+    }
+    if (op.kind === 'delete') {
+      if (op.content == null) {
+        notes.push(`delete of ${op.path} has no content; cannot render a unified deletion`);
+        continue;
+      }
+      const lines = String(op.content).replace(/\n$/, '').split('\n');
+      out.push(`--- a/${op.path}`, '+++ /dev/null', `@@ -1,${lines.length} +0,0 @@`);
+      for (const l of lines) out.push(`-${l}`);
+      continue;
+    }
+    if (op.kind === 'move') {
+      out.push(`diff --git a/${op.from || op.path} b/${op.to}`, `rename from ${op.from || op.path}`, `rename to ${op.to}`);
+      continue;
+    }
+    if (op.kind === 'write') {
+      notes.push(`whole-file write to ${op.path} cannot be expressed as a unified diff without the previous contents`);
+      continue;
+    }
+    if (op.kind === 'update') {
+      out.push(`--- a/${op.path}`, `+++ b/${op.path}`);
+      let oldLine = 1;
+      let newLine = 1;
+      for (const h of op.hunks || []) {
+        const oldCount = h.changes.filter((c) => c.type !== 'add').length;
+        const newCount = h.changes.filter((c) => c.type !== 'del').length;
+        const startOld = h.startOld ?? oldLine;
+        const startNew = h.startNew ?? newLine;
+        out.push(`@@ -${startOld},${oldCount} +${startNew},${newCount} @@`);
+        for (const c of h.changes) {
+          out.push(`${c.type === 'add' ? '+' : c.type === 'del' ? '-' : ' '}${c.text}`);
+        }
+        oldLine = startOld + oldCount;
+        newLine = startNew + newCount;
+      }
+    }
+  }
+  return out.length ? `${out.join('\n')}\n` : '';
+}
+
+/* ------------------------- shell fallbacks (safe) -------------------------- */
+
+// Node is guaranteed (this service runs on it), python3 is not, so `node -e` is
+// the default driver for the scripted fallbacks. Both drivers take the same
+// base64 JSON payload and never interpolate paths or content into the command.
+const NODE_DRIVER = `
+const fs = require('fs'), path = require('path');
+const d = JSON.parse(Buffer.from(process.argv[1], 'base64').toString('utf8'));
+const p = d.p;
+const mk = () => fs.mkdirSync(path.dirname(p) || '.', { recursive: true });
+if (d.op === 'delete') { try { fs.rmSync(p, { force: true }); } catch (e) {} process.exit(0); }
+if (d.op === 'move') { fs.mkdirSync(path.dirname(d.to) || '.', { recursive: true }); fs.renameSync(p, d.to); process.exit(0); }
+let s = fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : '';
+let out;
+if (d.op === 'write') out = d.content;
+else if (d.op === 'insert') { const lines = s ? s.split('\\n') : []; const i = Math.max(0, Number(d.line || 1) - 1); lines.splice(i, 0, ...d.lines); out = lines.join('\\n'); }
+else if (d.op === 'replace') out = s.split(d.old).join(d.new);
+else process.exit(2);
+mk();
+fs.writeFileSync(p, out, 'utf8');
+`;
+const NODE_B64 = Buffer.from(NODE_DRIVER).toString('base64');
+
+const PY_DRIVER = `
+import base64, json, sys, os
+d = json.loads(base64.b64decode(sys.argv[1]).decode())
+p = d['p']
+op = d['op']
+if op == 'delete':
+    if os.path.exists(p): os.remove(p)
+    sys.exit(0)
+if op == 'move':
+    t = d['to']
+    os.makedirs(os.path.dirname(t) or '.', exist_ok=True)
+    os.rename(p, t)
+    sys.exit(0)
+s = open(p, encoding='utf-8').read() if os.path.exists(p) else ''
+if op == 'write':
+    out = d['content']
+elif op == 'insert':
+    lines = s.split('\\n') if s else []
+    i = max(0, int(d['line']) - 1)
+    lines[i:i] = d['lines']
+    out = '\\n'.join(lines)
+elif op == 'replace':
+    out = s.replace(d['old'], d['new'])
+else:
+    sys.exit(2)
+os.makedirs(os.path.dirname(p) or '.', exist_ok=True)
+open(p, 'w', encoding='utf-8').write(out)
+`;
+const PY_B64 = Buffer.from(PY_DRIVER).toString('base64');
+
+function nodeCall(payload: Record<string, unknown>): string {
+  const b64 = Buffer.from(JSON.stringify(payload)).toString('base64');
+  return `node -e "eval(Buffer.from('${NODE_B64}','base64').toString('utf8'))" '${b64}'`;
+}
+
+function pyCall(payload: Record<string, unknown>): string {
+  const b64 = Buffer.from(JSON.stringify(payload)).toString('base64');
+  return `python3 -c "import base64;exec(base64.b64decode('${PY_B64}').decode())" '${b64}'`;
+}
+
+function scriptCall(payload: Record<string, unknown>, driver = 'node'): string {
+  return driver === 'python3' ? pyCall(payload) : nodeCall(payload);
+}
+
+function q(p: unknown): string {
+  return `'${String(p).replace(/'/g, `'\\''`)}'`;
+}
+
+const rmCommand = (p: unknown): string => `rm -f -- ${q(p)}`;
+const mvCommand = (a: unknown, b: string): string =>
+  `mkdir -p -- ${q(b.split('/').slice(0, -1).join('/') || '.')} && mv -- ${q(a)} ${q(b)}`;
+const writeBash = (p: unknown, content: unknown, driver?: string): string =>
+  scriptCall({ op: 'write', p, content }, driver);
+const replaceBash = (p: unknown, old: unknown, nw: unknown, driver?: string): string =>
+  scriptCall({ op: 'replace', p, old, new: nw }, driver);
+const insertBash = (p: unknown, line: unknown, lines: unknown, driver?: string): string =>
+  scriptCall({ op: 'insert', p, line, lines }, driver);
+const addedLines = (h: Hunk): string[] => h.changes.filter((c) => c.type === 'add').map((c) => c.text);
+
+function needsPatch(ops: readonly Op[]): boolean {
+  return ops.some((o) => o.kind === 'delete' || o.kind === 'move'
+    || (o.kind === 'update' && o.hunks.some((h) => !hunkOld(h)))) || ops.length > 3;
+}
+
+/** Cheap, dependency-free classification of a harness tool name. */
+export function classifyToolName(name: unknown): string {
+  const n = String(name || '').toLowerCase();
+  // Before everything else: an ask tool is not a mutation, and `question` must
+  // not be mistaken for one just because it ends a turn.
+  if (ASKISH.test(n)) return 'ask';
+  if (/patch|apply/.test(n)) return 'patch';
+  if (/edit|replace|str_replace|search_replace/.test(n)) return 'edit';
+  if (/write|create|save/.test(n)) return 'write';
+  if (/read|view|cat|show|open/.test(n)) return 'read';
+  if (/bash|shell|exec|run|terminal|command/.test(n)) return 'bash';
+  if (/grep|search|rg/.test(n)) return 'grep';
+  if (/glob|list|find/.test(n)) return 'glob';
+  return 'other';
+}
+
+/**
+ * @returns {{calls:Array, notes:string[], strategy:string}}
+ */
+export interface PlanResult {
+  calls: ToolCall[];
+  notes: string[];
+  strategy: string;
+  receipts: Array<{ path: string | null } & Record<string, unknown>>;
+}
+
+export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts = {}): PlanResult {
+  const index = indexTools(tools);
+  const notes: string[] = [];
+  const patchT = pickTool(index, 'patch');
+  const editT = pickTool(index, 'edit');
+  const writeT = pickTool(index, 'write');
+  const bashT = pickTool(index, 'bash');
+
+  const prefer = opts.prefer || 'auto';
+  const force = ['patch', 'edit', 'write', 'bash'].includes(String(opts.force)) ? String(opts.force) : null;
+  const driver = opts.shellDriver || 'node';
+  const scripting = opts.shellFallback !== false;
+  let strategy = !force && patchT && prefer !== 'edit' && (prefer === 'patch' || needsPatch(ops))
+    ? 'patch'
+    : (force || 'per-op');
+  const calls: ToolCall[] = [];
+
+  const add = (tool: IndexedTool, values: Record<string, unknown>, prefix?: string): boolean => {
+    const args = buildArgs(tool, values, notes);
+    if (!args) return false;
+    calls.push({ id: makeId(prefix || opts.idPrefix || 'call'), name: tool.name, args });
+    return true;
+  };
+
+  const emitOne = (op: Op): void => {
+    if (op.kind === 'add' || op.kind === 'write') {
+      if (force === 'bash' && scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
+      if (writeT && add(writeT, { path: op.path, content: op.content })) return;
+      if (patchT && add(patchT, { patchText: canonicalPatch([{ ...op, kind: 'add' }], notes) })) return;
+      if (scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
+      notes.push(`cannot apply ${op.kind} on ${op.path}: no write/patch/bash tool`);
+      return;
+    }
+    if (op.kind === 'update') {
+      for (const h of op.hunks) {
+        const old = hunkOld(h);
+        const nw = hunkNew(h);
+        if (old === nw) continue;
+        const editValues: Record<string, any> = { path: op.path, oldString: old, newString: nw };
+        if (op.replaceAll === true || h.replaceAll === true) editValues.replaceAll = true;
+
+        if (old.length) {
+          if (force === 'bash' && scripting && bashT
+            && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
+          if (force === 'patch' && patchT
+            && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
+          if (editT && (force === 'edit' || !force) && add(editT, editValues)) continue;
+          if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
+          if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
+          notes.push(`cannot edit ${op.path}: no edit/patch/bash tool`);
+          continue;
+        }
+        // Pure insertion with zero context: edit(oldString) cannot express it.
+        if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
+        if (scripting && bashT && add(bashT, { command: insertBash(op.path, h.startNew || 1, addedLines(h), driver) })) {
+          notes.push(`insertion in ${op.path} used a line-number shell fallback (no context in diff)`);
+          continue;
+        }
+        notes.push(`insertion in ${op.path} has no context; add context lines or expose the patch tool`);
+      }
+      return;
+    }
+    if (op.kind === 'delete') {
+      if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) })) return;
+      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
+      if (bashT && add(bashT, { command: rmCommand(op.path) })) return;
+      if (writeT && add(writeT, { path: op.path, content: '' })) {
+        notes.push(`wrote an empty file instead of deleting ${op.path}`);
+        return;
+      }
+      notes.push(`cannot delete ${op.path}: no patch/bash/write tool`);
+      return;
+    }
+    if (op.kind === 'move') {
+      if (force === 'bash' && bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
+      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
+      if (bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
+      notes.push(`cannot move ${op.from || op.path}: no patch/bash tool`);
+    }
+  };
+
+  if (strategy === 'patch' && patchT) {
+    const patchOps = ops.filter((o) => o.kind !== 'write');
+    if (patchOps.length) add(patchT, { patchText: canonicalPatch(patchOps, notes) });
+    for (const op of ops.filter((o) => o.kind === 'write')) emitOne(op);
+  } else {
+    for (const op of ops) emitOne(op);
+  }
+
+  // Cap the call count: extra per-file edits collapse into one patch call.
+  const maxCalls = opts.maxCalls ?? 0;
+  if (maxCalls > 0 && calls.length > maxCalls && patchT) {
+    const patchOps = ops.filter((o) => o.kind !== 'write');
+    const args = patchOps.length ? buildArgs(patchT, { patchText: canonicalPatch(patchOps, notes) }, notes) : null;
+    if (args) {
+      calls.length = 0;
+      calls.push({ id: makeId('call'), name: patchT.name, args });
+      strategy = 'patch';
+      notes.push(`collapsed the patch into one call because SYMBOLIC_MAX_CALLS=${opts.maxCalls}`);
+    }
+  }
+
+  // Anchor certificates travel with the plan so a caller can check that every
+  // emitted edit rests on an unambiguous anchor.
+  const receipts = (ops || []).flatMap((op) => (op.kind === 'update' ? op.hunks || [] : [])
+    .filter((h) => h.receipt)
+    .map((h) => ({ path: op.path as string | null, ...h.receipt })));
+
+  return { calls, notes, strategy, receipts };
+}
+
+/* ---------------------------------- ask ----------------------------------- */
+
+const clip = (s: unknown, n: number): string => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** Property names of the `items` schema under a logical parameter, if declared. */
+function itemProps(tool: IndexedTool, logical: string): string[] | null {
+  const p = findParam(tool, logical);
+  if (!p) return null;
+  const node = (tool.schema?.properties as Record<string, any> | undefined)?.[p];
+  if (!node || typeof node !== 'object') return null;
+  const items = node.items || (Array.isArray(node.anyOf) ? node.anyOf.map((x: any) => x?.items).find(Boolean) : null);
+  const props = items?.properties;
+  return props && typeof props === 'object' ? Object.keys(props) : null;
+}
+
+const pickKey = (keys: readonly string[] | null | undefined, aliases: readonly string[]): string | undefined => (keys || []).find((k) => aliases.some((a) => k.toLowerCase() === a.toLowerCase()))
+  || (keys || []).find((k) => aliases.some((a) => k.toLowerCase().includes(a.toLowerCase())));
+
+/** How an ask tool wants its option objects: rich objects or plain strings. */
+type OptionShape = 'object' | 'string';
+
+function optionShape(tool: IndexedTool, questionProp: string, optionProp: string): OptionShape {
+  const node = (tool.schema?.properties as Record<string, any> | undefined)?.[questionProp];
+  const items = node?.items?.properties?.[optionProp]?.items;
+  if (!items) return 'object';
+  if (items.type === 'string') return 'string';
+  return 'object';
+}
+
+/** Same question for a top-level options array (flat ask tools). */
+function flatOptionShape(tool: IndexedTool, optionProp: string): OptionShape {
+  const items = (tool.schema?.properties as Record<string, any> | undefined)?.[optionProp]?.items;
+  if (!items) return 'object';
+  if (items.type === 'string') return 'string';
+  return 'object';
+}
+
+function askOptions(q: Question, shape: OptionShape): Array<string | { label: string; description: string }> {
+  return (q.options || []).map((o) => (shape === 'string'
+    ? `${o.label} — ${o.description}`
+    : { label: String(o.label), description: String(o.description ?? '') }));
+}
+
+/**
+ * One `question`-shaped tool call for a plan of questions.
+ *
+ * opencode v2 (`question`) takes `{questions:[{question, header, options:[{label,
+ * description}], multiple?}]}` and answers `{answers:[[labels…]]}`. A flat ask
+ * tool (one prompt per call) gets one call per question, with the choices
+ * numbered into the prompt so a typed number or path still resolves.
+ */
+export function buildAskCalls(questions: readonly Question[], tools: unknown[] = [], notes: string[] = [], prefix = 'sym_ask'): ToolCall[] {
+  const index = indexTools(tools);
+  const tool = pickTool(index, 'ask');
+  if (!tool) {
+    notes.push('no ask tool (opencode `question`) is available; the question is being asked in text');
+    return [];
+  }
+  const plan = Array.isArray(questions) ? questions.filter((q) => q && q.options?.length) : [];
+  if (!plan.length) return [];
+
+  const call = (args: Record<string, unknown>): ToolCall => ({ id: makeId(prefix), name: tool.name, args });
+  const nestedProp = findParam(tool, 'askQuestions');
+
+  if (nestedProp) {
+    const keys = itemProps(tool, 'askQuestions');
+    const items = plan.map((q: Question) => {
+      const item: Record<string, any> = {};
+      const set = (logical: string, value: unknown) => {
+        const key = pickKey(keys, ALIASES[logical]);
+        if (key) item[key] = value;
+        else if (!keys) item[logical === 'askPrompt' ? 'question' : logical === 'askHeader' ? 'header' : 'options'] = value;
+      };
+      set('askPrompt', String(q.question));
+      set('askHeader', clip(q.header || 'Question', 30));
+      const optKey = pickKey(keys, ALIASES.askOptions);
+      if (optKey) item[optKey] = askOptions(q, optionShape(tool, nestedProp, optKey));
+      else if (!keys) item.options = askOptions(q, 'object');
+      if (!keys || keys.some((k) => k.toLowerCase() === 'multiple')) item.multiple = q.multiple === true;
+      return item;
+    });
+    const args = { [nestedProp]: items };
+    const missing = tool.required.filter((r) => !(r in args));
+    if (missing.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      return [];
+    }
+    return [call(args)];
+  }
+
+  const promptKey = findParam(tool, 'askPrompt');
+  if (!promptKey) {
+    notes.push(`tool ${tool.name}: no parameter maps to a question prompt`);
+    return [];
+  }
+  const optKey = pickKey(tool.props, ALIASES.askOptions);
+  const shape = optKey ? flatOptionShape(tool, optKey) : null;
+
+  return plan.map((q) => {
+    const numbered = q.options.map((o: QuestionOption, i: number) => `  ${i + 1}. ${o.label} — ${o.description}`).join('\n');
+    const args: Record<string, unknown> = { [promptKey]: `${q.question}\n${numbered}\nReply with the number(s), the path, or "all".` };
+    if (optKey) args[optKey] = askOptions(q, shape ?? 'object');
+    const missing = tool.required.filter((r) => !(r in args));
+    if (missing.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      return null;
+    }
+    return call(args);
+  }).filter((call): call is ToolCall => call !== null);
+}
+
+export function buildReadCalls(paths: readonly string[], tools: unknown[] = [], notes: string[] = [], prefix = 'sym_read'): ToolCall[] {
+  const index = indexTools(tools);
+  const readT = pickTool(index, 'read');
+  if (!readT) {
+    notes.push('preflight read requested but no read tool is available');
+    return [];
+  }
+  return paths.map((p) => {
+    const args = buildArgs(readT, { path: p }, notes);
+    return args ? { id: makeId(prefix), name: readT.name, args } : null;
+  }).filter((call): call is ToolCall => call !== null);
+}
+
+export function buildDirectToolCall(direct: { kind: string; values: Record<string, unknown> }, tools: unknown[] = [], notes: string[] = []): ToolCall | null {
+  const index = indexTools(tools);
+  const kind = direct.kind;
+  const tool = pickTool(index, kind);
+  if (!tool) {
+    notes.push(`no ${kind} tool available for this request`);
+    return null;
+  }
+  const values = kind === 'bash'
+    ? { command: direct.values.command }
+    : kind === 'read'
+      ? { path: direct.values.path }
+      : { pattern: direct.values.pattern };
+  const args = buildArgs(tool, values, notes);
+  return args ? { id: makeId('call'), name: tool.name, args } : null;
+}

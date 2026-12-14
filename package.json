@@ -1,23 +1,26 @@
 {
   "name": "@0xa672/thaum",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Deterministic OpenAI-compatible endpoint that turns user diffs into harness tool calls (opencode v2), with zero model inference.",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "bin": {
-    "thaum": "src/cli.js",
-    "thaum-mcp": "src/mcp.js"
+    "thaum": "dist/src/cli.js",
+    "thaum-mcp": "dist/src/mcp.js"
   },
   "scripts": {
-    "start": "node src/cli.js serve",
-    "serve": "node src/cli.js serve",
-    "mcp": "node src/mcp.js",
-    "test": "node --test test/*.test.js",
-    "demo": "node scripts/demo.js"
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "npm run build && node dist/src/cli.js serve",
+    "serve": "npm run build && node dist/src/cli.js serve",
+    "mcp": "node dist/src/mcp.js",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "demo": "npm run build && node dist/scripts/demo.js"
   },
   "files": [
+    "dist",
     "src",
     "README.md",
     "LICENSE"
@@ -29,6 +32,7 @@
     "openai",
     "mcp",
     "deterministic",
+    "typescript",
     "shell-effects"
   ],
   "license": "MIT",
@@ -36,6 +40,8 @@
     "shell-effects": "^0.1.0"
   },
   "devDependencies": {
-    "tiktoken": "^1.0.22"
+    "@types/node": "^24.10.1",
+    "tiktoken": "^1.0.22",
+    "typescript": "^7.0.2"
   }
 }

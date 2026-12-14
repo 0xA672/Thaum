@@ -1,0 +1,742 @@
+// OpenAI-compatible endpoint. No model is called: every response is derived
+// symbolically from the request. opencode v2 talks to it through
+// @opencode/ai/providers/openai-compatible; Codex CLI and Claude-style clients
+// use the /v1/responses and /v1/messages adapters.
+
+import http from 'node:http';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+import { resolve } from 'node:path';
+import { decide, countTokens } from './respond.js';
+import { normalizeText } from './normalize.js';
+import { parseAny } from './diff-parser.js';
+import { planCalls, canonicalPatch } from './tool-adapter.js';
+import { config, MODELS, mergeRequestConfig } from './config.js';
+import { variantOf, gatesFor } from './variant.js';
+import {
+  contextOf, contextHeaders, describeContext, limitObject, contextWindow, maxOutput,
+} from './context.js';
+import { sessionKey, shouldCompact, compact, describeMemory } from './memory.js';
+import {
+  responsesToChat, chatToResponses, responsesSseFrames,
+  anthropicToChat, chatToAnthropic, anthropicSseFrames,
+} from './interop.js';
+import { reverseOps } from './reverse.js';import { reviewOps, reviewText } from './review.js';
+import { recallSession, rememberSession } from './sessions.js';
+import { lastConfirmed } from './history.js';
+import {
+  recordOutcome, recordFeedback, snapshot as metricsSnapshot,
+  prometheus, summary as metricsSummary, flush as flushMetrics,
+} from './metrics.js';
+
+const VERSION = '1.5.0';
+
+/** A request body as it arrives: chat, Responses or Anthropic. */
+type WireMessage = Record<string, any>;
+
+/** The in-memory request ledger behind `/stats` and `/metrics`. */
+interface StatsLedger {
+  startedAt?: string;
+  requests?: number;
+  toolCalls?: number;
+  inTokens?: number;
+  outTokens?: number;
+  errors?: number;
+  warnings?: number;
+  byFormat?: Record<string, number>;
+  byRoute?: Record<string, number>;
+  durations?: { count: number; totalMs: number; maxMs: number };
+  memoryCompactions?: number;
+  [k: string]: any;
+}
+
+const rootOf = (cfg: Opts): string => resolve(cfg.root || process.cwd());
+let lastWarnings = 0;
+
+/** A request may tag its own response with X-Symbolic-Feedback: ok|bad. */
+function observeFeedback(req: http.IncomingMessage, cfg: Opts): void {
+  const value = String(req.headers['x-symbolic-feedback'] || '').toLowerCase();
+  if (value === 'ok' || value === 'bad') recordFeedback(value, lastWarnings, rootOf(cfg), cfg);
+}
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Request-Id',
+};
+
+// Used by the /parse debugging endpoint when no tool schema is supplied.
+const SAMPLE_TOOLS = [
+  { type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: { path: {}, oldString: {}, newString: {}, replaceAll: {} }, required: ['path', 'oldString', 'newString'] } } },
+  { type: 'function', function: { name: 'write', parameters: { type: 'object', properties: { path: {}, content: {} }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'bash', parameters: { type: 'object', properties: { command: {} }, required: ['command'] } } },
+  { type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: {} }, required: ['path'] } } },
+  { type: 'function', function: { name: 'glob', parameters: { type: 'object', properties: { pattern: {} }, required: ['pattern'] } } },
+];
+
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  obj: unknown,
+  extra: Record<string, string | number> = {},
+): void {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    ...CORS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+    ...extra,
+  });
+  res.end(body);
+}
+
+function sendError(
+  res: http.ServerResponse,
+  status: number,
+  message: string,
+  type = 'invalid_request_error',
+  param: string | null = null,
+): void {
+  sendJson(res, status, { error: { message, type, param, code: String(status) } });
+}
+
+function sendSse(
+  res: http.ServerResponse,
+  headers: Record<string, string>,
+  frames: Array<[string, unknown]>,
+  doneMarker?: string,
+): void {
+  res.writeHead(200, {
+    ...CORS,
+    ...headers,
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  for (const [event, data] of frames) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  if (doneMarker) res.write(`data: ${doneMarker}\n\n`);
+  res.end();
+}
+
+function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+    };
+    const onData = (chunk: Buffer) => {
+      if (settled) return;
+      size += chunk.length;
+      if (size > limit) {
+        settled = true;
+        cleanup();
+        req.resume(); // drain the rest so the client is not left hanging
+        const err = Object.assign(new Error('request body too large'), { status: 413 });
+        reject(err);
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
+}
+
+function isJsonRequest(req: http.IncomingMessage): boolean {
+  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (!ct) return true; // be lenient with hand-rolled clients
+  return ct === 'application/json' || ct === 'text/json' || ct.endsWith('+json');
+}
+
+function keyMatches(given: unknown, expected: unknown): boolean {
+  const a = Buffer.from(String(given ?? ''));
+  const b = Buffer.from(String(expected ?? ''));
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function completionObject(body: WireMessage, result: Decision, cfg: Opts): Record<string, any> {
+  const created = Math.floor(Date.now() / 1000);
+  const model = body.model || cfg.modelId;
+  const message: Record<string, any> = {
+    role: 'assistant',
+    content: result.mode === 'tools' ? null : result.text,
+    refusal: null,
+    annotations: [],
+  };
+  if (result.mode === 'tools') {
+    message.tool_calls = result.toolCalls.map((tc) => ({
+      id: tc.id,
+      type: 'function',
+      function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+    }));
+  }
+  const prompt = result.meta.inTokens;
+  const completion = result.meta.outTokens;
+  return {
+    id: `chatcmpl-${randomUUID().replace(/-/g, '')}`,
+    object: 'chat.completion',
+    created,
+    model,
+    system_fingerprint: 'symbolic-1',
+    service_tier: 'default',
+    choices: [{
+      index: 0,
+      message,
+      logprobs: null,
+      finish_reason: result.mode === 'tools' ? 'tool_calls' : 'stop',
+    }],
+    usage: {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      total_tokens: prompt + completion,
+      prompt_tokens_details: { cached_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: 0 },
+    },
+  };
+}
+
+function streamCompletion(
+  res: http.ServerResponse,
+  body: WireMessage,
+  result: Decision,
+  cfg: Opts,
+  headers: Record<string, string>,
+): void {
+  res.writeHead(200, {
+    ...CORS,
+    ...headers,
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+
+  const created = Math.floor(Date.now() / 1000);
+  const model = body.model || cfg.modelId;
+  const base = {
+    id: `chatcmpl-${randomUUID().replace(/-/g, '')}`,
+    object: 'chat.completion.chunk',
+    created,
+    model,
+    system_fingerprint: 'symbolic-1',
+  };
+  const write = (delta: unknown, finishReason?: string, usage?: unknown) => {
+    const chunk: Record<string, any> = { ...base, choices: [{ index: 0, delta: delta || {}, logprobs: null, finish_reason: finishReason || null }] };
+    if (usage) {
+      chunk.choices = [];
+      chunk.usage = usage;
+    }
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  };
+
+  write({ role: 'assistant', content: '' });
+  if (result.mode === 'tools') {
+    result.toolCalls.forEach((tc, i) => {
+      write({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: '' } }] });
+      const args = JSON.stringify(tc.args);
+      for (let p = 0; p < args.length; p += 512) {
+        write({ tool_calls: [{ index: i, function: { arguments: args.slice(p, p + 512) } }] });
+      }
+    });
+    write({}, 'tool_calls');
+  } else {
+    write({ content: result.text });
+    write({}, 'stop');
+  }
+  if (body.stream_options?.include_usage) {
+    write({}, undefined, {
+      prompt_tokens: result.meta.inTokens,
+      completion_tokens: result.meta.outTokens,
+      total_tokens: result.meta.inTokens + result.meta.outTokens,
+    });
+  }
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+/** Compaction is a high-variant pass: it costs a scan and buys tidiness. */
+function maybeCompactMemory(cfg: Opts, stats: StatsLedger): void {
+  if (cfg.memory === false) return;
+  if (!gatesFor(cfg.variant ?? 'medium').compaction) return;
+  const session = cfg.sessionId || 'default';
+  if (!shouldCompact(session, 24)) return;
+  const report = compact({ session });
+  if (report.removed.length && cfg.log) console.log(`[symbolic] ${report.text}`);
+  stats.memoryCompactions = (stats.memoryCompactions || 0) + 1;
+}
+
+function modelObject(id: string, name: string): Record<string, any> {
+  const limit = limitObject(config);
+  return {
+    id,
+    object: 'model',
+    created: Math.floor(Date.now() / 1000),
+    owned_by: 'symbolic',
+    name,
+    // opencode reads `limit.context` to draw "N tokens, X% used"; with no
+    // catalog entry for a custom provider, this is where the denominator comes
+    // from. `capabilities.reasoning.effort` is what makes the TUI offer
+    // low/medium/high variants instead of an empty list.
+    limit,
+    capabilities: {
+      tools: true,
+      input: ['text'],
+      output: ['text'],
+      reasoning: { supported: true, effort: ['low', 'medium', 'high'] },
+    },
+  };
+}
+
+function modelsResponse(): Record<string, any> {
+  return { object: 'list', data: MODELS.map((m) => modelObject(m.id, m.name)) };
+}
+
+/* --------------------------------- stats ---------------------------------- */
+
+function freshStats(): StatsLedger {
+  return {
+    startedAt: new Date().toISOString(),
+    requests: 0,
+    toolCalls: 0,
+    inTokens: 0,
+    outTokens: 0,
+    errors: 0,
+    warnings: 0,
+    byFormat: {},
+    byRoute: {},
+    durations: { count: 0, totalMs: 0, maxMs: 0 },
+  };
+}
+
+function loadStats(file: string | null | undefined): StatsLedger {
+  if (!file) return freshStats();
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return { ...freshStats(), ...parsed };
+  } catch {
+    return freshStats();
+  }
+}
+
+function persistStats(cfg: Opts, stats: StatsLedger): void {
+  if (!cfg.statsFile) return;
+  try {
+    writeFileSync(cfg.statsFile, JSON.stringify(stats, null, 2));
+  } catch (err) {
+    if (cfg.log) console.warn(`[symbolic] cannot write stats file ${cfg.statsFile}: ${(err as Error).message}`);
+  }
+}
+
+function metricsText(stats: StatsLedger): string {
+  const lines: string[] = [];
+  const counter = (name: string, help: string, value: unknown): void => {
+    lines.push(`# HELP ${name} ${help}`, `# TYPE ${name} counter`, `${name} ${Number(value) || 0}`);
+  };
+  counter('thaum_requests_total', 'HTTP requests handled', stats.requests);
+  counter('thaum_tool_calls_total', 'tool calls emitted', stats.toolCalls);
+  counter('thaum_tokens_input_total', 'approximate input tokens (chars/4)', stats.inTokens);
+  counter('thaum_tokens_output_total', 'approximate output tokens (chars/4)', stats.outTokens);
+  counter('thaum_warnings_total', 'warnings emitted', stats.warnings);
+  counter('thaum_errors_total', 'tool results that reported an error', stats.errors);
+  lines.push('# HELP thaum_format_total Responses by detected diff format', '# TYPE thaum_format_total counter');
+  for (const [fmt, n] of Object.entries(stats.byFormat || {})) lines.push(`thaum_format_total{format="${fmt}"} ${n}`);
+  lines.push('# HELP thaum_request_duration_ms_total Cumulative handler time', '# TYPE thaum_request_duration_ms_total counter');
+  lines.push(`thaum_request_duration_ms_total ${stats.durations?.totalMs || 0}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function record(
+  stats: StatsLedger,
+  { result, format, route, ms }: { result: Decision; format: string; route: string; ms: number },
+): void {
+  stats.requests = (stats.requests ?? 0) + 1;
+  stats.inTokens = (stats.inTokens ?? 0) + (result.meta.inTokens || 0);
+  stats.outTokens = (stats.outTokens ?? 0) + (result.meta.outTokens || 0);
+  stats.toolCalls = (stats.toolCalls ?? 0) + result.toolCalls.length;
+  stats.warnings = (stats.warnings ?? 0) + (result.meta.warnings?.length || 0);
+  if (result.meta.format === 'terminal' && /reported/i.test(result.text || '')) stats.errors = (stats.errors ?? 0) + 1;
+  stats.byFormat = stats.byFormat ?? {};
+  stats.byRoute = stats.byRoute ?? {};
+  stats.byFormat[format] = (stats.byFormat[format] || 0) + 1;
+  stats.byRoute[route] = (stats.byRoute[route] || 0) + 1;
+  stats.durations = stats.durations ?? { count: 0, totalMs: 0, maxMs: 0 };
+  stats.durations.count += 1;
+  stats.durations.totalMs += ms;
+  stats.durations.maxMs = Math.max(stats.durations.maxMs, ms);
+}
+
+function symbolicHeaders(result: Decision, requestId: string, ms: number): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Request-Id': requestId,
+    'X-Symbolic-Duration-Ms': String(ms),
+    'X-Symbolic-In-Tokens': String(result.meta.inTokens),
+    'X-Symbolic-Out-Tokens': String(result.meta.outTokens),
+    'X-Symbolic-Ops': String(result.meta.ops || 0),
+    'X-Symbolic-Format': String(result.meta.format || 'unknown'),
+    'X-Symbolic-Strategy': String(result.meta.strategy || '-'),
+    'X-Symbolic-Warnings': String(result.meta.warnings?.length || 0),
+    'X-Symbolic-Cache': String(result.meta.cache || '-'),
+    'X-Symbolic-Receipts': String(result.meta.receipts?.length || 0),
+    'Server-Timing': `thaum;dur=${ms}`,
+  };
+  const warnings = result.meta.warnings || [];
+  if (warnings.length) {
+    const encoded = encodeURIComponent(JSON.stringify(warnings.slice(0, 8)).slice(0, 1800));
+    headers['X-Symbolic-Warning-Details'] = encoded;
+  }
+  // The same numbers opencode draws in its footer, plus the effort dial that
+  // produced this answer, so a client never has to guess either one.
+  if (result.meta.context) Object.assign(headers, contextHeaders(result.meta.context as ContextInfo));
+  headers['X-Symbolic-Variant'] = String(result.meta.variant || 'medium');
+  if (result.meta.memory !== undefined) headers['X-Symbolic-Memory'] = String(result.meta.memory);
+  return headers;
+}
+
+function logLine(cfg: Opts, entry: Record<string, any>): void {
+  if (!cfg.log) return;
+  if (cfg.logFormat === 'json') {
+    console.log(JSON.stringify(entry));
+    return;
+  }
+  console.log(`[symbolic] ${entry.route} fmt=${entry.format} ops=${entry.ops} calls=${entry.calls} `
+    + `in~${entry.inTokens} out~${entry.outTokens} ${entry.ms}ms`
+    + (entry.warningCount ? ` warn=${entry.warningCount}` : ''));
+  for (const w of entry.warnings || []) console.warn(`[symbolic] warn: ${w}`);
+}
+
+/* --------------------------------- routing -------------------------------- */
+
+async function handle(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  cfg: Opts,
+  stats: StatsLedger,
+): Promise<void> {
+  const started = Date.now();
+  const url = new URL(req.url || '/', 'http://localhost');
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const requestId = String(req.headers['x-request-id'] || randomUUID().replace(/-/g, '').slice(0, 16));
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, CORS);
+    res.end();
+    return;
+  }
+
+  if (cfg.apiKey) {
+    const auth = String(req.headers.authorization || '');
+    const key = auth.startsWith('Bearer ') ? auth.slice(7) : String(req.headers['x-api-key'] || '');
+    if (!keyMatches(key, cfg.apiKey)) return sendError(res, 401, 'Invalid API key', 'authentication_error');
+  }
+
+  if (req.method === 'GET') {
+    if (path === '/health') {
+      return sendJson(res, 200, { ok: true, service: 'Thaum', version: VERSION, uptime: process.uptime(), models: MODELS.map((m) => m.id) });
+    }
+    if (path === '/healthz' || path === '/readyz') {
+      return sendJson(res, 200, { ok: true, status: 'ready', service: 'Thaum', version: VERSION });
+    }
+    if (path === '/v1/models' || path === '/models') return sendJson(res, 200, modelsResponse());
+    const modelHit = /^\/(?:v1\/)?models\/(.+)$/.exec(path);
+    if (modelHit) {
+      const id = decodeURIComponent(modelHit[1]);
+      const found = MODELS.find((m) => m.id === id);
+      if (!found) return sendError(res, 404, `Unknown model ${id}`, 'not_found_error', 'model');
+      return sendJson(res, 200, modelObject(found.id, found.name));
+    }
+    if (path === '/stats' || path === '/v1/stats') {
+      return sendJson(res, 200, {
+        ...stats,
+        metrics: metricsSummary(rootOf(cfg), cfg),
+        live: metricsSnapshot(),
+      });
+    }
+    if (path === '/metrics') {
+      const body = `${metricsText(stats)}\n${prometheus(metricsSnapshot())}\n`;
+      res.writeHead(200, { ...CORS, 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    if (path === '/' || path === '/v1') {
+      return sendJson(res, 200, {
+        service: 'Thaum',
+        version: VERSION,
+        description: 'Deterministic diff -> harness tool_calls proxy. No model inference.',
+        endpoints: [
+          'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
+          'POST /parse', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
+          'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
+          'GET /readyz', 'GET /stats', 'GET /metrics',
+        ],
+        models: MODELS.map((m) => m.id),
+      });
+    }
+    return sendError(res, 404, `Unknown route ${path}`, 'not_found_error');
+  }
+
+  if (req.method !== 'POST') return sendError(res, 405, `Method ${req.method} not allowed`, 'invalid_request_error');
+
+  if (!isJsonRequest(req)) {
+    req.resume();
+    return sendError(res, 415, 'Content-Type must be application/json', 'invalid_request_error');
+  }
+
+  const reqCfg = mergeRequestConfig(cfg, req.headers);
+  // Header-only resolution first; a body field or `model#variant` refines it
+  // once the body is parsed (see applyRequestMeta below).
+  reqCfg.variant = variantOf({ headers: req.headers, configured: cfg.variant });
+  reqCfg.sessionId = sessionKey({ headers: req.headers });
+  const applyRequestMeta = (body: Record<string, any>) => {
+    reqCfg.variant = variantOf({ headers: req.headers, body, model: body?.model, configured: cfg.variant });
+    reqCfg.sessionId = sessionKey({ headers: req.headers, body });
+    return reqCfg;
+  };
+
+  /* --------------------------- debug / utility --------------------------- */
+  if (path === '/parse' || path === '/v1/parse') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const norm = normalizeText(body.text || '', reqCfg);
+    const parsed = parseAny(norm, { ...reqCfg, explain: body.explain === true });
+    const tools = Array.isArray(body.tools) && body.tools.length ? body.tools : SAMPLE_TOOLS;
+    const plan = planCalls(parsed.ops, tools, { ...reqCfg, prefer: reqCfg.prefer });
+    const headers = {
+      'X-Symbolic-Ops': String(parsed.ops.length),
+      'X-Symbolic-Format': String(parsed.format || 'unknown'),
+      'X-Symbolic-Strategy': String(plan.strategy || '-'),
+      'X-Symbolic-Warnings': String(parsed.warnings.length + plan.notes.length),
+      'X-Request-Id': requestId,
+      'X-Symbolic-Duration-Ms': String(Date.now() - started),
+    };
+    return sendJson(res, 200, {
+      normalized: norm.text,
+      format: parsed.format,
+      ops: parsed.ops,
+      receipts: parsed.ops.flatMap((op) => (op.kind === 'update' ? op.hunks || [] : [])
+        .filter((h) => h.receipt)
+        .map((h) => ({ path: op.path, ...h.receipt }))),
+      strategy: plan.strategy,
+      toolCalls: plan.calls,
+      warnings: [...parsed.warnings, ...plan.notes],
+      ...(body.explain === true ? { decisions: parsed.decisions, stats: parsed.stats } : {}),
+    }, headers);
+  }
+
+  if (path === '/feedback' || path === '/v1/feedback') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const value = String(body?.ok ?? req.headers['x-symbolic-feedback'] ?? '').toLowerCase();
+    if (value !== 'ok' && value !== 'bad') {
+      return sendError(res, 400, "feedback must be 'ok' or 'bad'", 'invalid_request_error', 'ok');
+    }
+    recordFeedback(value, lastWarnings, rootOf(cfg), cfg);
+    return sendJson(res, 200, { recorded: value }, { 'X-Request-Id': requestId });
+  }
+
+  if (path === '/undo' || path === '/v1/undo') {
+    const raw = await readBody(req, cfg.maxBody);
+    try { JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const last = lastConfirmed();
+    if (!last) {
+      return sendJson(res, 200, { ops: [], patch: '', warnings: ['no confirmed patch in this process to undo'] }, { 'X-Request-Id': requestId });
+    }
+    const reversed = reverseOps(last.ops);
+    const patch = reversed.ops.length ? canonicalPatch(reversed.ops, []) : '';
+    return sendJson(res, 200, { ops: reversed.ops, patch, warnings: reversed.warnings }, { 'X-Request-Id': requestId });
+  }
+
+  if (path === '/reverse' || path === '/v1/reverse') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const parsed: { ops: Op[]; warnings: string[]; [k: string]: any } = body.ops
+      ? { ops: body.ops, warnings: [] }
+      : parseAny(normalizeText(body.text || '', reqCfg), reqCfg);
+    const reversed = reverseOps(parsed.ops);
+    const patch = reversed.ops.length ? canonicalPatch(reversed.ops, []) : '';
+    return sendJson(res, 200, {
+      ops: reversed.ops,
+      patch,
+      warnings: [...(parsed.warnings || []), ...reversed.warnings],
+    }, { 'X-Request-Id': requestId });
+  }
+
+  if (path === '/review' || path === '/v1/review') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const parsed = body.ops ? { ops: body.ops } : parseAny(normalizeText(body.text || '', reqCfg), reqCfg);
+    const report = reviewOps(parsed.ops, reqCfg);
+    return sendJson(res, 200, { report, text: reviewText(report) }, { 'X-Request-Id': requestId });
+  }
+
+  /* ------------------------- context accounting -------------------------- */
+  // "How full is this conversation?" answered without a model call: count the
+  // transcript with the same tokenizer the responses use, against the same
+  // budget GET /v1/models advertises.
+  if (path === '/context' || path === '/v1/context') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    applyRequestMeta(body);
+    const transcript = typeof body.text === 'string'
+      ? body.text
+      : JSON.stringify(body.messages || body.input || '');
+    const used = body.tokens !== undefined ? Number(body.tokens) : countTokens(transcript);
+    const info = contextOf(Number.isFinite(used) ? used : 0, reqCfg, String(body.model || cfg.modelId));
+    return sendJson(res, 200, {
+      object: 'context',
+      ...info,
+      message: describeContext(info),
+      memory: cfg.memory === false ? 'off' : describeMemory(reqCfg.sessionId || 'default'),
+      window: contextWindow(reqCfg),
+      maxOutput: maxOutput(reqCfg),
+    });
+  }
+
+  /* ------------------------------ chat shape ----------------------------- */
+  if (path === '/v1/chat/completions' || path === '/chat/completions') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    applyRequestMeta(body);
+    const result = decide(body, reqCfg);
+    const ms = Date.now() - started;
+    record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
+    persistStats(cfg, stats);
+    lastWarnings = result.meta.warnings?.length || 0;
+    recordOutcome(result, { dialect: 'chat', ms, root: rootOf(cfg), cfg });
+    maybeCompactMemory(reqCfg, stats);
+    observeFeedback(req, cfg);
+    const headers = symbolicHeaders(result, requestId, ms);
+    logLine(cfg, {
+      route: path,
+      format: result.meta.format,
+      ops: result.meta.ops || 0,
+      calls: result.toolCalls.length,
+      inTokens: result.meta.inTokens,
+      outTokens: result.meta.outTokens,
+      ms,
+      warningCount: result.meta.warnings?.length || 0,
+      warnings: result.meta.warnings,
+    });
+    if (body.stream) return streamCompletion(res, body, result, cfg, headers);
+    return sendJson(res, 200, completionObject(body, result, cfg), headers);
+  }
+
+  /* --------------------------- OpenAI Responses -------------------------- */
+  if (path === '/v1/responses' || path === '/responses') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const chat = responsesToChat(body);
+    if (body.previous_response_id) {
+      const prior = recallSession(body.previous_response_id);
+      if (prior) chat.messages = [...prior, ...chat.messages];
+    }
+    applyRequestMeta(body);
+    const result = decide(chat, reqCfg);
+    const ms = Date.now() - started;
+    record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
+    persistStats(cfg, stats);
+    lastWarnings = result.meta.warnings?.length || 0;
+    recordOutcome(result, { dialect: 'responses', ms, root: rootOf(cfg), cfg });
+    observeFeedback(req, cfg);
+    const headers = symbolicHeaders(result, requestId, ms);
+    const response = chatToResponses(result, body, cfg);
+    if (body.store !== false) {
+      const assistant: Record<string, any> = result.mode === 'tools'
+        ? {
+          role: 'assistant',
+          content: null,
+          tool_calls: result.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function',
+            function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+          })),
+        }
+        : { role: 'assistant', content: result.text };
+      rememberSession(response.id, [...chat.messages, assistant]);
+    }
+    if (body.stream) return sendSse(res, headers, responsesSseFrames(response));
+    return sendJson(res, 200, response, headers);
+  }
+
+  /* -------------------------- Anthropic Messages ------------------------- */
+  if (path === '/v1/messages' || path === '/messages') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const chat = anthropicToChat(body);
+    applyRequestMeta(body);
+    const result = decide(chat, reqCfg);
+    const ms = Date.now() - started;
+    record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
+    persistStats(cfg, stats);
+    lastWarnings = result.meta.warnings?.length || 0;
+    recordOutcome(result, { dialect: 'anthropic', ms, root: rootOf(cfg), cfg });
+    observeFeedback(req, cfg);
+    const headers = symbolicHeaders(result, requestId, ms);
+    const message = chatToAnthropic(result, body, cfg);
+    if (body.stream) return sendSse(res, headers, anthropicSseFrames(message));
+    return sendJson(res, 200, message, headers);
+  }
+
+  return sendError(res, 404, `Unknown route ${path}`, 'not_found_error');
+}
+
+export function createAppServer(overrides: Opts = {}) {
+  const cfg: Opts = { ...config, ...overrides };
+  const stats = loadStats(cfg.statsFile);
+  const server = http.createServer(async (req, res) => {
+    try {
+      await handle(req, res, cfg, stats);
+    } catch (err) {
+      const e = err as { status?: number; message?: string };
+      if (!res.headersSent) sendError(res, e.status || 500, e.message || 'internal error', 'server_error');
+      else res.end();
+      if (cfg.log) console.error(`[symbolic] error: ${e.message}`);
+    }
+  });
+  const rootAbs = rootOf(cfg);
+  server.on('close', () => flushMetrics(rootAbs, cfg));
+  (server as any).symbolicStats = stats;
+  (server as any).symbolicConfig = cfg;
+  return server;
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  const server = createAppServer();
+  server.listen(config.port, config.host, () => {
+    console.log(`[symbolic] Thaum ${VERSION} listening on http://${config.host}:${config.port}/v1 (model: ${config.modelId})`);
+  });
+  const shutdown = () => server.close(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

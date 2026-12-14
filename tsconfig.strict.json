@@ -1,0 +1,26 @@
+{
+  // The strict gate. The build (tsconfig.json) already type-checks the whole
+  // tree with `strict` on; this file adds the lints the build leaves out —
+  // unused locals — and emits nothing, so `npm run typecheck:strict` is the
+  // heavier check to run before a release.
+  //
+  //   npm run typecheck:strict
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "types": ["node"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": false,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "scripts/**/*.ts"],
+  "exclude": ["node_modules", "dist"]
+}

@@ -72,20 +72,22 @@ What it adds beyond a plain patch translator:
 
 ```bash
 cd Thaum
-npm install         # shell-effects (MIT) + its unbash parser
-node src/cli.js serve
-# [symbolic] Thaum 1.3.0 listening on http://127.0.0.1:8787/v1
+npm install         # shell-effects (MIT) + typescript for the build
+npm run build       # tsc -> dist/
+npm start           # build + serve on http://127.0.0.1:8787/v1
+# [symbolic] Thaum 1.5.0 listening on http://127.0.0.1:8787/v1
 
 curl http://127.0.0.1:8787/health
-npm test            # 221 node:test tests
+npm test            # builds, then 261 node:test tests against dist/
+npm run typecheck:strict   # the typed core, with `strict` on
 npm run demo        # offline parse + token accounting demo
 bash examples/requests.sh
 ```
 
-Node.js >= 18. One runtime dependency:
+Node.js >= 20. One runtime dependency:
 [`shell-effects`](https://www.npmjs.com/package/shell-effects), which statically
 reports the files a shell command reads, writes and deletes. It parses; it never
-executes anything.
+executes anything. The source is TypeScript; `dist/` is what ships and runs.
 
 ---
 
@@ -187,7 +189,8 @@ works from Claude Desktop, opencode, or any other MCP client.
 | `POST` | `/reverse` (also `/v1/reverse`) | compute the reverse patch for `{text}` or `{ops}` |
 | `POST` | `/review` (also `/v1/review`) | deterministic lint of `{text}` or `{ops}` |
 | `POST` | `/undo` (also `/v1/undo`) | reverse of the last confirmed patch |
-| `GET` | `/v1/models`, `/models` | OpenAI model list |
+| `POST` | `/context` (also `/v1/context`) | token accounting for `{messages}` / `{text}` / `{tokens}`: used, limit, percent, remaining, memory |
+| `GET` | `/v1/models`, `/models` | OpenAI model list, with `limit` and `capabilities.reasoning` |
 | `GET` | `/v1/models/{id}` | one model, or `404` |
 | `GET` | `/health` | liveness + version |
 | `GET` | `/healthz`, `/readyz` | liveness / readiness probes |
@@ -225,9 +228,9 @@ Non-streaming:
     "finish_reason": "tool_calls"
   }],
   "usage": {
-    "prompt_tokens": 0,
-    "completion_tokens": 0,
-    "total_tokens": 0,
+    "prompt_tokens": 2841,
+    "completion_tokens": 96,
+    "total_tokens": 2937,
     "prompt_tokens_details": { "cached_tokens": 0 },
     "completion_tokens_details": { "reasoning_tokens": 0 }
   }
@@ -241,11 +244,31 @@ when `stream_options.include_usage` is set, and `data: [DONE]`.
 
 When the harness sends tool results for the current turn, the service replies
 with a short terminal text and `finish_reason: "stop"` — the agentic loop
-terminates instead of re-applying the same diff forever. The terminal text is
-honest: `Applied N change(s).` only when N mutating calls actually succeeded,
-`No changes were applied by this service.` when none did, and a classified
-failure message otherwise. Any warnings are echoed into that text (and into the
-`X-Symbolic-*` headers) so a human sees them in the TUI.
+terminates instead of re-applying the same diff forever. The report is literal
+and per-file:
+
+```
+Applied 3 changes across 2 files.
+  src/app.js                            2 edits
+  test/app.test.js                      1 edit
+```
+
+`Applied …` only appears when that many mutating calls actually succeeded. When
+one failed, the reply names the file, the reason and the next step
+(`Nothing was applied: the edit on src/app.js failed because the removed lines
+(oldString) are not in the file. / Next: re-read the file and re-send that
+region with more context.`). Warnings follow under `Notes:` (six shown; the rest
+are on `X-Symbolic-Warning-Details`), so a human sees them in the TUI.
+
+Every response also carries the numbers a TUI draws in its footer:
+
+| Header | Meaning |
+| --- | --- |
+| `X-Symbolic-Context-Used` / `-Limit` / `-Percent` / `-Remaining` | this turn's prompt tokens against the model's budget |
+| `X-Symbolic-Max-Output` | the output budget |
+| `X-Symbolic-Variant` | which effort dial produced the answer |
+| `X-Symbolic-In-Tokens` / `-Out-Tokens` | measured tokens (cl100k_base when vendored, else chars/4) |
+| `X-Symbolic-Ops`, `-Format`, `-Strategy`, `-Cache`, `-Warnings`, `-Warning-Details`, `-Receipts` | what the engine did |
 
 Requests with `tool_choice: "none"`, no `tools`, or the `symbolic-echo` model
 never emit tool calls (that also covers opencode's title/summary side requests).
@@ -428,11 +451,127 @@ counts towards `Applied N change(s)`.
 | `list src/**/*.ts` / `grep for TODO` | `glob` / `grep` |
 | `ping`, `help` | short text reply |
 | `undo` | inverse of the last confirmed patch (persisted when `historyFile` is set) |
+| `undo the last 3 edits` / `undo 3` | inverse of the last N confirmed patches, newest first (N ≤ 10) |
+| `revert src/app.js` | inverse of the most recent confirmed patch that touched that path |
+| `memory` / `what do you remember` | what this conversation's memory holds |
+| `compact memory` | prune expired one-off notes and superseded entries, and report what went |
+| `context` / `status` | this conversation's token budget: used, limit, percent, remaining |
 | `explain this code`, `why …?` | honest "I'm not a reasoning model" text |
 | `read /tmp/p.diff and apply the patch from the output` | waits for the tool result, then applies the diff it contains |
 | `apply` / `go ahead` with the diff in an earlier turn | finds it (user message or assistant fenced block) and applies it |
 
 Anything ambiguous gets a compact clarification — never invented code.
+
+---
+
+## Effort variants
+
+opencode v2 selects a variant as part of the model reference
+(`symbolic/symbolic-edit#high`) and lowers that variant into the provider
+request: the variant's `headers` and `body` are merged into the call, and a
+reasoning-capable model also gets `reasoning_effort`. So a variant can reach
+this service five ways, and all five are understood — most explicit first:
+
+| Source | Example |
+| --- | --- |
+| the `#suffix` on `model` | `{"model": "symbolic/symbolic-edit#high"}` |
+| `X-Symbolic-Variant` header | `X-Symbolic-Variant: low` |
+| `variant` body field | `{"variant": "medium"}` |
+| `reasoning_effort` body field | `{"reasoning_effort": "low"}` |
+| `SYMBOLIC_VARIANT` / `thaum.json` | the default when the request is silent |
+
+`low`, `medium` and `high` are the built-ins; `max`/`deep`/`heavy` map to `high`,
+`fast`/`cheap` to `low`, `default` to `medium`. **An unknown name ranks high,
+never low** — a harness inventing a level must not silently lose capability.
+
+The rule the gates follow is the one that matters: a low variant has everything
+a high one has, minus the work whose cost can be felt.
+
+| Capability | low | medium | high |
+| --- | --- | --- | --- |
+| diff parsing, anchoring, repair, tool-call planning | ✓ | ✓ | ✓ |
+| repository search for a pathless hunk | ✓ | ✓ | ✓ |
+| session memory + undo | ✓ | ✓ | ✓ |
+| automatic read-back verify turn | | ✓ | ✓ |
+| probe every reading of a bare body (extra pass) | | | ✓ |
+| memory compaction sweep | | | ✓ |
+
+To make the TUI offer the levels, let the model advertise them (this is also what
+`GET /v1/models` returns) and give each variant a body field:
+
+```json
+{
+  "providers": {
+    "symbolic": {
+      "models": {
+        "symbolic-edit": {
+          "capabilities": { "reasoning": { "supported": true, "effort": ["low", "medium", "high"] } },
+          "variants": [
+            { "id": "low", "body": { "variant": "low" } },
+            { "id": "medium", "body": { "variant": "medium" } },
+            { "id": "high", "body": { "variant": "high" } }
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+The chosen variant is echoed on every response as `X-Symbolic-Variant`.
+
+---
+
+## Context accounting
+
+opencode does not invent the "12,725 tokens · 6% used" number in its footer. The
+numerator is the provider's own `usage` from the last response; the denominator
+is the model's `limit.context` from the catalog (models.dev for published
+models, or the `limit` block in the user's own `opencode.json` for a custom
+provider). A provider that reports zeros or omits `limit` leaves the TUI
+guessing — which is what this service used to do.
+
+Now it reports all of it:
+
+- `usage.prompt_tokens` / `completion_tokens` are measured per turn
+  (cl100k_base when vendored, chars/4 otherwise), not zero;
+- `GET /v1/models` returns `limit: {context, output}` and
+  `capabilities.reasoning.effort`, the same shape a catalog entry uses;
+- `POST /v1/context` answers "how full is this conversation" without a model
+  call: `{messages}` or `{text}` or `{tokens}`, plus `used`, `limit`, `percent`,
+  `remaining`, `output`, and the memory summary;
+- every response carries `X-Symbolic-Context-Used/-Limit/-Percent/-Remaining`.
+
+Defaults are `SYMBOLIC_CONTEXT_WINDOW=200000` and `SYMBOLIC_MAX_OUTPUT=8192`; a
+request may override the window with `X-Symbolic-Context-Window`.
+
+---
+
+## Session memory and compaction
+
+A turn is rebuilt from the message list, so anything the engine concluded
+locally — which file a pathless hunk was bound to, which occurrence the user
+picked, that a patch landed — has to be remembered deliberately. That is what
+makes `undo the last 3 edits`, `revert src/app.js` and a follow-up "do the same
+in the other file" possible at all.
+
+Memory is bounded (32 entries per session), typed (`edit`, `choice`, `note`,
+`fact`), keyed by conversation (the `x-session-id` header, `session_id` in the
+body, or `default`), and **local only** — nothing leaves the process, and
+`SYMBOLIC_MEMORY=0` turns it off.
+
+Compaction is a deterministic sweep, not a summary, and it explains itself:
+
+| Rule | Effect |
+| --- | --- |
+| one-off (`edit`/`note`) unused for 10 minutes | dropped |
+| one-off that was recalled | kept (it earned its place) |
+| two entries with the same key | newest/first-used wins, the other is dropped |
+| more than the cap | least-used dropped first, one-offs before conclusions |
+
+`compact memory` runs it on demand and reports `Compacted 3 memory item(s):
+2 one-off, 1 superseded; 6 kept.` High variants sweep automatically once a
+session passes 24 entries; low and medium never spend the pass.
 
 ---
 
@@ -708,6 +847,10 @@ wins over the file, the file wins over the built-in default.
 | `SYMBOLIC_REPO_SEARCH_SKIP_DIRS` | *(empty)* | extra directory names to skip, comma-separated |
 | `SYMBOLIC_REPO_SEARCH_MAX_OPTIONS` | `12` | places one question may offer before it asks for a narrower scope |
 | `SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE` | `10` | `replace all` touching more files than this asks first (`0` = never ask) |
+| `SYMBOLIC_VARIANT` | `medium` | effort dial: `low` \| `medium` \| `high` (a request can override it) |
+| `SYMBOLIC_CONTEXT_WINDOW` | `200000` | the input budget advertised in `limit.context` and used for percentages |
+| `SYMBOLIC_MAX_OUTPUT` | `8192` | the output budget advertised in `limit.output` |
+| `SYMBOLIC_MEMORY` | `1` | bounded local session memory (undo context, picked targets) |
 | `SYMBOLIC_HISTORY_FILE` | *(empty)* | persist the confirmed-patch ring, e.g. `.thaum/history.json` |
 | `SYMBOLIC_JOURNAL_DIR` | *(empty)* | override the `.thaum` journal/backup directory |
 | `SYMBOLIC_CACHE_SIZE` | `64` | LRU entries for normalize+parse |
@@ -805,36 +948,66 @@ input/output ratio, not to bill anything.
 
 ```
 src/
-  config.js        env + thaum.json configuration
-  cache.js         tiny LRU for normalize+parse
-  normalize.js     messy-whitespace normalization (rewrite system, idempotent)
-  rewrite.js       priority-ordered term-rewriting engine with provenance
-  diff-parser.js   multi-format diff -> internal ops
-  anchors.js       content anchoring, unification tiers, certificates, verification
-  unify.js         token lexer + token-level unification matcher
-  lang-profile.js  per-language lexical facts + syntax scanner
-  intents.js       simple NL commands
-  resolve.js       locate a pathless hunk by content; ask which file/occurrence
-  pending.js       the question we asked, keyed by ask-call id, with a TTL
-  shell-policy.js  effect-based shell policy over shell-effects
-  safety.js        sensitive-path policy + secret scan
-  review.js        deterministic diff lint
-  metrics.js       quantized, hash-chained usage counts (local only)
-  learn.js         deterministic proposals over the metrics ledger
-  reverse.js       reverse patch computation
-  history.js       confirmed-patch ring (optionally persisted)
-  tool-adapter.js  ops -> schema-adapted tool_calls, DEFAULT_TOOLS, toUnified
-  respond.js       turn decision, repair/verify, loop termination, token accounting
-  interop.js       /v1/responses + /v1/messages translation
-  sessions.js      Responses previous_response_id store
-  apply.js         transactional on-disk application, journal, lock, recover
-  server.js        HTTP + SSE + metrics + persistence
-  cli.js           thaum CLI
-  mcp.js           MCP stdio server
-test/              221 node:test tests
+  types.ts         the domain model: ops, hunks, changes, questions, options
+  paths.ts         package-root resolution (works from src/ and dist/src/)
+  config.ts        env + thaum.json configuration
+  cache.ts         tiny LRU for normalize+parse
+  normalize.ts     messy-whitespace normalization (rewrite system, idempotent)
+  rewrite.ts       priority-ordered term-rewriting engine with provenance
+  diff-parser.ts   multi-format diff -> internal ops
+  anchors.ts       content anchoring, unification tiers, certificates, verification
+  unify.ts         token lexer + token-level unification matcher
+  lang-profile.ts  per-language lexical facts + syntax scanner
+  intents.ts       simple NL commands
+  resolve.ts       locate a pathless hunk by content; ask which file/occurrence
+  pending.ts       the question we asked, keyed by ask-call id, with a TTL
+  variant.ts       effort dial (low/medium/high): resolution + capability gates
+  context.ts       token budget: limit metadata, percentages, headers
+  memory.ts        bounded session memory + deterministic compaction
+  shell-policy.ts  effect-based shell policy over shell-effects
+  safety.ts        sensitive-path policy + secret scan
+  review.ts        deterministic diff lint
+  metrics.ts       quantized, hash-chained usage counts (local only)
+  learn.ts         deterministic proposals over the metrics ledger
+  reverse.ts       reverse patch computation
+  history.ts       confirmed-patch ring (optionally persisted)
+  tool-adapter.ts  ops -> schema-adapted tool_calls, DEFAULT_TOOLS, toUnified
+  respond.ts       turn decision, repair/verify, loop termination, token accounting
+  interop.ts       /v1/responses + /v1/messages translation
+  sessions.ts      Responses previous_response_id store
+  apply.ts         transactional on-disk application, journal, lock, recover
+  server.ts        HTTP + SSE + metrics + persistence
+  cli.ts           thaum CLI
+  mcp.ts           MCP stdio server
+test/              261 node:test tests (run against dist/)
 examples/          opencode configs, sample diffs, curl smoke test
-scripts/demo.js    offline parse + token demo
+scripts/demo.ts    offline parse + token demo
+dist/              the build output (what bin/ and npm start run)
+tsconfig.json      build config: whole tree, full `strict` enforced
+tsconfig.strict.json  the release gate: `strict` + noUnusedLocals, no emit
 ```
+
+### TypeScript status
+
+Everything is TypeScript, and `npm run build` type-checks the whole tree —
+`src`, `test` and `scripts` — with **full `strict` on**: `noImplicitAny` and
+`strictNullChecks` together, so a parameter, a callback, a local, or a value
+arriving from one of the three wire dialects (chat, Responses, Anthropic) has to
+name its type *and* handle the case where it is absent.
+
+`tsconfig.strict.json` is the heavier gate: the same `strict` settings plus
+`noUnusedLocals`, emitting nothing, over the whole tree. It is what
+`npm run typecheck:strict` runs before a release.
+
+The narrowing is not cosmetic. A request body, an SSE frame, or a tool result
+really can omit `messages`, `tools`, `content` or a path, so each of those
+boundaries now says what it does when the value is missing instead of letting a
+`undefined` reach a `.map()`, a path join, or a journal write. Representative
+choices: a pathless hunk resolves against an empty key instead of `null`
+(`anchors`, `resolve`), the parser reads its section through an accessor so the
+callback-assigned binding still narrows (`diff-parser`), the CLI's parsed argv
+carries `_: string[]` as a required field (`cli`), and the stats ledger
+accumulates from whatever it already holds (`server`).
 
 ## License
 
