@@ -144,8 +144,16 @@ export function mergeHunks(ops) {
 function isUnified(lines) {
   const strong = lines.some((l) => /^(?:diff --git |--- |\+\+\+ |@@ |Index: |new file mode|deleted file mode|rename from )/.test(l));
   if (strong) return true;
-  const loose = lines.filter((l) => /^[+\-]/.test(l) && !/^(?:---|\+\+\+)/.test(l)).length;
-  return loose >= 2 && lines.some((l) => PATH_HINT.test(l) || /:\s*$/.test(l));
+  const body = lines.filter((l) => /^[+\-]/.test(l) && !/^(?:---|\+\+\+)/.test(l));
+  const adds = body.filter((l) => /^\+/.test(l)).length;
+  const dels = body.filter((l) => /^\-/.test(l)).length;
+  // A hunk *body* pasted on its own — `-old` / `+new` with no @@ header, no file
+  // header and no line numbers. It becomes a pathless update located by content.
+  if (adds >= 1 && dels >= 1) return true;
+  // A deletion-only body is accepted too, but only when the payload is nothing
+  // but body lines: prose that happens to start with " - " stays prose.
+  if (dels >= 2 && lines.every((l) => !l.trim() || /^[+\- ]/.test(l))) return true;
+  return body.length >= 2 && lines.some((l) => PATH_HINT.test(l) || /:\s*$/.test(l));
 }
 
 function isWholeFile(lines, norm) {
@@ -158,14 +166,16 @@ export function sanitizeOps(ops, warnings, opts = {}) {
   const decisions = Array.isArray(opts.decisions) ? opts.decisions : null;
   for (const op of ops || []) {
     const rawPath = op.kind === 'move' ? op.from : op.path;
-    const path = cleanPath(rawPath, opts);
+    // A pathless hunk is resolved by content later, so it is not "unsafe".
+    const pathless = !rawPath && op.unresolved === true && op.kind === 'update' && (op.hunks || []).length > 0;
+    const path = pathless ? null : cleanPath(rawPath, opts);
     const to = op.kind === 'move' ? cleanPath(op.to, opts) : null;
-    if (!path || (op.kind === 'move' && !to)) {
+    if (!path && !pathless) {
       warnings.push(`rejected unsafe or missing path: ${rawPath || '(empty)'}`);
       decisions?.push({ step: 'path', path: rawPath, ok: false, reason: 'unsafe or missing' });
       continue;
     }
-    if (path !== String(rawPath ?? '').replace(/\\/g, '/')) {
+    if (!pathless && path !== String(rawPath ?? '').replace(/\\/g, '/')) {
       decisions?.push({ step: 'path', from: rawPath, to: path, reason: 'rewritten' });
     }
     const copy = { ...op, path, ...(to ? { to } : {}) };
@@ -216,7 +226,15 @@ function parseUnified(lines, warnings, opts) {
   let sawHeader = false;
 
   const ensureCur = () => {
-    if (!cur) cur = { path: pendingPath || null, hunks: [], isNew: false, isDeleted: false, renameFrom: null, renameTo: null, noNL: false };
+    if (!cur) {
+      cur = {
+        path: pendingPath || null, hunks: [], isNew: false, isDeleted: false, renameFrom: null, renameTo: null, noNL: false,
+        // A body pasted without any header keeps its `+`/`-` run order: the same
+        // paste can mean one contiguous edit or several, and only the file can
+        // say which (see bareReadings in src/resolve.js).
+        bare: false, runs: [],
+      };
+    }
     return cur;
   };
   const ensureHunk = () => {
@@ -237,7 +255,23 @@ function parseUnified(lines, warnings, opts) {
     flushHunk();
     if (!cur) return;
     if (!cur.path) {
-      warnings.push('diff file section has no path; skipped');
+      // A hunk with no `--- a/x` / `+++ b/x` header is common: people copy one
+      // @@ block out of a review or an email. It is not unusable — the removed
+      // and context lines are a search probe. Keep it as an unresolved update and
+      // let the resolver bind it to a file (or ask which one).
+      if (cur.hunks.length) {
+        const bare = cur.bare === true && cur.hunks.length === 1 && (cur.runs || []).some((r) => r.type !== 'blank');
+        ops.push({
+          kind: 'update',
+          path: null,
+          hunks: cur.hunks,
+          unresolved: true,
+          ...(bare ? { bare: true, runs: cur.runs } : {}),
+        });
+        warnings.push('hunk has no file path; it will be located by its content (add a `File: path` header to pin it)');
+      } else {
+        warnings.push('diff file section has no path; skipped');
+      }
       cur = null;
       return;
     }
@@ -347,21 +381,45 @@ function parseUnified(lines, warnings, opts) {
       // never had to the oldString, so a correct hunk came back "could not find
       // oldString". Add/del lines are still kept — hand-written counts lie.
       if (c !== '+' && c !== '-' && hunkComplete(hunk)) { flushHunk(); continue; }
-      if (line === '') { hunk.changes.push({ type: 'ctx', text: '' }); continue; }
-      if (c === '+') { hunk.changes.push({ type: 'add', text: line.slice(1) }); continue; }
-      if (c === '-') { hunk.changes.push({ type: 'del', text: line.slice(1) }); continue; }
-      if (c === ' ') { hunk.changes.push({ type: 'ctx', text: line.slice(1) }); continue; }
-      // Tolerant: a context line that lost its leading space.
-      hunk.changes.push({ type: 'ctx', text: line });
+      const push = (type, text) => {
+        hunk.changes.push({ type, text });
+        if (cur?.bare) cur.runs.push({ type, text });
+      };
+      if (line === '') {
+        // In a bare body an empty line is almost always the gap between prose and
+        // the paste, or between two edits — never a context line the file has.
+        // It separates the runs, but the section stays one op so the resolver can
+        // still read it two ways.
+        if (cur?.bare) { cur.runs.push({ type: 'blank' }); continue; }
+        push('ctx', '');
+        continue;
+      }
+      if (c === '+') { push('add', line.slice(1)); continue; }
+      if (c === '-') { push('del', line.slice(1)); continue; }
+      if (c === ' ') { push('ctx', line.slice(1)); continue; }
+      // Tolerant: a context line that lost its leading space. Never in a bare
+      // body, where a line like this is prose and ends the paste.
+      if (cur?.bare) { flushHunk(); continue; }
+      push('ctx', line);
       continue;
     }
 
-    // Loose diff: "+"/"-" lines with no @@ header at all.
-    if (/^[+\-]/.test(line) && (cur || pendingPath || sawHeader)) {
+    // A pasted hunk *body*: `+`/`-` lines, plus context lines that kept their
+    // leading space, with no `@@` and no file header. A block that starts the
+    // payload opens its own pathless section; stray bullets after a finished
+    // section are still ignored.
+    if (/^[+\- ]/.test(line) && typeof line === 'string' && line.trim()
+      && (cur || pendingPath || sawHeader || !ops.length)) {
+      const bare = !sawHeader && !pendingPath;
+      ensureCur();
+      if (bare) cur.bare = true;
       ensureHunk();
-      hunk.changes.push({ type: line[0] === '+' ? 'add' : 'del', text: line.slice(1) });
+      const type = line[0] === '+' ? 'add' : line[0] === '-' ? 'del' : 'ctx';
+      const text = line.slice(1);
+      hunk.changes.push({ type, text });
+      if (cur.bare) cur.runs.push({ type, text });
+      continue;
     }
-    // Everything else (prose, blank lines outside a hunk) is ignored.
   }
   flushFile();
   return { ops, format: 'unified' };

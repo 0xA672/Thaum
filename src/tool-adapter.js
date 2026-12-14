@@ -14,6 +14,11 @@ const NAME_SETS = {
   read: ['read', 'read_file', 'view_file', 'cat_file'],
   glob: ['glob', 'list', 'find_files', 'list_files'],
   grep: ['grep', 'search', 'rg', 'search_files'],
+  // opencode v2 ships `question`; other harnesses spell the same idea
+  // differently, so the whole family is indexed by one kind.
+  ask: ['question', 'ask', 'ask_user', 'askuser', 'ask_user_question', 'askuserquestion',
+    'ask_question', 'askquestion', 'ask_followup_question', 'request_user_input',
+    'requestuserinput', 'clarify', 'elicit', 'elicitation'],
 };
 
 const ALIASES = {
@@ -25,9 +30,17 @@ const ALIASES = {
   replaceAll: ['replaceAll', 'replace_all', 'all', 'global', 'everywhere'],
   command: ['command', 'cmd', 'shell', 'script', 'bash', 'input', 'commandLine', 'command_line'],
   pattern: ['pattern', 'query', 'regex', 'include', 'glob', 'search'],
+  // ask-shaped parameters
+  askQuestions: ['questions', 'question', 'prompts'],
+  askPrompt: ['question', 'prompt', 'message', 'text', 'body', 'content'],
+  askHeader: ['header', 'title', 'label', 'topic'],
+  askOptions: ['options', 'choices', 'answers', 'selection'],
 };
 
-const BLOCKED = /todo|task|plan|question|invalid|batch|parallel|think/i;
+// Bookkeeping / planning tools never stand in for a file edit. The ask family is
+// checked first so `question` is not swallowed by this filter.
+const BLOCKED = /todo|task|plan|invalid|batch|parallel|think/i;
+const ASKISH = /^(?:ask|question|clarify|elicit|request_?user|requestuserinput)/i;
 
 export function indexTools(tools = []) {
   return (Array.isArray(tools) ? tools : []).map((t, i) => {
@@ -36,8 +49,8 @@ export function indexTools(tools = []) {
     const schema = fn.parameters || fn.input_schema || t?.parameters || t?.input_schema || {};
     const props = schema.properties && typeof schema.properties === 'object' ? Object.keys(schema.properties) : [];
     const required = Array.isArray(schema.required) ? schema.required : [];
-    return { name, props, required, raw: t };
-  }).filter((t) => t.name && !BLOCKED.test(t.name));
+    return { name, props, required, schema, raw: t };
+  }).filter((t) => t.name && (ASKISH.test(t.name) || !BLOCKED.test(t.name)));
 }
 
 export function pickTool(index, kind) {
@@ -268,6 +281,9 @@ function needsPatch(ops) {
 /** Cheap, dependency-free classification of a harness tool name. */
 export function classifyToolName(name) {
   const n = String(name || '').toLowerCase();
+  // Before everything else: an ask tool is not a mutation, and `question` must
+  // not be mistaken for one just because it ends a turn.
+  if (ASKISH.test(n)) return 'ask';
   if (/patch|apply/.test(n)) return 'patch';
   if (/edit|replace|str_replace|search_replace/.test(n)) return 'edit';
   if (/write|create|save/.test(n)) return 'write';
@@ -389,6 +405,117 @@ export function planCalls(ops, tools = [], opts = {}) {
     .map((h) => ({ path: op.path, ...h.receipt })));
 
   return { calls, notes, strategy, receipts };
+}
+
+/* ---------------------------------- ask ----------------------------------- */
+
+const clip = (s, n) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** Property names of the `items` schema under a logical parameter, if declared. */
+function itemProps(tool, logical) {
+  const p = findParam(tool, logical);
+  if (!p) return null;
+  const node = tool.schema?.properties?.[p];
+  if (!node || typeof node !== 'object') return null;
+  const items = node.items || (Array.isArray(node.anyOf) ? node.anyOf.map((x) => x?.items).find(Boolean) : null);
+  const props = items?.properties;
+  return props && typeof props === 'object' ? Object.keys(props) : null;
+}
+
+const pickKey = (keys, aliases) => (keys || []).find((k) => aliases.some((a) => k.toLowerCase() === a.toLowerCase()))
+  || (keys || []).find((k) => aliases.some((a) => k.toLowerCase().includes(a.toLowerCase())));
+
+function optionShape(tool, questionProp, optionProp) {
+  const node = tool.schema?.properties?.[questionProp];
+  const items = node?.items?.properties?.[optionProp]?.items;
+  if (!items) return 'object';
+  if (items.type === 'string') return 'string';
+  return 'object';
+}
+
+/** Same question for a top-level options array (flat ask tools). */
+function flatOptionShape(tool, optionProp) {
+  const items = tool.schema?.properties?.[optionProp]?.items;
+  if (!items) return 'object';
+  if (items.type === 'string') return 'string';
+  return 'object';
+}
+
+function askOptions(q, shape) {
+  return (q.options || []).map((o) => (shape === 'string'
+    ? `${o.label} — ${o.description}`
+    : { label: String(o.label), description: String(o.description ?? '') }));
+}
+
+/**
+ * One `question`-shaped tool call for a plan of questions.
+ *
+ * opencode v2 (`question`) takes `{questions:[{question, header, options:[{label,
+ * description}], multiple?}]}` and answers `{answers:[[labels…]]}`. A flat ask
+ * tool (one prompt per call) gets one call per question, with the choices
+ * numbered into the prompt so a typed number or path still resolves.
+ */
+export function buildAskCalls(questions, tools = [], notes = [], prefix = 'sym_ask') {
+  const index = indexTools(tools);
+  const tool = pickTool(index, 'ask');
+  if (!tool) {
+    notes.push('no ask tool (opencode `question`) is available; the question is being asked in text');
+    return [];
+  }
+  const plan = Array.isArray(questions) ? questions.filter((q) => q && q.options?.length) : [];
+  if (!plan.length) return [];
+
+  const call = (args) => ({ id: makeId(prefix), name: tool.name, args });
+  const nestedProp = findParam(tool, 'askQuestions');
+
+  if (nestedProp) {
+    const keys = itemProps(tool, 'askQuestions');
+    const items = plan.map((q) => {
+      const item = {};
+      const set = (logical, value) => {
+        const key = pickKey(keys, ALIASES[logical]);
+        if (key) item[key] = value;
+        else if (!keys) item[logical === 'askPrompt' ? 'question' : logical === 'askHeader' ? 'header' : 'options'] = value;
+      };
+      set('askPrompt', String(q.question));
+      set('askHeader', clip(q.header || 'Question', 30));
+      const optKey = pickKey(keys, ALIASES.askOptions);
+      if (optKey) item[optKey] = askOptions(q, optionShape(tool, nestedProp, optKey));
+      else if (!keys) item.options = askOptions(q, 'object');
+      if (!keys || keys.some((k) => k.toLowerCase() === 'multiple')) item.multiple = q.multiple === true;
+      return item;
+    });
+    const args = { [nestedProp]: items };
+    const missing = tool.required.filter((r) => !(r in args));
+    if (missing.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      return [];
+    }
+    return [call(args)];
+  }
+
+  const promptKey = findParam(tool, 'askPrompt');
+  if (!promptKey) {
+    notes.push(`tool ${tool.name}: no parameter maps to a question prompt`);
+    return [];
+  }
+  const optKey = pickKey(tool.props, ALIASES.askOptions);
+  const shape = optKey ? flatOptionShape(tool, optKey) : null;
+
+  return plan.map((q) => {
+    const numbered = q.options.map((o, i) => `  ${i + 1}. ${o.label} — ${o.description}`).join('\n');
+    const args = { [promptKey]: `${q.question}\n${numbered}\nReply with the number(s), the path, or "all".` };
+    if (optKey) args[optKey] = askOptions(q, shape);
+    const missing = tool.required.filter((r) => !(r in args));
+    if (missing.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      return null;
+    }
+    return call(args);
+  }).filter(Boolean);
 }
 
 export function buildReadCalls(paths, tools = [], notes = [], prefix = 'sym_read') {

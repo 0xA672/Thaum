@@ -1,5 +1,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createAppServer } from '../src/server.js';
 
 const fn = (name, props, required = []) => ({
@@ -274,4 +277,94 @@ test('cache status and server timing are exposed', async () => {
   assert.ok(['HIT', 'MISS'].includes(first.headers.get('x-symbolic-cache')));
   assert.equal(second.headers.get('x-symbolic-cache'), 'HIT');
   assert.match(second.headers.get('server-timing') || '', /thaum;dur=/);
+});
+
+const QUESTION_TOOL = {
+  type: 'function',
+  function: {
+    name: 'question',
+    parameters: {
+      type: 'object',
+      properties: {
+        questions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              question: {},
+              header: {},
+              options: { type: 'array', items: { type: 'object', properties: { label: {}, description: {} } } },
+              multiple: {},
+            },
+            required: ['question', 'header', 'options'],
+          },
+        },
+      },
+      required: ['questions'],
+    },
+  },
+};
+
+const PATHLESS = [
+  '@@ -1,3 +1,3 @@',
+  ' const alpha = 1;',
+  '-const shared = 2;',
+  '+const shared = 20;',
+  ' const omega = 3;',
+].join('\n');
+
+test('a pathless hunk is located over HTTP, and ambiguity asks with the question tool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'thaum-http-'));
+  const file = 'const alpha = 1;\nconst shared = 2;\nconst omega = 3;\n';
+  writeFileSync(join(dir, 'a.js'), file);
+  writeFileSync(join(dir, 'b.js'), file);
+  const headers = { 'x-symbolic-root': dir.replace(/\\/g, '/') };
+  const tools = [...TOOLS, QUESTION_TOOL];
+
+  const asked = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: PATHLESS }],
+    tools,
+  }, headers)).json();
+  const call = asked.choices[0].message.tool_calls[0];
+  assert.equal(call.function.name, 'question');
+  assert.equal(asked.choices[0].finish_reason, 'tool_calls');
+  const args = JSON.parse(call.function.arguments);
+  assert.equal(args.questions.length, 1);
+  assert.equal(args.questions[0].header, 'Which file');
+  assert.deepEqual(args.questions[0].options.map((o) => o.label), ['a.js', 'b.js']);
+  assert.ok(args.questions[0].header.length <= 30);
+
+  const answered = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [
+      { role: 'user', content: PATHLESS },
+      { role: 'assistant', content: null, tool_calls: [call] },
+      {
+        role: 'tool',
+        tool_call_id: call.id,
+        content: `User has answered your questions: "${args.questions[0].question}"="b.js". You can now continue with the user's answers in mind.`,
+      },
+    ],
+    tools,
+  }, headers)).json();
+  const edit = answered.choices[0].message.tool_calls[0];
+  assert.equal(edit.function.name, 'edit');
+  const editArgs = JSON.parse(edit.function.arguments);
+  assert.equal(editArgs.path, 'b.js');
+  assert.match(editArgs.oldString, /const shared = 2;/);
+  assert.match(editArgs.newString, /const shared = 20;/);
+});
+
+test('a unique pathless hunk resolves to an edit with no question', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'thaum-http-'));
+  writeFileSync(join(dir, 'only.js'), 'const alpha = 1;\nconst shared = 2;\nconst omega = 3;\n');
+  const body = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: PATHLESS }],
+    tools: [...TOOLS, QUESTION_TOOL],
+  }, { 'x-symbolic-root': dir.replace(/\\/g, '/') })).json();
+  const call = body.choices[0].message.tool_calls[0];
+  assert.equal(call.function.name, 'edit');
+  assert.equal(JSON.parse(call.function.arguments).path, 'only.js');
 });

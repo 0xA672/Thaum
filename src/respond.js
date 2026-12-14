@@ -6,9 +6,13 @@ import { normalizeText, isDiffLike, firstFencedDiff } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent } from './intents.js';
 import {
-  planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName,
+  planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
 import { anchorOps, verifyOps, candidateTexts } from './anchors.js';
+import {
+  resolveUnresolved, applySelections, selectFromAnswer, describeQuestions, needsOccurrenceCheck,
+} from './resolve.js';
+import { rememberPending, peekPending, recentPending } from './pending.js';
 import { preImages } from './apply.js';
 import { resolve } from 'node:path';
 import { auditOps } from './safety.js';
@@ -81,7 +85,9 @@ function callKind(name) {
 }
 
 function isHelperKind(kind) {
-  return kind === 'read' || kind === 'grep' || kind === 'glob' || kind === 'other';
+  // `ask` never touches a file: counting it as a mutation would make the
+  // terminal reply claim "Applied 1 change(s)" for a question.
+  return kind === 'read' || kind === 'grep' || kind === 'glob' || kind === 'ask' || kind === 'other';
 }
 
 function structuredError(m) {
@@ -439,6 +445,114 @@ function receiptsOf(ops) {
   return out;
 }
 
+/* ----------------------------- asking the user ---------------------------- */
+// A pasted hunk can be ambiguous: the same text lives in several files, or a
+// plain `replace` hits one line five times. opencode v2 ships a `question` tool
+// for exactly this, so the service asks instead of guessing, then reads the
+// answer out of the tool result on the next turn.
+
+/** True for an op the resolver still has to bind to a file. */
+function isPendingOp(op) {
+  return !!op && op.kind === 'update' && (op.unresolved === true || !op.path || Boolean(op.scope));
+}
+
+/**
+ * Is this turn the answer to a question we asked? The answer arrives as a tool
+ * result for the `sym_ask_*` call; a harness without an ask tool sends an
+ * ordinary user message instead.
+ */
+function detectAskTurn(messages, hist) {
+  const asks = [...hist.callById.values()].filter((c) => c.kind === 'ask');
+  if (!asks.length) return null;
+  const call = asks[asks.length - 1];
+  const movedOn = [...hist.callById.values()].some((c) => c.index > call.index && !isHelperKind(c.kind));
+  if (movedOn) return null;
+  const answered = hist.resultsById.get(call.id);
+  const last = messages[messages.length - 1];
+  const prose = !answered && last?.role === 'user' ? textOf(last) : '';
+  if (!answered && !prose) return null;
+  return { id: call.id, answerText: answered || prose, where: answered ? 'tool' : 'message', index: call.index };
+}
+
+/**
+ * Rebuild the pending question from the conversation when the in-memory record
+ * is gone (a restart, another worker). Re-parsing the same payload and
+ * re-running the same deterministic resolution reproduces the same options.
+ */
+function replayPending(messages, hist, opts) {
+  const payloads = [];
+  if (hist.lastUserIdx >= 0) payloads.push(textOf(messages[hist.lastUserIdx]));
+  const earlier = findEarlierDiff(messages, hist.lastUserIdx);
+  if (earlier) payloads.push(earlier.payload);
+  for (const payload of payloads) {
+    if (!payload || !payload.trim()) continue;
+    const { norm, parsed } = parseCached(payload, opts);
+    let ops = parsed.ops;
+    if (!ops.length) ops = sanitizeOps(parseIntent(norm).ops || [], [], opts);
+    if (!ops.some(isPendingOp)) continue;
+    const res = resolveUnresolved(ops, { opts });
+    if (res.questions.length) return { ops, questions: res.questions, texts: res.texts, payload, replayed: true };
+  }
+  return null;
+}
+
+/** Disk bytes of the resolved files go in front of the harness read results. */
+function mergeAnchorTexts(harnessTexts, resolved) {
+  if (!resolved || !resolved.size) return harnessTexts;
+  const out = new Map(harnessTexts || []);
+  for (const [path, text] of resolved) {
+    if (typeof text !== 'string') continue;
+    const key = normalizePath(path);
+    const list = out.get(key) || [];
+    out.set(key, [text, ...list]);
+  }
+  return out;
+}
+
+/**
+ * Turn an answer turn into file operations.
+ * @returns {{ops?:Array, texts?:Map, result?:object}}
+ */
+function handleAskAnswer({ askTurn, messages, hist, tools, opts, warnings, meta, inTokens }) {
+  const record = peekPending(askTurn.id) || replayPending(messages, hist, opts);
+  if (!record) {
+    return {
+      result: textResult(
+        'The question I asked is no longer available (the service may have restarted). Send the diff again and I will locate it.',
+        { ...meta, format: 'ask-expired', ops: 0 },
+        inTokens,
+      ),
+    };
+  }
+  const answer = String(askTurn.answerText || '').trim();
+  const chosen = selectFromAnswer(answer, record.questions);
+  if (!chosen.size) {
+    const dismissed = /dismiss|cancel|reject|unanswered|not answered/i.test(answer);
+    const asked = describeQuestions(record.questions);
+    return {
+      result: textResult(
+        dismissed
+          ? `Question dismissed, so nothing was applied.\n\n${asked}`
+          : `I could not read a choice out of "${answer.slice(0, 80)}".\n\n${asked}\n\nReply with the number, the path, or "all".`,
+        { ...meta, format: dismissed ? 'ask-dismissed' : 'ask-clarify', ops: 0 },
+        inTokens,
+      ),
+    };
+  }
+  const applied = applySelections(record.ops, record.questions, chosen);
+  warnings.push(...applied.warnings);
+  const picked = applied.ops.filter((op) => !isPendingOp(op)).length;
+  if (!picked) {
+    return {
+      result: textResult(`Nothing was applied: ${applied.warnings.join('; ') || 'the answer matched no option'}.`, {
+        ...meta, format: 'ask-empty', ops: 0,
+      }, inTokens),
+    };
+  }
+  warnings.push(`resolved ${picked} operation(s) from your answer`);
+  return { ops: applied.ops, texts: record.texts };
+}
+
 /**
  * @param {object} body OpenAI chat-completions request
  * @param {object} opts runtime config
@@ -465,6 +579,24 @@ export function decide(body, opts = {}) {
     return textResult(reviewText(report), {
       ...meta, format: 'review', ops: parsed.ops.length, report,
     }, inTokens);
+  }
+
+  // --- answer turn: the reply to a `question` we asked last turn ---------------
+  // This has to run before the terminal check below: an answer arrives as a tool
+  // result, and the terminal branch would otherwise end the loop without ever
+  // editing the file the user just chose.
+  const askTurn = detectAskTurn(messages, hist);
+  let askOps = null;
+  let askTexts = null;
+  if (askTurn) {
+    const handled = handleAskAnswer({
+      askTurn, messages, hist, tools, opts, warnings, meta, inTokens,
+    });
+    if (handled.result) return handled.result;
+    askOps = handled.ops;
+    askTexts = handled.texts || null;
+    meta.format = 'ask-answer';
+    meta.intent = 'apply';
   }
 
   // --- verification turn: the read-backs we asked for have arrived -------------
@@ -546,10 +678,13 @@ export function decide(body, opts = {}) {
 
   const sequentialMore = body.parallel_tool_calls === false
     && hist.mutatingCallCount < expectedCallCount(parsed.ops);
+  // `askOps` means this turn's tool result was the answer to our question: it
+  // brought back file choices, not a finished apply, so the loop must go on.
   const stopForResults = (toolResultsAfterUser || awaitingToolResults)
     && !hist.preflightPending
     && !waitingForToolPayload
-    && !sequentialMore;
+    && !sequentialMore
+    && !askOps;
 
   if (stopForResults) {
     // Failed edit + file text available + no repair yet -> ask for the file.
@@ -585,10 +720,15 @@ export function decide(body, opts = {}) {
   // tool_calls. For diff payloads, return the canonical patch as plain text.
   if (body.tool_choice === 'none' || model.includes('echo') || tools.length === 0) {
     let text;
-    if (parsed.ops.length) {
-      rememberApplied(norm.text, parsed.ops);
+    // A hunk with no path cannot be rendered into `*** Update File: …`; saying so
+    // beats emitting a patch that names the file "null".
+    const renderable = (parsed.ops || []).filter((o) => !isPendingOp(o));
+    const pathless = parsed.ops.length - renderable.length;
+    if (pathless) warnings.push(`${pathless} hunk(s) have no path and were not rendered; add a \`File: <path>\` header`);
+    if (renderable.length) {
+      rememberApplied(norm.text, renderable);
       meta.intent = 'apply';
-      text = canonicalPatch(parsed.ops, warnings);
+      text = canonicalPatch(renderable, warnings);
     } else if (model.includes('echo')) {
       text = shortEcho(norm.text);
     } else {
@@ -600,11 +740,32 @@ export function decide(body, opts = {}) {
     return textResult(text, { ...meta, ops: parsed.ops.length }, inTokens);
   }
 
-  let ops = parsed.ops;
+  let ops = askOps || parsed.ops;
+  let anchorTexts = askTexts ? mergeAnchorTexts(hist.fileTexts, askTexts) : hist.fileTexts;
   let intentResult = null;
-  if (!ops.length) {
+  if (!askOps && !ops.length) {
     intentResult = parseIntent(norm);
     meta.intent = intentResult.intent;
+    // A harness without an ask tool gets the question as text, so the reply is an
+    // ordinary user message ("2", "src/a.js", "all"). Only an *unrecognised*
+    // message can be such an answer: a real command always wins over a pending
+    // question, so a `replace all …` typed later is never mistaken for "all".
+    if (intentResult.intent === 'unknown') {
+      const pending = recentPending();
+      if (pending && norm.text.trim().length <= 240) {
+        const chosen = selectFromAnswer(norm.text, pending.questions);
+        if (chosen.size) {
+          const applied = applySelections(pending.ops, pending.questions, chosen);
+          warnings.push(...applied.warnings);
+          ops = applied.ops;
+          anchorTexts = mergeAnchorTexts(anchorTexts, pending.texts);
+          meta.format = 'ask-answer';
+          meta.intent = 'apply';
+        }
+      }
+    }
+  }
+  if (!askOps && !ops.length) {
     if (intentResult.intent === 'undo') {
       const last = lastConfirmed();
       if (!last) {
@@ -627,12 +788,57 @@ export function decide(body, opts = {}) {
     }
     ops = sanitizeOps(intentResult.ops || [], warnings, opts);
   }
-  meta.format = parsed.ops.length ? parsed.format : (intentResult ? `nl:${intentResult.intent}` : 'unknown');
-  meta.intent = parsed.ops.length ? 'apply' : (intentResult ? intentResult.intent : 'unknown');
+  meta.format = askOps
+    ? 'ask-answer'
+    : parsed.ops.length ? parsed.format : (intentResult ? `nl:${intentResult.intent}` : 'unknown');
+  meta.intent = askOps ? 'apply' : parsed.ops.length ? 'apply' : (intentResult ? intentResult.intent : 'unknown');
   meta.ops = ops.length;
 
   if (!ops.length && !intentResult?.directTool) {
     return textResult(intentResult?.reply || 'No actionable diff found.', meta, inTokens);
+  }
+
+  // A hunk with no path (a pasted `@@` fragment) or a repo-wide `replace` is
+  // bound to real files here: exactly one match applies, several matches are a
+  // question, none is reported instead of guessed.
+  if (ops.some((o) => isPendingOp(o) || needsOccurrenceCheck(o))) {
+    const res = resolveUnresolved(ops, { opts });
+    warnings.push(...res.warnings);
+    for (const miss of res.unresolved) warnings.push(`could not locate the change target: ${miss.reason}`);
+    if (res.questions.length) {
+      const calls = buildAskCalls(res.questions, tools, warnings);
+      const askId = calls[0]?.id || `sym_ask_text_${hashText(norm.text).slice(0, 12)}`;
+      rememberPending({
+        id: askId, ops, questions: res.questions, texts: res.texts, payload: norm.text,
+      });
+      const questionMeta = {
+        ...meta,
+        ops: 0,
+        questions: res.questions.map((q) => ({
+          header: q.header, question: q.question, options: q.options.map((o) => o.label),
+        })),
+      };
+      if (calls.length) {
+        return toolsResult(calls, { ...questionMeta, format: 'ask', strategy: 'ask' }, inTokens);
+      }
+      return textResult(
+        `I need one decision before editing:\n\n${describeQuestions(res.questions)}\n\nReply with the number, the path, or "all".`,
+        { ...questionMeta, format: 'ask-text' },
+        inTokens,
+      );
+    }
+    ops = res.ops;
+    anchorTexts = mergeAnchorTexts(hist.fileTexts, res.texts);
+    const resolvedCount = res.ops.filter((o) => o.resolved).length;
+    if (resolvedCount) warnings.push(`located ${resolvedCount} operation(s) by content (${res.stats.scanned} files scanned)`);
+    if (!ops.length) {
+      return textResult(
+        `I could not tell which file to edit: ${res.unresolved.map((u) => u.reason).join('; ') || 'no file matched'}.`,
+        { ...meta, format: 'unresolved', ops: 0 },
+        inTokens,
+      );
+    }
+    meta.ops = ops.length;
   }
 
   // Content-level safety, then anchor every hunk against real file bytes.
@@ -643,7 +849,7 @@ export function decide(body, opts = {}) {
   }
 
   if (ops.some((o) => o.kind === 'update')) {
-    const anchored = anchorOps(ops, hist.fileTexts, anchorOpts);
+    const anchored = anchorOps(ops, anchorTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     ops = anchored.ops;
     // A truncated read cannot anchor an edit. Dropping the op would report a

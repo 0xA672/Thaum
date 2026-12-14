@@ -24,6 +24,9 @@ import { planCalls, canonicalPatch, toUnified, DEFAULT_TOOLS } from './tool-adap
 import { reviewOps, reviewText } from './review.js';
 import { reverseOps } from './reverse.js';
 import { applyOpsToDisk, recoverLast, auditJournal } from './apply.js';
+import {
+  resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
+} from './resolve.js';
 import { lastConfirmed, rememberApplied, confirmAllPending } from './history.js';
 import { summary as metricsSummary, auditMetrics, recordFeedback } from './metrics.js';
 import { propose, accept, learnText } from './learn.js';
@@ -59,6 +62,7 @@ options:
   --json            machine-readable output
   --explain         include normalization decisions
   --force           apply despite review errors, and allow overwriting files
+  --pick <path>     answer "which file?" when a pathless diff matches several
   -h, --help        this text`;
 
 function parseArgs(argv) {
@@ -77,6 +81,10 @@ function parseArgs(argv) {
     else if (a === '--json') opts.json = true;
     else if (a === '--explain') opts.explain = true;
     else if (a === '--force') opts.force = true;
+    else if (a === '--pick') {
+      opts.pick = opts.pick || [];
+      opts.pick.push(argv[++i]);
+    }
     else if (a === '--print-config') opts.printConfig = true;
     else if (a === '-v' || a === '--version') opts.version = true;
     else if (a === '-h' || a === '--help') opts.help = true;
@@ -121,12 +129,37 @@ function cmdApply(opts) {
   const parsed = parseAny(normalizeText(raw, cfg), cfg);
   if (!parsed.ops.length) fail('no actionable operations found in the input');
 
-  const report = reviewOps(parsed.ops, cfg);
-  const plan = planCalls(parsed.ops, DEFAULT_TOOLS, cfg);
+  // A hunk pasted without a path is located by its content. Several matches need
+  // an explicit --pick, so a script can never edit the wrong file.
+  let ops = parsed.ops;
+  if (unresolvedOps(ops).length) {
+    const res = resolveUnresolved(ops, { opts: { ...cfg, root: opts.root || cfg.root } });
+    for (const w of res.warnings) process.stderr.write(`note: ${w}\n`);
+    for (const u of res.unresolved) process.stderr.write(`note: could not locate the change target: ${u.reason}\n`);
+    if (res.questions.length) {
+      const chosen = selectFromPicks(opts.pick || [], res.questions);
+      if (!chosen.size) {
+        process.stderr.write(`${describeQuestions(res.questions)}\n`);
+        fail('the patch matches more than one place; re-run with --pick <path> (or add a `File: <path>` header)', 2);
+      }
+      const selected = applySelections(ops, res.questions, chosen);
+      for (const w of selected.warnings) process.stderr.write(`note: ${w}\n`);
+      ops = selected.ops;
+    } else {
+      ops = res.ops;
+    }
+    if (unresolvedOps(ops).length) {
+      fail('could not tell which file to edit; add a `File: <path>` header above the diff', 2);
+    }
+  }
+  if (!ops.length) fail('nothing to apply after resolving the patch');
+
+  const report = reviewOps(ops, cfg);
+  const plan = planCalls(ops, DEFAULT_TOOLS, cfg);
 
   if (opts.printDiff) {
     const notes = [];
-    process.stdout.write(toUnified(parsed.ops, notes));
+    process.stdout.write(toUnified(ops, notes));
     for (const n of [...notes, ...parsed.warnings]) process.stderr.write(`note: ${n}\n`);
     return;
   }
@@ -137,7 +170,7 @@ function cmdApply(opts) {
   }
 
   const root = opts.root || cfg.root || process.cwd();
-  const result = applyOpsToDisk(parsed.ops, {
+  const result = applyOpsToDisk(ops, {
     root,
     dryRun: opts.dryRun === true,
     force: opts.force === true,
@@ -145,7 +178,7 @@ function cmdApply(opts) {
   });
 
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops: parsed.ops, plan, review: report, result }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops, plan, review: report, result }, null, 2)}\n`);
   } else {
     process.stdout.write(`${planLines(parsed, plan)}\n`);
     for (const r of result.results) {

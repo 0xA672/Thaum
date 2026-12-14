@@ -99,6 +99,19 @@ export const config = {
   shellAllowlist: String(pick('SYMBOLIC_SHELL_ALLOWLIST', '')),
   // Opt-in fuzzy (token-level) re-anchoring; always warns when used.
   fuzzyReanchor: bool(pick('SYMBOLIC_REANCHOR_FUZZY', false), false),
+  // Locate a pasted hunk that carries no path by searching the repository.
+  // The walk is bounded by counts (never a timer) so it stays deterministic.
+  repoSearch: bool(pick('SYMBOLIC_REPO_SEARCH', true), true),
+  repoSearchMaxFiles: num(pick('SYMBOLIC_REPO_SEARCH_MAX_FILES', 2000), 2000),
+  repoSearchMaxFileBytes: num(pick('SYMBOLIC_REPO_SEARCH_MAX_FILE_BYTES', 512 * 1024), 512 * 1024),
+  repoSearchMaxBytes: num(pick('SYMBOLIC_REPO_SEARCH_MAX_BYTES', 32 * 1024 * 1024), 32 * 1024 * 1024),
+  repoSearchMaxDepth: num(pick('SYMBOLIC_REPO_SEARCH_MAX_DEPTH', 16), 16),
+  // Comma-separated extra directory names the walk skips.
+  repoSearchSkipDirs: String(pick('SYMBOLIC_REPO_SEARCH_SKIP_DIRS', '')),
+  // How many places one question may offer before it asks for a narrower scope.
+  repoSearchMaxOptions: num(pick('SYMBOLIC_REPO_SEARCH_MAX_OPTIONS', 12), 12),
+  // `replace all` over more files than this asks for confirmation first (0 = never ask).
+  replaceAllConfirmAbove: num(pick('SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE', 10), 10),
   // Where the applied-patch ring is persisted (defaults to .thaum/history.json).
   historyFile: pick('SYMBOLIC_HISTORY_FILE', ''),
   // PID file for `thaum start`; empty means .thaum/serve.json
@@ -133,6 +146,9 @@ const KNOWN_KEYS = new Set([
   'maxCalls', 'shellFallback', 'shellDriver', 'blockDangerousShell',
   'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
   'shellOpaqueAllow', 'shellAllowlist', 'fuzzyReanchor', 'historyFile',
+  'repoSearch', 'repoSearchMaxFiles', 'repoSearchMaxFileBytes', 'repoSearchMaxBytes',
+  'repoSearchMaxDepth', 'repoSearchSkipDirs', 'repoSearchMaxOptions',
+  'replaceAllConfirmAbove',
   'pidFile', 'logFile',
   'journalDir', 'tokenizer', 'rules', 'lang', 'languages',
 ]);

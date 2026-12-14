@@ -41,6 +41,12 @@ What it adds beyond a plain patch translator:
 
 - **content anchoring** — hunks are validated against the file text already in
   the harness's `read` tool results, and drifted edits are rebuilt from real bytes;
+- **pathless hunks are located, not dropped** — a `@@` block pasted without
+  `--- a/x` / `+++ b/x` is found by its own removed/context lines: one match is
+  applied, several become a question, none is reported;
+- **it asks instead of guessing** — with an ambiguous patch (or a `replace` that
+  hits the same line five times) the service calls the harness's ask tool
+  (opencode v2's `question`) and applies whichever file or occurrence you pick;
 - **repair turns** — a failed edit triggers a read, a re-anchor, and one corrected
   edit instead of a terminal bail-out;
 - **optional verification** — after applying, read the files back and confirm the
@@ -71,7 +77,7 @@ node src/cli.js serve
 # [symbolic] Thaum 1.3.0 listening on http://127.0.0.1:8787/v1
 
 curl http://127.0.0.1:8787/health
-npm test            # 164 node:test tests
+npm test            # 221 node:test tests
 npm run demo        # offline parse + token accounting demo
 bash examples/requests.sh
 ```
@@ -161,9 +167,12 @@ Exposes `apply_diff`, `normalize_diff`, `review_diff`, `verify_diff`, `undo` and
 clients can auto-approve the read-only ones. `apply_diff` returns the planned tool
 calls and the canonical patch; pass `write: true` (plus `root`, and optionally
 `dryRun` / `force`) to apply it, in which case it is reviewed first and a failing
-review comes back as `isError`. The process exits when stdin closes, so
-`npx thaum-mcp` does not hang in a pipeline. This works from Claude Desktop,
-opencode, or any other MCP client.
+review comes back as `isError`. A diff that carries no paths is located by its
+content under `root`; when several files match, the call returns
+`{ambiguous: true, needsAnswer: true, candidates: [...]}` (not an error) so the
+client can ask its user and call again with `pick: ["src/a.js"]`. The process
+exits when stdin closes, so `npx thaum-mcp` does not hang in a pipeline. This
+works from Claude Desktop, opencode, or any other MCP client.
 
 ---
 
@@ -251,6 +260,8 @@ never emit tool calls (that also covers opencode's title/summary side requests).
 | `*** Begin Patch` (apply_patch / opencode `patch`) | `*** Begin Patch`, `*** Add/Update/Delete File`, `*** Move to` | [`examples/begin-patch.txt`](examples/begin-patch.txt) |
 | Aider SEARCH/REPLACE | `<<<<<<< SEARCH` … `=======` … `>>>>>>> REPLACE` | [`examples/search-replace.txt`](examples/search-replace.txt) |
 | Loose `+`/`-` block | a `File: path` header plus `+`/`-` lines, no hunk header | `File: src/x.js` then `-old` `+new` |
+| Headless hunk | `@@ -a,b +c,d @@` and a body, **no** file header | located by its content — see below |
+| Bare hunk body | only `+` / `-` lines (context lines optional), no `@@`, no line numbers | located by its content — see below |
 | Whole-file payload | `File: path` / bare path line + fenced content or heredoc | → `write` tool |
 | Natural language | short imperative commands | see below |
 
@@ -295,6 +306,109 @@ Unrecognized prose around the diff ("Sure, here is the patch:") is ignored.
 
 ---
 
+## A hunk with no path
+
+People paste one `@@` block out of a code review, an email or a trimmed
+`git diff`, so the file header is often gone. That hunk is **not dropped**: its
+removed and context lines are used as a probe against the repository.
+
+| Probe outcome | Behaviour |
+| --- | --- |
+| exactly one file contains it | the op is bound to that file, and the edit is emitted (the `@@` line number is still used as an anchoring prior) |
+| several files contain it | **a question**, never a coin flip |
+| no file contains it | an honest "I could not locate the change target" — plus the reason |
+| the probe is too short (`}`, `return;`) | refused with advice: add context, or a `File: <path>` header |
+
+Hunks whose siblings are unambiguous pin each other, so a multi-hunk paste
+usually resolves without asking — one paste normally edits one file. Hunks from
+several files resolve independently and are grouped per file. The same machinery
+resolves `replace` commands that name no file, a directory or a glob.
+
+The search is bounded by counts, never by a timer, so it stays deterministic:
+`node_modules`, `dist`, `vendor`, `.git`, caches and the `.thaum` journal are
+skipped, `.gitignore` is honoured (a small subset: `!`, `/`, `dir/`, `*`, `**`,
+`?`, `[...]`, last match wins), binary files are sniffed out, and at most
+`SYMBOLIC_REPO_SEARCH_MAX_FILES` files / `SYMBOLIC_REPO_SEARCH_MAX_BYTES` are
+read. A walk that stops at its budget says so in the warnings.
+
+### A body with no `@@` at all
+
+People also paste just the changed lines — `+` / `-` only, no `@@` header, no
+line numbers, sometimes with context lines that kept their leading space:
+
+```diff
+ keep();
+-const timeout = 60;
++const timeout = 30;
+```
+
+That is a first-class input. With no line numbers there is nothing to anchor on,
+so the *removed and context lines are the probe*, exactly as above. Context lines
+are kept (they make the probe sharper and the edit narrower), a blank line
+separates blocks instead of becoming context, and trailing prose ends the paste.
+A body of nothing but `-` lines is accepted as a deletion, but only when the
+whole payload looks like a body — prose that happens to start with `- ` stays
+prose.
+
+**Without context a body can be read two ways**, and the difference matters:
+
+```diff
+-const a = 1;      one edit replacing two adjacent lines,
++const a = 10;     or two separate edits
+-const b = 2;
++const b = 20;
+```
+
+Both readings are probed against the repository and the **file decides**: if the
+joined block exists (once), that is the edit; if only the individual lines exist,
+each becomes its own edit. Both readings matching the same single file resolves
+to the literal joined one, with a note explaining the ambiguity and how many
+edits the other reading implied. Nothing is guessed: if neither reading matches,
+the answer is "I could not locate the change target".
+
+### Asking
+
+The question is emitted as a tool call to whatever ask tool the harness exposes —
+opencode v2's **`question`** is the first-class case, and
+`ask` / `ask_user` / `ask_followup_question` / `request_user_input` / `clarify` /
+`elicit` are recognised too — using that tool's own schema:
+
+```json
+{"questions":[{"question":"Which file should I edit? 2 files contain that change.",
+               "header":"Which file",
+               "options":[{"label":"src/a.js","description":"1 match · line 1"},
+                          {"label":"src/b.js","description":"1 match · line 1"}],
+               "multiple":true}]}
+```
+
+The answer comes back as `User has answered your questions: "…"="src/b.js"` and
+the **same turn** emits the edit for that file, so the loop costs one extra round
+trip and never re-reads the diff. A dismissal (`cancelled`, `rejected`,
+`Unanswered`) applies nothing. Nothing is lost if the user answers in prose
+(`2`, `src/b.js`, `all`) — numbers, paths and "all" are all understood.
+
+Three kinds of question exist:
+
+- **which file** — the same text lives in several files;
+- **which occurrence** — a plain `replace` hits one line several times in one
+  file (a diff needs no question here: its `@@` line number disambiguates);
+- **apply everywhere?** — a `replace all` that would touch more than
+  `SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE` files.
+
+If the harness has no ask tool at all, the question is asked as a numbered list
+in the reply, and the answer is remembered so the next turn (a plain user
+message) can resolve it exactly the same way. Questions are kept in memory per
+ask-call id with a 30-minute expiry; when that memory is gone (a restart) the
+pending question is rebuilt by re-parsing the payload and re-running the same
+deterministic resolution. A recognisable command always wins over a stale
+pending question, so `replace all …` typed later is never read as the answer
+"all".
+
+To keep the terminal honest, an ask call is bookkeeping, not a mutation: it never
+counts towards `Applied N change(s)`.
+
+---
+
 ## Simple natural-language requests
 
 | You type | What it emits |
@@ -304,6 +418,11 @@ Unrecognized prose around the diff ("Sure, here is the patch:") is ignored.
 | `rename src/a.js to src/b.js` | `patch` move / `bash mv` |
 | `replace "old" with "new" in src/x.js` | `edit` |
 | `replace all "old" with "new" in src/x.js` | `edit(..., replaceAll: true)` |
+| `replace "old" with "new"` (no target) | located across the repo: one match → `edit`, several → **asked** |
+| `replace all "old" with "new"` | `edit(..., replaceAll)` in every file that contains it (asked first past 10 files) |
+| `replace every occurrence of "old" with "new" in src/**/*.ts` | glob-scoped `replace all` |
+| `change all "old" to "new" in src/parser/` | directory-scoped `replace all` |
+| `replace "old" -> "new" everywhere` | repo-scoped `replace` |
 | `read src/app.js` | `read` |
 | `run npm test` / `git status` | `bash` |
 | `list src/**/*.ts` / `grep for TODO` | `glob` / `grep` |
@@ -436,6 +555,7 @@ is passed.
 thaum serve [--port 8787] [--host 127.0.0.1]
 thaum apply patch.diff [--root .] [--dry-run] [--print-diff]
                        [--prefer patch|edit|bash] [--json] [--force]
+                       [--pick <path|path:line|all>]
 thaum reverse patch.diff [--json]
 thaum undo [--apply] [--root .] [--json]
 thaum recover [--root .]
@@ -452,12 +572,15 @@ thaum --version
 ```
 
 `apply` parses, reviews, plans, and writes the changes under `--root` (it refuses
-paths that escape the root). `add` refuses to overwrite an existing file unless
-`--force`; `write` always overwrites; `move` refuses an existing target. The
-dominant EOL and any BOM are preserved, binary files are refused, and every write
-goes through a temp file plus rename with a backup and a journal row under
-`.thaum/`. `--print-diff` renders the parsed ops as a `git apply`-able unified
-diff instead of writing.
+paths that escape the root). A hunk pasted without a path is located by its
+content first; when it matches several files the CLI lists them and stops
+(exit `2`) rather than picking one, and `--pick` answers the question
+(`--pick src/a.js`, `--pick src/a.js:42`, `--pick all`). `add` refuses to
+overwrite an existing file unless `--force`; `write` always overwrites; `move`
+refuses an existing target. The dominant EOL and any BOM are preserved, binary
+files are refused, and every write goes through a temp file plus rename with a
+backup and a journal row under `.thaum/`. `--print-diff` renders the parsed ops
+as a `git apply`-able unified diff instead of writing.
 
 `reverse` computes the inverse patch — add ↔ delete, move swap, and every hunk's
 added/removed lines and line ranges swapped — so the reverse diff no longer has
@@ -577,6 +700,14 @@ wins over the file, the file wins over the built-in default.
 | `SYMBOLIC_SHELL_ALLOWLIST` | *(empty)* | comma-separated prefixes; when set, only these run |
 | `SYMBOLIC_LANG` | `auto` | `auto` \| `off` \| `js` \| `py` \| `go` \| `rs` \| … profile override |
 | `SYMBOLIC_REANCHOR_FUZZY` | `0` | opt-in token-level re-anchoring (always warns) |
+| `SYMBOLIC_REPO_SEARCH` | `1` | locate a hunk that has no path by searching the repository |
+| `SYMBOLIC_REPO_SEARCH_MAX_FILES` | `2000` | files the walk may consider before it stops and says so |
+| `SYMBOLIC_REPO_SEARCH_MAX_FILE_BYTES` | `524288` | skip files larger than this (they are rarely the target) |
+| `SYMBOLIC_REPO_SEARCH_MAX_BYTES` | `33554432` | total bytes the walk may read |
+| `SYMBOLIC_REPO_SEARCH_MAX_DEPTH` | `16` | directory depth limit |
+| `SYMBOLIC_REPO_SEARCH_SKIP_DIRS` | *(empty)* | extra directory names to skip, comma-separated |
+| `SYMBOLIC_REPO_SEARCH_MAX_OPTIONS` | `12` | places one question may offer before it asks for a narrower scope |
+| `SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE` | `10` | `replace all` touching more files than this asks first (`0` = never ask) |
 | `SYMBOLIC_HISTORY_FILE` | *(empty)* | persist the confirmed-patch ring, e.g. `.thaum/history.json` |
 | `SYMBOLIC_JOURNAL_DIR` | *(empty)* | override the `.thaum` journal/backup directory |
 | `SYMBOLIC_CACHE_SIZE` | `64` | LRU entries for normalize+parse |
@@ -634,6 +765,14 @@ input/output ratio, not to bill anything.
   `SYMBOLIC_ROOT` lets an absolute path be contained.
 - A whole-file payload needs an explicit path header; otherwise it is treated as
   an ambiguous request.
+- Locating a hunk by content is a probe, not a symbol table: it matches the
+  removed/context bytes (whitespace drift tolerated) under the repository root,
+  which must be the harness's project (the cwd, `SYMBOLIC_ROOT`, or
+  `X-Symbolic-Root`). A hunk whose text is too short, or whose text lives in more
+  files than one question may list, is reported instead of guessed. The
+  `.gitignore` support is a subset, and the walk stops at its budget rather than
+  running long, so a very large repository can come back with a partial answer
+  (it says so).
 - A pure insertion with zero context needs either the `patch` tool or the `bash`
   fallback; there is no way to know the right line from the diff alone.
 - Undo relies on a bounded history of *confirmed* patches (persisted only when
@@ -675,6 +814,8 @@ src/
   unify.js         token lexer + token-level unification matcher
   lang-profile.js  per-language lexical facts + syntax scanner
   intents.js       simple NL commands
+  resolve.js       locate a pathless hunk by content; ask which file/occurrence
+  pending.js       the question we asked, keyed by ask-call id, with a TTL
   shell-policy.js  effect-based shell policy over shell-effects
   safety.js        sensitive-path policy + secret scan
   review.js        deterministic diff lint
@@ -690,7 +831,7 @@ src/
   server.js        HTTP + SSE + metrics + persistence
   cli.js           thaum CLI
   mcp.js           MCP stdio server
-test/              164 node:test tests
+test/              221 node:test tests
 examples/          opencode configs, sample diffs, curl smoke test
 scripts/demo.js    offline parse + token demo
 ```

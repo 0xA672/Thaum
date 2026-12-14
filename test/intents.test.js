@@ -115,3 +115,40 @@ test('the shell allowlist restricts what may run when configured', () => {
     config.shellAllowlist = prev;
   }
 });
+
+test('replace without a target searches the repository', () => {
+  const r = run('replace "timeout: 60" with "timeout: 30"');
+  assert.equal(r.intent, 'replace-text');
+  const op = r.ops[0];
+  assert.equal(op.path, null);
+  assert.equal(op.scope, 'repo');
+  assert.equal(op.unresolved, true);
+  assert.equal(op.askOccurrences, true, 'a repeated needle must be a question, not a guess');
+  assert.equal(hunkOld(op.hunks[0]), 'timeout: 60');
+});
+
+test('replace all covers the repo, a directory or a glob', () => {
+  const repo = run('replace all "foo" with "bar"');
+  assert.equal(repo.ops[0].replaceAll, true);
+  assert.equal(repo.ops[0].scope, 'repo');
+
+  const every = run('replace every occurrence of "foo" with "bar" in src/**/*.ts');
+  assert.equal(every.ops[0].replaceAll, true);
+  assert.deepEqual(every.ops[0].scope, { glob: 'src/**/*.ts' });
+
+  const dir = run('change all "foo" to "bar" in src/parser/');
+  assert.equal(dir.ops[0].replaceAll, true);
+  assert.deepEqual(dir.ops[0].scope, { dir: 'src/parser' });
+
+  const everywhere = run('replace "old" -> "new" everywhere');
+  assert.equal(everywhere.ops[0].scope, 'repo');
+  assert.equal(everywhere.ops[0].replaceAll, false);
+});
+
+test('replace keeps a file target as a path, quoted text verbatim', () => {
+  const r = run('replace "a, b" with "c" in the file lib/x.ts');
+  assert.equal(r.ops[0].path, 'lib/x.ts');
+  assert.equal(r.ops[0].scope, undefined);
+  assert.equal(hunkOld(r.ops[0].hunks[0]), 'a, b');
+  assert.equal(hunkNew(r.ops[0].hunks[0]), 'c');
+});

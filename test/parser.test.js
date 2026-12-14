@@ -208,3 +208,64 @@ test('normalizeText result can be passed straight into parseAny', () => {
   const { ops } = parseAny(norm, TOOLS_FREE);
   assert.equal(ops.length, 1);
 });
+
+test('a hunk pasted without a path is kept as an unresolved update', () => {
+  const { ops, warnings } = parseAny('@@ -10,3 +10,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n const c = 4;');
+  assert.equal(ops.length, 1, 'the hunk is not dropped');
+  assert.equal(ops[0].kind, 'update');
+  assert.equal(ops[0].path, null);
+  assert.equal(ops[0].unresolved, true);
+  assert.equal(ops[0].hunks[0].startOld, 10, 'the @@ line number survives for anchoring');
+  assert.ok(warnings.some((w) => /located by its content/.test(w)));
+});
+
+test('a bare -/+ block with no header at all opens a pathless change', () => {
+  const { ops, format } = parseAny('-const b = 2;\n+const b = 3;');
+  assert.equal(format, 'unified');
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].unresolved, true);
+  assert.equal(hunkOld(ops[0].hunks[0]), 'const b = 2;');
+  assert.equal(hunkNew(ops[0].hunks[0]), 'const b = 3;');
+});
+
+test('a pathless hunk still honours the documents own path header', () => {
+  const { ops } = parseAny('File: src/x.js\n@@ -1,2 +1,2 @@\n const a = 1;\n-const b = 2;\n+const b = 3;');
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].path, 'src/x.js');
+  assert.equal(ops[0].unresolved, undefined, 'an explicit path means no search is needed');
+});
+
+test('a bare body (no @@ at all) keeps its run structure', () => {
+  const { ops } = parseAny(['-const a = 1;', '+const a = 10;', '-const b = 2;', '+const b = 20;'].join('\n'));
+  assert.equal(ops.length, 1);
+  assert.equal(ops[0].path, null);
+  assert.equal(ops[0].unresolved, true);
+  assert.equal(ops[0].bare, true);
+  assert.deepEqual(ops[0].runs.map((r) => r.type), ['del', 'add', 'del', 'add']);
+  // The default reading is the literal one: everything in paste order.
+  assert.equal(hunkOld(ops[0].hunks[0]), 'const a = 1;\nconst b = 2;');
+  assert.equal(hunkNew(ops[0].hunks[0]), 'const a = 10;\nconst b = 20;');
+});
+
+test('a bare body keeps context lines and treats blank lines as separators', () => {
+  const ctx = parseAny([' keep();', '-const a = 1;', '+const a = 10;', ' tail();'].join('\n'));
+  assert.deepEqual(ctx.ops[0].runs.map((r) => r.type), ['ctx', 'del', 'add', 'ctx']);
+  assert.equal(hunkOld(ctx.ops[0].hunks[0]), 'keep();\nconst a = 1;\ntail();');
+
+  const blank = parseAny(['-const a = 1;', '+const a = 10;', '', '-const b = 2;', '+const b = 20;'].join('\n'));
+  assert.equal(blank.ops.length, 1, 'a blank line does not split the op');
+  assert.deepEqual(blank.ops[0].runs.map((r) => r.type), ['del', 'add', 'blank', 'del', 'add']);
+});
+
+test('a bare deletion-only body is accepted, prose around it is not swallowed', () => {
+  const dels = parseAny(['-const a = 1;', '-const b = 2;'].join('\n'));
+  assert.equal(dels.ops.length, 1);
+  assert.equal(dels.ops[0].bare, true);
+  assert.equal(hunkNew(dels.ops[0].hunks[0]), '', 'a deletion-only body adds nothing');
+
+  const prose = parseAny(['-const a = 1;', '+const a = 10;', 'Hope this helps!'].join('\n'));
+  assert.equal(prose.ops[0].runs.length, 2, 'the trailing prose line ends the paste');
+  assert.equal(hunkOld(prose.ops[0].hunks[0]), 'const a = 1;');
+});
+
+

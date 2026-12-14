@@ -13,6 +13,9 @@ import { reviewOps, reviewText } from './review.js';
 import { verifyOps, candidateTexts } from './anchors.js';
 import { reverseOps } from './reverse.js';
 import { applyOpsToDisk } from './apply.js';
+import {
+  resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
+} from './resolve.js';
 import { lastConfirmed } from './history.js';
 import { config } from './config.js';
 
@@ -36,6 +39,15 @@ const TOOLS = [
         dryRun: { type: 'boolean', description: 'with write=true, validate without touching files' },
         force: { type: 'boolean', description: 'with write=true, allow overwriting existing files' },
         root: { type: 'string', description: 'repository root for write=true' },
+        pick: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'answer the "which file/occurrence?" question: a path, "path:line" or "all"',
+        },
+        resolve: {
+          type: 'boolean',
+          description: 'locate a diff pasted without paths by its content (default true)',
+        },
       },
       required: ['text'],
     },
@@ -158,17 +170,54 @@ function callTool(name, args = {}) {
       normalizeText(args.text || '', { ...config, defaultPath: args.path || config.defaultPath }),
       config,
     );
-    const plan = planCalls(parsed.ops, DEFAULT_TOOLS, { ...config, prefer: args.prefer || config.prefer });
+    const root = args.root || config.root || process.cwd();
+    let ops = parsed.ops;
+    const warnings = [...parsed.warnings];
+    let questions = [];
+    if (args.resolve !== false && unresolvedOps(ops).length) {
+      const res = resolveUnresolved(ops, { opts: { ...config, root } });
+      warnings.push(...res.warnings);
+      for (const miss of res.unresolved) warnings.push(`could not locate the change target: ${miss.reason}`);
+      questions = res.questions;
+      if (questions.length) {
+        const chosen = selectFromPicks(args.pick || [], questions);
+        if (!chosen.size) {
+          // Not an error: the client has to answer, then call again with `pick`.
+          return structured({
+            format: parsed.format,
+            ops: 0,
+            ambiguous: true,
+            needsAnswer: true,
+            question: describeQuestions(questions),
+            candidates: questions.map((q) => ({
+              header: q.header,
+              question: q.question,
+              options: q.options.map((o) => ({ label: o.label, description: o.description })),
+            })),
+            warnings,
+          });
+        }
+        const selected = applySelections(ops, questions, chosen);
+        warnings.push(...selected.warnings);
+        ops = selected.ops;
+      } else {
+        ops = res.ops;
+      }
+    }
+    const plan = planCalls(ops, DEFAULT_TOOLS, { ...config, prefer: args.prefer || config.prefer });
     const payload = {
       format: parsed.format,
-      ops: parsed.ops.length,
+      ops: ops.length,
       strategy: plan.strategy,
       toolCalls: plan.calls,
-      patch: parsed.ops.length ? canonicalPatch(parsed.ops, []) : '',
-      warnings: [...parsed.warnings, ...plan.notes],
+      patch: ops.length ? canonicalPatch(ops, []) : '',
+      warnings: [...warnings, ...plan.notes],
     };
+    if (!ops.length) {
+      return { isError: true, ...structured(payload), content: [{ type: 'text', text: 'no actionable operations found' }] };
+    }
     if (args.write) {
-      const report = reviewOps(parsed.ops, config);
+      const report = reviewOps(ops, config);
       payload.review = report;
       if (!report.ok && args.force !== true) {
         return {
@@ -177,8 +226,8 @@ function callTool(name, args = {}) {
           content: [{ type: 'text', text: `refusing to write: ${reviewText(report)}` }],
         };
       }
-      payload.applied = applyOpsToDisk(parsed.ops, {
-        root: args.root || config.root || process.cwd(),
+      payload.applied = applyOpsToDisk(ops, {
+        root,
         dryRun: args.dryRun === true,
         force: args.force === true,
       });
@@ -190,7 +239,6 @@ function callTool(name, args = {}) {
         };
       }
     }
-    if (!parsed.ops.length) return textContent('no actionable operations found');
     return structured(payload);
   }
 

@@ -25,6 +25,35 @@ function tempFile(name, content) {
   return { dir, file };
 }
 
+test('apply locates a pathless diff, and --pick decides between matches', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'thaum-cli-'));
+  const before = 'const only = 1;\nconst tail = 0;\n';
+  writeFileSync(join(dir, 'a.js'), before);
+  writeFileSync(join(dir, 'b.js'), before);
+  const file = join(dir, 'p.diff');
+  writeFileSync(file, '@@ -1,2 +1,2 @@\n const only = 1;\n-const tail = 0;\n+const tail = 5;\n');
+
+  const refused = run(['apply', file, '--root', dir]);
+  assert.equal(refused.status, 2, 'an ambiguous hunk is refused, not guessed');
+  assert.match(refused.stderr, /--pick/);
+  assert.match(refused.stderr, /a\.js/);
+  assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), before, 'nothing was written');
+
+  const applied = run(['apply', file, '--root', dir, '--pick', 'b.js']);
+  assert.equal(applied.status, 0);
+  assert.equal(readFileSync(join(dir, 'b.js'), 'utf8'), 'const only = 1;\nconst tail = 5;\n');
+  assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), before);
+
+  // A single match needs no pick at all.
+  const unique = mkdtempSync(join(tmpdir(), 'thaum-cli-'));
+  writeFileSync(join(unique, 'only.js'), before);
+  const solo = join(unique, 'p.diff');
+  writeFileSync(solo, '@@ -1,2 +1,2 @@\n const only = 1;\n-const tail = 0;\n+const tail = 7;\n');
+  const direct = run(['apply', solo, '--root', unique]);
+  assert.equal(direct.status, 0);
+  assert.equal(readFileSync(join(unique, 'only.js'), 'utf8'), 'const only = 1;\nconst tail = 7;\n');
+});
+
 test('--version and --print-config', () => {
   const version = run(['--version']);
   assert.equal(version.status, 0);
