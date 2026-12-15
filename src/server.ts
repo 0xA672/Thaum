@@ -14,6 +14,7 @@ import { parseAny } from './diff-parser.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { variantOf, gatesFor } from './variant.js';
+import { buildThinking } from './thinking.js';
 import {
   contextOf, contextHeaders, describeContext, describeBudget, contextBudget,
   limitObject, contextWindow, maxOutput,
@@ -178,15 +179,35 @@ function keyMatches(given: unknown, expected: unknown): boolean {
   return timingSafeEqual(a, b);
 }
 
+/**
+ * Attach the narrated thinking block to a decision and charge its tokens.
+ *
+ * This is the one place the narration joins the answer, so all three dialects
+ * get the same block and the usage numbers agree with what was sent.
+ */
+function withThinking(result: Decision, cfg: Opts): Decision {
+  const thinking = buildThinking(result, cfg);
+  result.thinking = thinking;
+  if (thinking) result.meta.thinkingTokens = countTokens(thinking);
+  return result;
+}
+
 function completionObject(body: WireMessage, result: Decision, cfg: Opts): Record<string, any> {
   const created = Math.floor(Date.now() / 1000);
   const model = body.model || cfg.modelId;
+  const thinking = result.thinking || '';
   const message: Record<string, any> = {
     role: 'assistant',
     content: result.mode === 'tools' ? null : result.text,
     refusal: null,
     annotations: [],
   };
+  // The thinking block, under the key opencode v2 and DeepSeek-style clients
+  // read, plus the OpenRouter spelling so either client finds it.
+  if (thinking) {
+    message.reasoning_content = thinking;
+    message.reasoning = thinking;
+  }
   if (result.mode === 'tools') {
     message.tool_calls = result.toolCalls.map((tc) => ({
       id: tc.id,
@@ -195,7 +216,8 @@ function completionObject(body: WireMessage, result: Decision, cfg: Opts): Recor
     }));
   }
   const prompt = result.meta.inTokens;
-  const completion = result.meta.outTokens;
+  const thinkingTokens = Number(result.meta.thinkingTokens) || 0;
+  const completion = result.meta.outTokens + thinkingTokens;
   return {
     id: `chatcmpl-${randomUUID().replace(/-/g, '')}`,
     object: 'chat.completion',
@@ -214,7 +236,7 @@ function completionObject(body: WireMessage, result: Decision, cfg: Opts): Recor
       completion_tokens: completion,
       total_tokens: prompt + completion,
       prompt_tokens_details: { cached_tokens: 0 },
-      completion_tokens_details: { reasoning_tokens: 0 },
+      completion_tokens_details: { reasoning_tokens: thinkingTokens },
     },
   };
 }
@@ -253,7 +275,11 @@ function streamCompletion(
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   };
 
-  write({ role: 'assistant', content: '' });
+  // The thinking block streams ahead of the content, which is where opencode v2
+  // renders it as the model's reasoning.
+  const thinking = result.thinking || '';
+  if (thinking) write({ role: 'assistant', content: '', reasoning_content: thinking, reasoning: thinking });
+  else write({ role: 'assistant', content: '' });
   if (result.mode === 'tools') {
     result.toolCalls.forEach((tc, i) => {
       write({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: '' } }] });
@@ -268,10 +294,13 @@ function streamCompletion(
     write({}, 'stop');
   }
   if (body.stream_options?.include_usage) {
+    const thinkingTokens = Number(result.meta.thinkingTokens) || 0;
+    const completion = result.meta.outTokens + thinkingTokens;
     write({}, undefined, {
       prompt_tokens: result.meta.inTokens,
-      completion_tokens: result.meta.outTokens,
-      total_tokens: result.meta.inTokens + result.meta.outTokens,
+      completion_tokens: completion,
+      total_tokens: result.meta.inTokens + completion,
+      completion_tokens_details: { reasoning_tokens: thinkingTokens },
     });
   }
   res.write('data: [DONE]\n\n');
@@ -639,7 +668,7 @@ async function handle(
     let body: Record<string, any>;
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
     applyRequestMeta(body);
-    const result = decide(body, reqCfg);
+    const result = withThinking(decide(body, reqCfg), reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
@@ -674,7 +703,7 @@ async function handle(
       if (prior) chat.messages = [...prior, ...chat.messages];
     }
     applyRequestMeta(body);
-    const result = decide(chat, reqCfg);
+    const result = withThinking(decide(chat, reqCfg), reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
@@ -708,7 +737,7 @@ async function handle(
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
     const chat = anthropicToChat(body);
     applyRequestMeta(body);
-    const result = decide(chat, reqCfg);
+    const result = withThinking(decide(chat, reqCfg), reqCfg);
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);

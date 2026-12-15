@@ -193,9 +193,12 @@ test('POST /v1/responses returns a Responses object with function_call output', 
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.equal(body.object, 'response');
-  assert.equal(body.output[0].type, 'function_call');
-  assert.equal(body.output[0].name, 'edit');
-  assert.equal(JSON.parse(body.output[0].arguments).path, 'src/app.js');
+  // The thinking block comes first: a reasoning item, then the function call.
+  assert.equal(body.output[0].type, 'reasoning');
+  assert.equal(typeof body.output[0].summary[0].text, 'string');
+  assert.equal(body.output[1].type, 'function_call');
+  assert.equal(body.output[1].name, 'edit');
+  assert.equal(JSON.parse(body.output[1].arguments).path, 'src/app.js');
 });
 
 test('POST /v1/messages returns Anthropic tool_use', async () => {
@@ -214,7 +217,87 @@ test('POST /v1/messages returns Anthropic tool_use', async () => {
   })).json();
   assert.equal(body.type, 'message');
   assert.equal(body.stop_reason, 'tool_use');
-  assert.equal(body.content[0].type, 'tool_use');
+  assert.equal(body.content[0].type, 'thinking');
+  assert.equal(body.content[1].type, 'tool_use');
+});
+
+test('the chat dialect returns the thinking block as reasoning_content', async () => {
+  const body = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  }, { 'x-symbolic-variant': 'medium' })).json();
+
+  const message = body.choices[0].message;
+  assert.equal(typeof message.reasoning_content, 'string');
+  assert.ok(message.reasoning_content.length > 0);
+  assert.match(message.reasoning_content, /unified diff/);
+  // The same text under the OpenRouter spelling, and charged as reasoning tokens.
+  assert.equal(message.reasoning, message.reasoning_content);
+  assert.ok(body.usage.completion_tokens_details.reasoning_tokens > 0);
+  assert.ok(body.usage.completion_tokens >= body.usage.completion_tokens_details.reasoning_tokens);
+});
+
+test('a high variant says more than a medium one, and a trivial turn says nothing', async () => {
+  const high = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  }, { 'x-symbolic-variant': 'high' })).json();
+  const medium = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  }, { 'x-symbolic-variant': 'medium' })).json();
+
+  assert.match(high.choices[0].message.reasoning_content, /dial is high/);
+  assert.ok(
+    high.choices[0].message.reasoning_content.length > medium.choices[0].message.reasoning_content.length,
+    'high renders more thinking than medium',
+  );
+
+  // Nothing happened, so there is nothing to think about.
+  const trivial = await (await post('/v1/chat/completions', {
+    model: 'symbolic-echo',
+    messages: [{ role: 'user', content: 'hello there' }],
+  })).json();
+  assert.equal(trivial.choices[0].message.reasoning_content, undefined);
+  assert.equal(trivial.usage.completion_tokens_details.reasoning_tokens, 0);
+});
+
+test('the streaming chat dialect sends the thinking block before the content', async () => {
+  const res = await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+    stream: true,
+  });
+  assert.match(String(res.headers.get('content-type')), /text\/event-stream/);
+  const text = await res.text();
+  const chunks = text.split('\n\n').filter((c: string) => c.startsWith('data: {'));
+  const first = JSON.parse(chunks[0].slice('data: '.length));
+  assert.equal(typeof first.choices[0].delta.reasoning_content, 'string');
+  assert.match(first.choices[0].delta.reasoning_content, /unified diff/);
+});
+
+test('POST /v1/responses streams the reasoning summary when asked to stream', async () => {
+  const res = await post('/v1/responses', {
+    model: 'symbolic-edit',
+    input: [{ role: 'user', content: [{ type: 'input_text', text: DIFF }] }],
+    tools: [{
+      type: 'function',
+      name: 'edit',
+      parameters: {
+        type: 'object',
+        properties: { path: {}, oldString: {}, newString: {} },
+        required: ['path', 'oldString', 'newString'],
+      },
+    }],
+    stream: true,
+  });
+  const text = await res.text();
+  assert.match(text, /response\.reasoning_summary_text\.delta/);
+  assert.match(text, /response\.reasoning_summary_text\.done/);
 });
 
 test('GET /v1/models/:id, /metrics and unknown model', async () => {

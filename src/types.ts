@@ -226,6 +226,12 @@ export interface Decision {
   text: string;
   toolCalls: ToolCall[];
   meta: DecisionMeta;
+  /**
+   * The thinking block for this turn, already narrated in natural language, or
+   * null/absent when the turn had nothing worth thinking about. The server
+   * attaches it; the dialect converters decide how to render it.
+   */
+  thinking?: string | null;
 }
 
 /* ------------------------------- repository ------------------------------- */

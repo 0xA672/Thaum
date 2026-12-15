@@ -115,6 +115,17 @@ export function chatToResponses(result: Decision, body: Record<string, any> = {}
   const created = Math.floor(Date.now() / 1000);
   const model = body.model || cfg.modelId || 'symbolic-edit';
   const output: any[] = [];
+  // A reasoning item comes before the answer: it is the summary of how the
+  // engine got there, which is the shape a Responses client renders as thinking.
+  const thinking = typeof result.thinking === 'string' ? result.thinking : '';
+  if (thinking) {
+    output.push({
+      type: 'reasoning',
+      id: rid('rs'),
+      status: 'completed',
+      summary: [{ type: 'summary_text', text: thinking }],
+    });
+  }
   if (result.mode === 'tools') {
     for (const tc of result.toolCalls) {
       output.push({
@@ -150,7 +161,7 @@ export function chatToResponses(result: Decision, body: Record<string, any> = {}
     output_text: result.mode === 'tools' ? '' : result.text,
     parallel_tool_calls: body.parallel_tool_calls ?? true,
     previous_response_id: body.previous_response_id ?? null,
-    reasoning: { effort: null, summary: null },
+    reasoning: { effort: result.meta.variant ?? null, summary: thinking ? 'auto' : null },
     store: body.store ?? true,
     temperature: body.temperature ?? 1,
     text: { format: { type: 'text' } },
@@ -161,9 +172,9 @@ export function chatToResponses(result: Decision, body: Record<string, any> = {}
     usage: {
       input_tokens: result.meta.inTokens,
       input_tokens_details: { cached_tokens: 0 },
-      output_tokens: result.meta.outTokens,
-      output_tokens_details: { reasoning_tokens: 0 },
-      total_tokens: result.meta.inTokens + result.meta.outTokens,
+      output_tokens: result.meta.outTokens + (Number(result.meta.thinkingTokens) || 0),
+      output_tokens_details: { reasoning_tokens: Number(result.meta.thinkingTokens) || 0 },
+      total_tokens: result.meta.inTokens + result.meta.outTokens + (Number(result.meta.thinkingTokens) || 0),
     },
     user: body.user ?? null,
     metadata: body.metadata ?? {},
@@ -177,6 +188,23 @@ export function responsesSseFrames(response: Record<string, any>) {
   ];
   response.output.forEach((item: any, index: number) => {
     frames.push(['response.output_item.added', { type: 'response.output_item.added', output_index: index, item }]);
+    if (item.type === 'reasoning') {
+      const text = String(item.summary?.[0]?.text ?? '');
+      frames.push(['response.reasoning_summary_text.delta', {
+        type: 'response.reasoning_summary_text.delta',
+        item_id: item.id,
+        output_index: index,
+        summary_index: 0,
+        delta: text,
+      }]);
+      frames.push(['response.reasoning_summary_text.done', {
+        type: 'response.reasoning_summary_text.done',
+        item_id: item.id,
+        output_index: index,
+        summary_index: 0,
+        text,
+      }]);
+    }
     frames.push(['response.output_item.done', { type: 'response.output_item.done', output_index: index, item }]);
   });
   frames.push(['response.completed', { type: 'response.completed', response }]);
@@ -258,9 +286,17 @@ export function anthropicToChat(body: Record<string, any> = {}) {
 /** Internal result -> Anthropic message object. */
 export function chatToAnthropic(result: Decision, body: Record<string, any> = {}, cfg: Opts = {}): Record<string, any> {
   const model = body.model || cfg.modelId || 'symbolic-edit';
-  const content = result.mode === 'tools'
-    ? result.toolCalls.map((tc) => ({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args }))
-    : [{ type: 'text', text: result.text }];
+  const content: any[] = [];
+  // Anthropic puts reasoning in its own content block before the answer. The
+  // block carries no signature: this is not a signed extended-thinking turn, and
+  // inventing one would be a lie about provenance.
+  const thinking = typeof result.thinking === 'string' ? result.thinking : '';
+  if (thinking) content.push({ type: 'thinking', thinking });
+  if (result.mode === 'tools') {
+    content.push(...result.toolCalls.map((tc) => ({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.args })));
+  } else {
+    content.push({ type: 'text', text: result.text });
+  }
   return {
     id: rid('msg'),
     type: 'message',
@@ -284,7 +320,14 @@ export function anthropicSseFrames(message: Record<string, any>) {
     message: { ...message, content: [], stop_reason: null, usage: { ...message.usage, output_tokens: 0 } },
   }]);
   message.content.forEach((block: any, index: number) => {
-    if (block.type === 'text') {
+    if (block.type === 'thinking') {
+      frames.push(['content_block_start', {
+        type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '' },
+      }]);
+      frames.push(['content_block_delta', {
+        type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: block.thinking },
+      }]);
+    } else if (block.type === 'text') {
       frames.push(['content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } }]);
       frames.push(['content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } }]);
     } else {

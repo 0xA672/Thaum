@@ -143,3 +143,73 @@ test('Responses sessions replay prior turns by id', () => {
   assert.deepEqual(recallSession('resp_test'), [{ role: 'user', content: 'first' }]);
   assert.equal(recallSession('resp_missing'), null);
 });
+
+test('a thinking block rides the Responses dialect as a reasoning item', () => {
+  const result = decide({
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: [editTool],
+  });
+  result.thinking = 'A unified diff arrived with one hunk, and one tool call goes out.';
+  result.meta.thinkingTokens = 14;
+
+  const response = chatToResponses(result, { model: 'symbolic-edit' }, {});
+  assert.equal(response.output[0].type, 'reasoning');
+  assert.equal(response.output[0].summary[0].type, 'summary_text');
+  assert.equal(response.output[0].summary[0].text, result.thinking);
+  // The answer still follows the reasoning, in order.
+  assert.equal(response.output[1].type, 'function_call');
+  assert.equal(response.reasoning.summary, 'auto');
+  assert.equal(response.reasoning.effort, 'medium');
+  assert.equal(response.usage.output_tokens_details.reasoning_tokens, 14);
+  assert.equal(response.usage.output_tokens, result.meta.outTokens + 14);
+
+  const frames = responsesSseFrames(response) as Array<[string, any]>;
+  const names = frames.map(([name]) => name);
+  assert.ok(names.includes('response.reasoning_summary_text.delta'));
+  assert.ok(names.includes('response.reasoning_summary_text.done'));
+  const delta = frames.find(([name]) => name === 'response.reasoning_summary_text.delta')![1];
+  assert.equal(delta.delta, result.thinking);
+});
+
+test('a thinking block rides the Anthropic dialect as a thinking content block', () => {
+  const result = decide({
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: [editTool],
+  });
+  result.thinking = 'A unified diff arrived with one hunk.';
+
+  const message = chatToAnthropic(result, { model: 'claude-x' }, {});
+  assert.equal(message.content[0].type, 'thinking');
+  assert.equal(message.content[0].thinking, result.thinking);
+  // No signature is invented: this is not a signed extended-thinking turn.
+  assert.equal(message.content[0].signature, undefined);
+  assert.equal(message.content[1].type, 'tool_use');
+  assert.equal(message.stop_reason, 'tool_use');
+
+  const frames = anthropicSseFrames(message) as Array<[string, any]>;
+  const start = frames.find(([name]) => name === 'content_block_start')![1];
+  assert.equal(start.content_block.type, 'thinking');
+  const delta = frames.find(([name]) => name === 'content_block_delta')![1];
+  assert.equal(delta.delta.type, 'thinking_delta');
+  assert.equal(delta.delta.thinking, result.thinking);
+});
+
+test('no thinking block means no reasoning item and no thinking content block', () => {
+  const result = decide({
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: [editTool],
+  });
+  // decide() leaves this unset; only the server narrates.
+  assert.equal(result.thinking, undefined);
+
+  const response = chatToResponses(result, {}, {});
+  assert.equal(response.output.every((item: any) => item.type !== 'reasoning'), true);
+  assert.equal(response.reasoning.summary, null);
+  assert.equal(response.usage.output_tokens_details.reasoning_tokens, 0);
+
+  const message = chatToAnthropic(result, {}, {});
+  assert.equal(message.content.every((block: any) => block.type !== 'thinking'), true);
+});

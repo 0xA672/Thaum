@@ -523,6 +523,53 @@ The chosen variant is echoed on every response as `X-Symbolic-Variant`.
 
 ---
 
+## Thinking blocks
+
+opencode v2 renders a thinking block for reasoning-capable models. A deterministic
+engine can fill one honestly: every sentence restates something the engine
+actually did — the format it recognised, the receipt on each hunk, the question
+it asked, the refusal it issued, the passes the dial enabled. Nothing is
+invented, so the block never claims reasoning that did not happen.
+
+| Dialect | Where the block lives |
+| --- | --- |
+| chat completions | `choices[0].message.reasoning_content` (also under `reasoning`); streamed as `delta.reasoning_content` in the first chunk |
+| Responses | an `output` item `{"type":"reasoning","summary":[{"type":"summary_text","text":…}]}` ahead of the answer, plus `response.reasoning_summary_text.delta` / `.done` when streaming; `reasoning.effort` names the dial |
+| Anthropic Messages | a leading `{"type":"thinking","thinking":…}` content block, streamed as `thinking_delta`. No `signature` is fabricated — this is not a signed extended-thinking turn |
+
+How much it says follows the variant:
+
+- **low** — only what a human needs in order to trust the answer: an ambiguity,
+  a stale-hunk repair, a refusal. A clean anchor is work, not a thought.
+- **medium** — narrates the work: what came in, how it anchored, what it asked,
+  what it emitted.
+- **high** — adds which passes the dial enabled and what the transcript costs,
+  with the budget's provenance.
+- a turn with nothing to say (a plain reply, no ops, no question) gets **no
+  block at all**, at every level.
+
+The same one-hunk diff, at `medium` and at `high`:
+
+```
+A unified diff arrived with 1 hunk. 1 tool call goes out (edit).
+```
+
+```
+A unified diff arrived with 1 hunk. 1 tool call goes out (edit). The dial is
+high, so the read-back verify turn, the second content probe for a bare body
+and the memory compaction sweep are on; the extra work is only where it can
+change the answer. The transcript is 56 of 200,000 tokens (0%) against the
+default window, with the input counted here. None of this is a guess: each line
+comes from the parse, the anchor receipts or the journal.
+```
+
+The block's tokens are counted and reported as reasoning tokens
+(`completion_tokens_details.reasoning_tokens` in chat,
+`output_tokens_details.reasoning_tokens` in Responses), so a TUI can show what
+the thinking cost instead of billing it as invisible.
+
+---
+
 ## Context accounting
 
 opencode does not invent the "12,725 tokens · 6% used" number in its footer. The
