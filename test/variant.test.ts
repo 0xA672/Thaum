@@ -20,6 +20,35 @@ test('an unknown variant ranks high, never low', () => {
   assert.equal(atLeast(normalizeVariant('turbo')!, 'high'), true);
 });
 
+test("pi's thinking levels all resolve, and off is not a spelling of low", () => {
+  assert.equal(normalizeVariant('off'), 'off');
+  assert.equal(normalizeVariant('minimal'), 'low');
+  assert.equal(normalizeVariant('xhigh'), 'high');
+  assert.equal(normalizeVariant('max'), 'high');
+  // off keeps every pass low keeps; what it drops is the thinking block.
+  assert.deepEqual(gatesFor('off'), gatesFor('low'));
+  assert.equal(atLeast('off', 'low'), false);
+});
+
+test('the shapes pi lowers an effort into are all understood', () => {
+  // OpenRouter: reasoning.effort
+  assert.equal(variantOf({ body: { reasoning: { effort: 'high' } } }), 'high');
+  assert.equal(variantOf({ body: { reasoning: 'low' } }), 'low');
+  assert.equal(variantOf({ body: { reasoning: { enabled: false } } }), 'off');
+  // DeepSeek / z.ai: thinking.type
+  assert.equal(variantOf({ body: { thinking: { type: 'disabled' } } }), 'off');
+  assert.equal(variantOf({ body: { thinking: { type: 'off' } } }), 'off');
+  // "enabled" states that thinking is on, not at which level: the default decides.
+  assert.equal(variantOf({ body: { thinking: { type: 'enabled' } }, configured: 'high' }), 'high');
+  // Qwen, in both its plain and chat-template forms
+  assert.equal(variantOf({ body: { enable_thinking: false } }), 'off');
+  assert.equal(variantOf({ body: { chat_template_kwargs: { enable_thinking: false } } }), 'off');
+  assert.equal(variantOf({ body: { chat_template_args: { enable_thinking: false } } }), 'off');
+  // An explicit level outranks a lower-priority off-flag.
+  assert.equal(variantOf({ body: { variant: 'high', reasoning: { enabled: false } } }), 'high');
+  assert.equal(variantOf({ body: { reasoning: { effort: 'minimal' } } }), 'low');
+});
+
 test('the model suffix wins over header, body, effort and config', () => {
   const all = {
     model: 'symbolic/symbolic-edit#low',

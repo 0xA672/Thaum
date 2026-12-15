@@ -130,6 +130,63 @@ Older opencode releases used `provider` / `npm` / `options.baseURL` /
 `tool_call: true`; use [`examples/opencode-v1.json`](examples/opencode-v1.json)
 for those.
 
+## Connect pi
+
+[pi](https://pi.dev) (`@earendil-works/pi-coding-agent`) speaks OpenAI Chat
+Completions, OpenAI Responses and Anthropic Messages through `pi-ai`, so it can
+point at this service directly. Register it as an `openai-completions` provider
+in `models.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "symbolic": {
+      "baseUrl": "http://127.0.0.1:8787/v1",
+      "api": "openai-completions",
+      "apiKey": "symbolic-local",
+      "models": [
+        {
+          "id": "symbolic-edit",
+          "name": "Symbolic Edit (tool calls)",
+          "reasoning": true,
+          "input": ["text"],
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+          "contextWindow": 200000,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}
+```
+
+`"api": "responses"` (OpenAI Responses) and `"api": "anthropic-messages"` both
+work too; the thinking block arrives in whichever shape that API uses.
+
+pi lowers a thinking level into one of five request shapes depending on the
+provider it is talking to, and all of them are accepted: `reasoning_effort`
+(OpenAI), `reasoning.effort` (OpenRouter), `thinking.type` (DeepSeek, z.ai),
+`enable_thinking` (Qwen) and `chat_template_kwargs.enable_thinking`. pi's own
+levels map as follows:
+
+| pi level | here | what you get |
+| --- | --- | --- |
+| `off` | `off` | no thinking block at all; every pass `low` keeps still runs |
+| `minimal`, `low` | `low` | a block only when the engine had to decide something |
+| `medium` | `medium` | the work narrated |
+| `high`, `xhigh`, `max` | `high` | the dial and the budget added |
+
+`off` is deliberately not folded into `low`: the gates are identical, but a
+client that asked for no reasoning is never handed any.
+
+On the way back, pi reads the first non-empty of its reasoning fields and turns
+it into `thinking` deltas — this service sends `reasoning_content` (and
+`reasoning` with the same text), so the block lands in the thinking pane.
+pi streams by default and requires a `finish_reason`, which every streamed
+answer carries; `stream_options.include_usage` is honoured, with the thinking
+charged as reasoning tokens.
+
 `settings.apiKey` can be any non-empty string. To actually enforce it, start the
 service with the same value in its environment (comparison is timing-safe):
 
@@ -478,12 +535,18 @@ this service five ways, and all five are understood — most explicit first:
 | the `#suffix` on `model` | `{"model": "symbolic/symbolic-edit#high"}` |
 | `X-Symbolic-Variant` header | `X-Symbolic-Variant: low` |
 | `variant` body field | `{"variant": "medium"}` |
+| `reasoning.effort`, `thinking.type`, `enable_thinking`, `chat_template_kwargs` | the shapes pi lowers an effort into (see [Connect pi](#connect-pi)) |
 | `reasoning_effort` body field | `{"reasoning_effort": "low"}` |
 | `SYMBOLIC_VARIANT` / `thaum.json` | the default when the request is silent |
 
-`low`, `medium` and `high` are the built-ins; `max`/`deep`/`heavy` map to `high`,
-`fast`/`cheap` to `low`, `default` to `medium`. **An unknown name ranks high,
-never low** — a harness inventing a level must not silently lose capability.
+`low`, `medium` and `high` are the built-ins; `max`/`deep`/`heavy`/`xhigh` map to
+`high`, `fast`/`cheap`/`minimal` to `low`, `default` to `medium`. **An unknown
+name ranks high, never low** — a harness inventing a level must not silently
+lose capability.
+
+`off` (pi's "do not think" level) is its own level: it keeps every capability of
+`low` and emits no thinking block at all, so a client that asked for no
+reasoning is never handed any.
 
 The rule the gates follow is the one that matters: a low variant has everything
 a high one has, minus the work whose cost can be felt.

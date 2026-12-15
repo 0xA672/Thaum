@@ -362,7 +362,8 @@ function touchedSummary(hist: History): string {
   const entries = [...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
   if (!entries.length) return '';
   const width = Math.min(40, Math.max(...entries.map(([p]) => p.length)));
-  return `\n${entries.map(([p, n]) => `  ${p.padEnd(width)}  ${n} edit${n === 1 ? '' : 's'}`).join('\n')}`;
+  const rows = entries.map(([p, n]) => `  ${p.padEnd(width)}  ${n} edit${n === 1 ? '' : 's'}`);
+  return `\n${rows.join('\n')}`;
 }
 
 function refusalText(refused: ReadonlyArray<{ path?: string | null; reason: string }>): string {
@@ -376,11 +377,15 @@ function terminalText(hist: History): string {
   if (!hist.successfulMutations) {
     return 'No changes were applied. Nothing in the last message needed an edit — send a diff or a command like `help`.';
   }
-  const files = hist.mutatedPaths ? hist.mutatedPaths.size : 0;
+  const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
+  const files = paths.length;
   const n = hist.successfulMutations;
-  const head = files > 1
-    ? `Applied ${n} change${n === 1 ? '' : 's'} across ${files} files.`
-    : `Applied ${n} change${n === 1 ? '' : 's'}.`;
+  const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
+  const head = files === 1
+    ? `Applied ${plural(n, 'change')} to ${paths[0]}.`
+    : files > 1
+      ? `Applied ${plural(n, 'change')} across ${files} files.`
+      : `Applied ${plural(n, 'change')}.`;
   return `${head}${touchedSummary(hist)}`;
 }
 

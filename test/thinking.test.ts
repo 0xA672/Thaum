@@ -133,3 +133,17 @@ test('a verify turn closes the loop in the narration', () => {
   assert.match(text, /read-back/);
   assert.match(text, /matches what I said/);
 });
+
+test('the off level emits no thinking block, even when it was a hard decision', () => {
+  const repaired = decision({ receipts: [{ tier: 'merge3', path: 'src/app.js', pad: 0, unique: true }] });
+  assert.equal(buildThinking(repaired, { variant: 'off' }), null);
+  // An explicit opt-out works the same way, whatever the level says.
+  assert.equal(buildThinking(repaired, { variant: 'high', thinking: false }), null);
+});
+
+test('the narration names the file it is about when there is one', () => {
+  const one = decision({ receipts: [{ tier: 'exact', path: 'src/app.js', pad: 0, unique: true }] });
+  const text = buildThinking(one, { variant: 'medium' })!;
+  assert.match(text, /for src\/app\.js/);
+  assert.match(text, /The harness runs them/, 'and says who performs the edit');
+});

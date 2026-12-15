@@ -76,7 +76,8 @@ test('normalize, parse and review read from a file', () => {
   const parsed = run(['parse', file]);
   assert.equal(parsed.status, 0);
   assert.match(parsed.stdout, /format: unified/);
-  assert.match(parsed.stdout, /edit\(/);
+  assert.match(parsed.stdout, /plan: 1 call for 1 operation/);
+  assert.match(parsed.stdout, /edit app\.js — replace 2 line\(s\) with 2/);
 
   const review = run(['review', file]);
   assert.equal(review.status, 0);

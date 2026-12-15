@@ -64,6 +64,13 @@ function factsOf(result: Decision, variant: Variant): Facts {
     const path = r?.path ? String(r.path) : '';
     if (path && !paths.includes(path)) paths.push(path);
   }
+  // The planned calls name their own targets, so the narration can say "for
+  // src/app.js" even when no receipt pinned one.
+  for (const call of result.toolCalls || []) {
+    const args = (call?.args || {}) as Record<string, unknown>;
+    const path = args.path ?? args.file_path ?? args.file;
+    if (typeof path === 'string' && path && !paths.includes(path)) paths.push(path);
+  }
 
   // A refusal is only claimed when the answer says so, or the turn is the
   // truncated-read path where refusing is the whole outcome.
@@ -111,7 +118,8 @@ function trivial(f: Facts): boolean {
 
 function arrival(f: Facts): string | null {
   const files = f.paths.length;
-  const where = files ? ` across ${files} ${plural(files, 'file')}` : '';
+  const named = files === 1 ? ` for ${f.paths[0]}` : '';
+  const where = files > 1 ? ` across ${files} files` : named;
   const hunks = `${f.ops} ${plural(f.ops, 'hunk')}`;
   if (f.format.startsWith('nl:')) {
     const intent = f.format.slice(3).replace(/-/g, ' ');
@@ -131,15 +139,15 @@ function arrival(f: Facts): string | null {
     case 'terminal':
       return 'The loop is finished, so there is nothing left to emit.';
     case 'unified':
-      return `A unified diff arrived with ${hunks}${where}.`;
+      return `A unified diff${where} arrived with ${hunks}.`;
     case 'whole-file':
-      return `Whole-file content arrived rather than a diff${where}, so there is no old text to match.`;
+      return `Whole-file content${where} arrived rather than a diff, so there is no old text to match.`;
     case 'search-replace':
-      return `A search/replace block arrived with ${hunks}${where}, which I turn into the same hunk form.`;
+      return `A search/replace block${where} arrived with ${hunks}, which I turn into the same hunk form.`;
     case 'begin-patch':
-      return `The paste uses the older begin-patch format with ${hunks}${where}; I read it the same way.`;
+      return `The paste${where} uses the older begin-patch format with ${hunks}; I read it the same way.`;
     default:
-      return f.ops > 0 ? `A patch with ${hunks}${where} came in.` : null;
+      return f.ops > 0 ? `A patch${where} came in with ${hunks}.` : null;
   }
 }
 
@@ -190,7 +198,7 @@ function outcome(f: Facts): string | null {
     for (const name of f.toolNames) counts.set(name, (counts.get(name) || 0) + 1);
     const summary = [...counts].map(([name, n]) => (n === 1 ? name : `${name} ×${n}`)).join(', ');
     const n = f.toolNames.length;
-    return `${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary}).`;
+    return `${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary}). The harness runs them; this service never touches the disk.`;
   }
   if (f.verified === 'confirmed') return 'The read-back matches what I said I would write, so the turn is closed.';
   if (f.verified === 'repair') return 'The read-back disagrees with the plan, so I re-anchor against what is actually there and emit the corrected calls.';
@@ -238,6 +246,9 @@ const CLOSING = 'None of this is a guess: each line comes from the parse, the an
  */
 export function buildThinking(result: Decision, opts: Opts = {}): string | null {
   const variant = normalizeVariant(opts.variant ?? result.meta?.variant) ?? 'medium';
+  // `off` is the one level that means "do not think": a client that asked for no
+  // reasoning must not be handed reasoning, not even a short one.
+  if (variant === 'off' || opts.thinking === false) return null;
   const facts = factsOf(result, variant);
   if (trivial(facts)) return null;
 

@@ -15,7 +15,10 @@ import type { Variant, VariantGates } from './types.js';
 
 /** Recognised spellings, mapped to the three built-in levels. */
 const LEVELS: Record<string, Variant> = {
-  low: 'low', min: 'low', fast: 'low', cheap: 'low', small: 'low',
+  // pi offers `off`..`max`; `minimal` is the cheapest thinking level, `off` is
+  // "do not think at all" and is kept distinct so no block is emitted.
+  off: 'off', none: 'off', disabled: 'off', 'no-thinking': 'off', nothinking: 'off',
+  minimal: 'low', min: 'low', low: 'low', fast: 'low', cheap: 'low', small: 'low',
   medium: 'medium', med: 'medium', normal: 'medium', standard: 'medium',
   high: 'high', max: 'high', deep: 'high', heavy: 'high', xhigh: 'high', best: 'high',
 };
@@ -29,6 +32,8 @@ const LEVELS: Record<string, Variant> = {
  * reading of a body, an automatic read-back verify turn, and a compaction sweep.
  */
 const GATES: Record<string, VariantGates> = {
+  // `off` is about thinking, not about capability: it keeps every pass low keeps.
+  off: { repoSearch: true, bareReadings: false, verify: false, memory: true, compaction: false },
   low: { repoSearch: true, bareReadings: false, verify: false, memory: true, compaction: false },
   medium: { repoSearch: true, bareReadings: false, verify: true, memory: true, compaction: false },
   high: { repoSearch: true, bareReadings: true, verify: true, memory: true, compaction: true },
@@ -40,7 +45,6 @@ export function normalizeVariant(value: unknown): Variant | null {
   const raw = String(value).trim().toLowerCase();
   if (!raw) return null;
   if (raw === 'default' || raw === 'auto') return 'medium';
-  if (raw === 'none' || raw === 'off') return 'low';
   return LEVELS[raw] ?? 'high';
 }
 
@@ -52,11 +56,58 @@ export interface VariantSources {
 }
 
 /**
+ * Read the effort out of the shapes providers use in place of a plain level.
+ *
+ * pi lowers a variant into one of these depending on the API it talks to —
+ * `reasoning.effort` (OpenRouter), `thinking.type` (DeepSeek, z.ai),
+ * `enable_thinking` (Qwen), `chat_template_kwargs.enable_thinking` (Qwen's
+ * template form) — so all of them are accepted here. An "enabled" flag with no
+ * level returns null: it means "think", not "think this much", and the
+ * configured default decides the level.
+ */
+function fromReasoningFields(body: Record<string, unknown>): Variant | null {
+  const reasoning = body.reasoning;
+  if (typeof reasoning === 'string') {
+    const v = normalizeVariant(reasoning);
+    if (v) return v;
+  }
+  if (reasoning && typeof reasoning === 'object') {
+    const r = reasoning as Record<string, unknown>;
+    const effort = normalizeVariant(r.effort);
+    if (effort) return effort;
+    if (r.enabled === false) return 'off';
+  }
+
+  const thinking = body.thinking;
+  if (typeof thinking === 'string') {
+    const v = normalizeVariant(thinking);
+    if (v) return v;
+  }
+  if (thinking && typeof thinking === 'object') {
+    const type = (thinking as Record<string, unknown>).type;
+    if (type === 'disabled' || type === 'off') return 'off';
+    if (type === 'enabled' || type === 'on') return null;
+    const v = normalizeVariant(type);
+    if (v) return v;
+  }
+
+  if (body.enable_thinking === false) return 'off';
+
+  for (const key of ['chat_template_kwargs', 'chat_template_args']) {
+    const kwargs = body[key];
+    if (kwargs && typeof kwargs === 'object' && (kwargs as Record<string, unknown>).enable_thinking === false) {
+      return 'off';
+    }
+  }
+  return null;
+}
+
+/**
  * Resolve the variant for one request.
  *
  * Order (most explicit wins): the `#suffix` on `model`, the `X-Symbolic-Variant`
- * header, a `variant` body field, `reasoning_effort` (what opencode lowers a
- * reasoning variant to), then the configured default.
+ * header, a `variant` body field, the reasoning shapes above, `reasoning_effort`
+ * (what opencode and pi lower an effort into), then the configured default.
  */
 export function variantOf(sources: VariantSources): Variant {
   const model = typeof sources.model === 'string' ? sources.model : '';
@@ -74,6 +125,9 @@ export function variantOf(sources: VariantSources): Variant {
   const fromBody = normalizeVariant(body.variant);
   if (fromBody) return fromBody;
 
+  const fromReasoning = fromReasoningFields(body);
+  if (fromReasoning) return fromReasoning;
+
   const effort = normalizeVariant(body.reasoning_effort ?? body.reasoningEffort);
   if (effort) return effort;
 
@@ -85,7 +139,7 @@ export function gatesFor(variant: Variant): VariantGates {
   return GATES[normalizeVariant(variant) ?? 'medium'] ?? GATES.medium;
 }
 
-const RANK: Record<string, number> = { low: 1, medium: 2, high: 3 };
+const RANK: Record<string, number> = { off: 0, low: 1, medium: 2, high: 3 };
 
 /** True when `variant` is at least `floor`. */
 export function atLeast(variant: Variant, floor: Variant): boolean {

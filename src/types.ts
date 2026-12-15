@@ -260,7 +260,7 @@ export interface ScanResult {
  * a harness may send any other name, which is treated as `high` (the most
  * capable behaviour) so an unknown variant never silently loses capability.
  */
-export type Variant = 'low' | 'medium' | 'high' | (string & {});
+export type Variant = 'off' | 'low' | 'medium' | 'high' | (string & {});
 
 export const VARIANT_ORDER: Record<string, number> = { low: 1, medium: 2, high: 3 };
 

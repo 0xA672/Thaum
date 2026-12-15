@@ -146,23 +146,66 @@ function effectiveConfig(opts: Opts): Opts {
   };
 }
 
-function planLines(parsed: ParseResult, plan: PlanResult): string {
-  const lines = [`format: ${parsed.format}  ops: ${parsed.ops.length}  strategy: ${plan.strategy}`];
-  for (const c of plan.calls) {
-    const args = JSON.stringify(c.args);
-    lines.push(`${c.name}(${args.length > 200 ? `${args.slice(0, 200)}...` : args})`);
+const countLines = (value: unknown): number => (value ? String(value).split('\n').length : 0);
+
+/** Collapse a value to one readable line, truncated at `max`. */
+const oneLine = (value: unknown, max = 90): string => {
+  const text = String(value ?? '').replace(/\s+/g, ' ').trim();
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+};
+
+/** One planned call in the words a person would use. */
+function describeCall(name: string, args: Record<string, unknown>): string {
+  const path = args.path ?? args.file_path ?? args.file;
+  const where = path ? String(path) : '(no path)';
+  switch (name) {
+    case 'edit':
+      return `edit ${where} — replace ${countLines(args.oldString)} line(s) with ${countLines(args.newString)}`;
+    case 'write':
+      return `write ${where} — ${countLines(args.content)} line(s)`;
+    case 'read':
+      return `read ${where}`;
+    case 'list':
+      return `list ${oneLine(args.path ?? args.dir ?? '.')}`;
+    case 'glob':
+      return `find files matching ${oneLine(args.pattern)}`;
+    case 'grep':
+      return `search for ${oneLine(args.pattern)}`;
+    case 'bash':
+      return `bash: ${oneLine(args.command)}`;
+    case 'patch':
+    case 'apply_patch':
+      return `patch — ${countLines(args.patchText ?? args.patch)} line(s) of unified diff`;
+    default:
+      return `${name} ${oneLine(JSON.stringify(args), 120)}`;
   }
-  for (const w of [...parsed.warnings, ...plan.notes]) lines.push(`warning: ${w}`);
+}
+
+function planLines(parsed: ParseResult, plan: PlanResult): string {
+  const ops = parsed.ops.length;
+  const calls = plan.calls.length;
+  const lines = [
+    `format: ${parsed.format}  ops: ${ops}  strategy: ${plan.strategy}`,
+    `plan: ${calls} call${calls === 1 ? '' : 's'}${ops ? ` for ${ops} operation${ops === 1 ? '' : 's'}` : ''}`,
+  ];
+  for (const c of plan.calls) lines.push(`  ${describeCall(c.name, c.args)}`);
+  for (const w of parsed.warnings) lines.push(`warning: ${w}`);
+  for (const n of plan.notes) lines.push(`note: ${n}`);
   return lines.join('\n');
 }
 
 function cmdApply(opts: ParsedArgs) {
   const file = opts._[1];
-  if (!file) fail('apply needs a file (or - for stdin)');
+  if (!file) fail('apply needs a patch file, or `-` to read stdin');
   const cfg = effectiveConfig(opts);
   const raw = readInput(file);
   const parsed = parseAny(normalizeText(raw, cfg), cfg);
-  if (!parsed.ops.length) fail('no actionable operations found in the input');
+  if (!parsed.ops.length) {
+    fail(
+      'no hunks found in that input — send a unified diff, a search/replace block, '
+      + 'or hunks under a `File: <path>` header (`thaum parse` shows what I read)',
+    );
+  }
 
   // A hunk pasted without a path is located by its content. Several matches need
   // an explicit --pick, so a script can never edit the wrong file.
@@ -219,12 +262,27 @@ function cmdApply(opts: ParsedArgs) {
     process.stdout.write(`${JSON.stringify({ format: parsed.format, ops, plan, review: report, result }, null, 2)}\n`);
   } else {
     process.stdout.write(`${planLines(parsed, plan)}\n`);
+    const verb = (action: unknown, dry: boolean): string => {
+      const a = String(action);
+      if (a === 'edit') return dry ? 'would edit' : 'edited';
+      if (a === 'create') return dry ? 'would create' : 'created';
+      if (a === 'write') return dry ? 'would write' : 'wrote';
+      if (a === 'delete') return dry ? 'would delete' : 'deleted';
+      if (a === 'rename') return dry ? 'would rename' : 'renamed';
+      if (a === 'already-applied') return 'already up to date';
+      if (a === 'would-edit') return 'would edit (file missing)';
+      return dry ? `would ${a}` : a;
+    };
+    let unchanged = 0;
     for (const r of result.results) {
-      const target = r.path || `${r.from} -> ${r.to}`;
-      process.stdout.write(`  ${opts.dryRun ? 'would ' : ''}${r.action} ${target}\n`);
+      if (r.action === 'already-applied') unchanged += 1;
+      const target = r.path || `${r.from} → ${r.to}`;
+      const hunks = Number(r.hunks) > 0 ? ` (${r.hunks} hunk${Number(r.hunks) === 1 ? '' : 's'})` : '';
+      process.stdout.write(`  ${verb(r.action, opts.dryRun === true)} ${target}${hunks}\n`);
     }
     for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
-    process.stdout.write(`${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} operation(s) under ${root}\n`);
+    const summary = `${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} change${result.applied === 1 ? '' : 's'} under ${root}`;
+    process.stdout.write(`${summary}${unchanged ? `, ${unchanged} already up to date` : ''}\n`);
   }
   // A conflict is its own outcome: nothing was written because the plan went
   // stale, which a caller must not confuse with a failed apply of a fresh plan.

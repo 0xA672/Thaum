@@ -331,6 +331,12 @@ function modelObject(id: string, name: string): Record<string, any> {
     // from. `capabilities.reasoning.effort` is what makes the TUI offer
     // low/medium/high variants instead of an empty list.
     limit,
+    // The same numbers under the names pi's models.json uses, and a flat
+    // `reasoning` flag so a harness that reads /v1/models offers its thinking
+    // levels instead of hiding them.
+    contextWindow: limit.context,
+    maxTokens: limit.output,
+    reasoning: true,
     capabilities: {
       tools: true,
       input: ['text'],
