@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { decide, countTokens } from './respond.js';
+import { pickFreePort } from './ports.js';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
@@ -32,7 +33,7 @@ import {
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.1';
+const VERSION = '1.5.4';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -782,10 +783,25 @@ export function createAppServer(overrides: Opts = {}) {
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const server = createAppServer();
-  server.listen(config.port, config.host, () => {
-    console.log(`[symbolic] Thaum ${VERSION} listening on http://${config.host}:${config.port}/v1 (model: ${config.modelId})`);
-  });
-  const shutdown = () => server.close(() => process.exit(0));
+  void (async (): Promise<void> => {
+    // The ambient config port (SYMBOLIC_PORT / thaum.json) is a preference, so a
+    // collision walks the candidate list: 44088, 8787, then a random private
+    // port. Only an explicit env `SYMBOLIC_PORT` is a promise — a single-entry
+    // candidate list that hard-fails on EADDRINUSE.
+    const candidates = process.env.SYMBOLIC_PORT
+      ? [config.port]
+      : [44088, 8787, null];
+    const bound = await pickFreePort(candidates, String(config.host));
+    if (bound == null) {
+      console.error(`[symbolic] no candidate port is free under ${config.host}; set SYMBOLIC_PORT`);
+      process.exit(1);
+      return;
+    }
+    server.listen(bound, String(config.host), () => {
+      console.log(`[symbolic] Thaum ${VERSION} listening on http://${config.host}:${bound}/v1 (model: ${config.modelId})`);
+    });
+  })();
+  const shutdown = (): void => { server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

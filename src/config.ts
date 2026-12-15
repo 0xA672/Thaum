@@ -51,7 +51,9 @@ const SHELL_POLICY = !bool(pick('SYMBOLIC_BLOCK_DANGEROUS_SHELL', true), true)
 
 export const config: Opts = {
   host: pick('SYMBOLIC_HOST', '127.0.0.1'),
-  port: num(pick('SYMBOLIC_PORT', 8787), 8787),
+  // The default bind port. A serve command that finds it busy falls back to
+  // 8787 and then a random private port; see src/ports.ts.
+  port: num(pick('SYMBOLIC_PORT', 44088), 44088),
   apiKey: String(pick('SYMBOLIC_API_KEY', '')),
   modelId: pick('SYMBOLIC_MODEL_ID', 'symbolic-edit'),
   maxBody: num(pick('SYMBOLIC_MAX_BODY', 4 * 1024 * 1024), 4 * 1024 * 1024),

@@ -975,7 +975,7 @@ wins over the file, the file wins over the built-in default.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SYMBOLIC_HOST` | `127.0.0.1` | bind address |
-| `SYMBOLIC_PORT` | `8787` | bind port |
+| `SYMBOLIC_PORT` | `44088` | bind port; a `serve` that finds it busy falls back to `8787` then a random private port, and an explicit `--port` is a promise, not a preference |
 | `SYMBOLIC_API_KEY` | *(empty)* | when set, require a matching `Bearer` / `X-API-Key` (timing-safe compare) |
 | `SYMBOLIC_MODEL_ID` | `symbolic-edit` | default model name |
 | `SYMBOLIC_PREFER` | `auto` | `auto` \| `patch` \| `edit` \| `bash` rendering strategy |

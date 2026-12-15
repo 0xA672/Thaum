@@ -36,6 +36,8 @@ import { lastConfirmed, rememberApplied, confirmAllPending } from './history.js'
 import { summary as metricsSummary, auditMetrics, recordFeedback } from './metrics.js';
 import { propose, accept, learnText } from './learn.js';
 import { createAppServer } from './server.js';
+import { pickFreePort, portCandidates } from './ports.js';
+import { recordRunning } from './daemon.js';
 
 const pkg = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
 
@@ -522,13 +524,28 @@ function cmdInit() {
   process.stdout.write('next: thaum serve, or point opencode at http://127.0.0.1:8787/v1\n');
 }
 
-function cmdServe(opts: ParsedArgs) {
-  const overrides = { ...config, ...(opts.port ? { port: opts.port } : {}), ...(opts.host ? { host: opts.host } : {}) };
-  const server = createAppServer(overrides);
-  server.listen(overrides.port, overrides.host, () => {
-    process.stdout.write(`[symbolic] Thaum ${pkg.version} listening on http://${overrides.host}:${overrides.port}/v1\n`);
-  });
-  const shutdown = () => server.close(() => process.exit(0));
+function cmdServe(opts: ParsedArgs): void {
+  const host = String(opts.host ?? config.host);
+  // A --port is a promise: a collision there is a hard error, not a move. No
+  // --port: walk 44088, then 8787, then a random private draw.
+  const candidates = portCandidates(opts.port ?? undefined, undefined);
+  const explicit = opts.port ? Number(opts.port) : null;
+  const server = createAppServer({ ...config, host });
+  void (async (): Promise<void> => {
+    const bound = explicit != null ? explicit : await pickFreePort(candidates, host);
+    if (bound == null) {
+      const list = explicit != null
+        ? [String(explicit)]
+        : candidates.map((c) => (c ?? 'a random private port')).join(', ');
+      fail(`none of the candidate ports ${list} is free under ${host}`);
+      return;
+    }
+    server.listen(bound, host, (): void => {
+      recordRunning({ host, port: bound, root: String(config.root || process.cwd()) });
+      process.stdout.write(`[symbolic] Thaum ${pkg.version} listening on http://${host}:${bound}/v1\n`);
+    });
+  })();
+  const shutdown = (): void => { server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }
