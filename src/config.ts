@@ -121,6 +121,13 @@ export const config: Opts = {
   // provider the number is ours to state, so it is stated here and in
   // GET /v1/models.
   contextWindow: num(pick('SYMBOLIC_CONTEXT_WINDOW', 200000), 200000),
+  // Whether that number was actually chosen (env var, thaum.json, or a header)
+  // rather than inherited from the default above. Context reports use it so a
+  // fallback budget is never reported as if the user had picked it.
+  contextWindowExplicit: pick('SYMBOLIC_CONTEXT_WINDOW', '') !== '',
+  // The provider's own advertised input budget, when a harness tells us about
+  // it. Zero means "not advertised" and leaves the config/default in charge.
+  advertisedContext: num(pick('SYMBOLIC_ADVERTISED_CONTEXT', 0), 0),
   maxOutput: num(pick('SYMBOLIC_MAX_OUTPUT', 8192), 8192),
   // Bounded local session memory (what the engine concluded, for undo/recall).
   memory: bool(pick('SYMBOLIC_MEMORY', true), true),
@@ -160,7 +167,8 @@ const KNOWN_KEYS = new Set([
   'shellOpaqueAllow', 'shellAllowlist', 'fuzzyReanchor', 'historyFile',
   'repoSearch', 'repoSearchMaxFiles', 'repoSearchMaxFileBytes', 'repoSearchMaxBytes',
   'repoSearchMaxDepth', 'repoSearchSkipDirs', 'repoSearchMaxOptions',
-  'replaceAllConfirmAbove', 'variant', 'contextWindow', 'maxOutput', 'memory',
+  'replaceAllConfirmAbove', 'variant', 'contextWindow', 'contextWindowExplicit',
+  'advertisedContext', 'maxOutput', 'memory',
   'pidFile', 'logFile',
   'journalDir', 'tokenizer', 'rules', 'lang', 'languages',
 ]);
@@ -201,6 +209,11 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   const variant = headers['x-symbolic-variant'];
   if (variant) out.variant = String(variant);
   const contextWindow = headers['x-symbolic-context-window'];
-  if (contextWindow !== undefined) out.contextWindow = Number(contextWindow);
+  if (contextWindow !== undefined) {
+    out.contextWindow = Number(contextWindow);
+    out.contextWindowExplicit = true;
+  }
+  const advertised = headers['x-symbolic-advertised-context'];
+  if (advertised !== undefined) out.advertisedContext = Number(advertised);
   return out;
 }

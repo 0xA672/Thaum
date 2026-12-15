@@ -6,7 +6,7 @@ import { shellVerdict } from './shell-policy.js';
 import { lastConfirmed, recentConfirmed } from './history.js';
 import { reverseOps } from './reverse.js';
 import { compact, describeMemory, memorySize } from './memory.js';
-import { contextOf, describeContext } from './context.js';
+import { contextOf, describeContext, describeBudget } from './context.js';
 import type { Change, Op, Opts, UpdateOp } from './types.js';
 
 /** What a natural-language command resolves to: ops, a direct tool, or a reply. */
@@ -336,8 +336,14 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
 
   // "context" / "how much context" / "token budget"
   if (/^(?:context|status|budget|tokens?)\b/i.test(first)) {
-    const info = contextOf(Number(opts.inTokens) || 0, opts, String(opts.modelId || 'symbolic-edit'));
-    return { ops: [], directTool: null, intent: 'context', reply: describeContext(info) };
+    const contextOpts = { ...opts, contextAccuracy: 'estimated' as const };
+    const info = contextOf(Number(opts.inTokens) || 0, contextOpts, String(opts.modelId || 'symbolic-edit'));
+    return {
+      ops: [],
+      directTool: null,
+      intent: 'context',
+      reply: `${describeContext(info)}\n${describeBudget(info)}`,
+    };
   }
 
   // create file <path> [with content: ...]  (content may be on following lines)

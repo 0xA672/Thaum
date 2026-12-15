@@ -19,7 +19,7 @@ import {
 import { lastConfirmed } from './history.js';
 import { config } from './config.js';
 
-export const VERSION = '1.5.0';
+export const VERSION = '1.5.1';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -230,6 +230,9 @@ function callTool(name: string, args: Record<string, any> = {}) {
         root,
         dryRun: args.dryRun === true,
         force: args.force === true,
+        expectHashes: args.expectHashes,
+        actor: args.actor == null ? 'mcp' : String(args.actor),
+        request: args.request == null ? null : String(args.request),
       });
       if (payload.applied.errors?.length) {
         return {

@@ -265,6 +265,7 @@ Every response also carries the numbers a TUI draws in its footer:
 | Header | Meaning |
 | --- | --- |
 | `X-Symbolic-Context-Used` / `-Limit` / `-Percent` / `-Remaining` | this turn's prompt tokens against the model's budget |
+| `X-Symbolic-Context-Source` / `-Accuracy` / `-Advertised` | where the budget came from, how the count was obtained, and the provider's own claim |
 | `X-Symbolic-Max-Output` | the output budget |
 | `X-Symbolic-Variant` | which effort dial produced the answer |
 | `X-Symbolic-In-Tokens` / `-Out-Tokens` | measured tokens (cl100k_base when vendored, else chars/4) |
@@ -542,8 +543,28 @@ Now it reports all of it:
   `remaining`, `output`, and the memory summary;
 - every response carries `X-Symbolic-Context-Used/-Limit/-Percent/-Remaining`.
 
+The numbers travel with their provenance, because a budget is a claim by someone
+and a token count is a measurement of something:
+
+| Field | Meaning |
+| --- | --- |
+| `source: provider-metadata \| user-config \| fallback` | which authority set the denominator |
+| `accuracy: exact \| estimated \| unknown` | whether `used` is the provider's own count, a count Thaum made, or neither |
+| `advertisedLimit` / `configuredLimit` | the provider's claim and the user's override, kept apart from the limit actually divided by |
+| `X-Symbolic-Context-Source` / `-Accuracy` / `-Advertised` | the same three as headers |
+
+An explicit setting wins over an advertised one, and a fallback is **never**
+reported as if a user had chosen it: `contextWindowExplicit` marks whether
+`SYMBOLIC_CONTEXT_WINDOW` was actually set, so the default 200,000 reports as
+`fallback`. `POST /v1/context` labels a caller-supplied `tokens` as `exact` and
+its own count as `estimated` (cl100k_base is exact for OpenAI-family tokenizers
+and an estimate for anything else). `thaum context` prints the compact line plus
+the provenance line.
+
 Defaults are `SYMBOLIC_CONTEXT_WINDOW=200000` and `SYMBOLIC_MAX_OUTPUT=8192`; a
-request may override the window with `X-Symbolic-Context-Window`.
+request may override the window with `X-Symbolic-Context-Window`, and state the
+provider's advertised budget with `X-Symbolic-Advertised-Context` (or
+`advertisedContext` in the `/v1/context` body).
 
 ---
 
@@ -695,6 +716,8 @@ thaum serve [--port 8787] [--host 127.0.0.1]
 thaum apply patch.diff [--root .] [--dry-run] [--print-diff]
                        [--prefer patch|edit|bash] [--json] [--force]
                        [--pick <path|path:line|all>]
+                       [--expect-hash <path>=<sha1|absent>]...
+                       [--actor <name>] [--request <label>]
 thaum reverse patch.diff [--json]
 thaum undo [--apply] [--root .] [--json]
 thaum recover [--root .]
@@ -702,6 +725,7 @@ thaum normalize messy.txt [--explain]
 thaum parse patch.diff [--explain] [--json]
 thaum review patch.diff [--json]
 thaum audit [--root .] [--json]
+thaum replay [--root .] [--json]
 thaum stats [--json]
 thaum learn [--dry-run|--accept N]
 thaum feedback ok|bad
@@ -721,6 +745,26 @@ files are refused, and every write goes through a temp file plus rename with a
 backup and a journal row under `.thaum/`. `--print-diff` renders the parsed ops
 as a `git apply`-able unified diff instead of writing.
 
+A plan is only allowed to land on the bytes it was written against — optimistic
+concurrency, because an agent's plan can outlive the file it describes:
+
+- `--expect-hash src/x.ts=<sha1>` (repeatable) states the pre-image; a mismatch
+  stops the whole apply with `CONFLICT`, exit `2`, and **nothing written**.
+  `path=absent` is a create-only precondition, and `--force` does not override
+  it. MCP callers pass the same thing as `expectHashes`, and a `--dry-run`
+  reports the conflict instead of a plan it would not carry out.
+- every transaction is all-or-nothing. Files are staged next to their targets,
+  journaled as one unit, then renamed into place; if a rename fails mid-way the
+  files already committed are restored from their pre-images (and anything that
+  cannot be restored is named for `thaum recover`). A read that goes stale
+  between planning and commit is refused the same way, under the lock.
+
+Each journal row records its provenance: `actor`, `request`, `txn`, `parents`
+(for an undo, the transaction it inverts), the content hash on both sides
+(`inputHash`/`outputHash`, plus the existing `before`/`after`), and — once per
+transaction — the ops themselves. `--actor` and `--request` supply the labels
+the CLI records by default.
+
 `reverse` computes the inverse patch — add ↔ delete, move swap, and every hunk's
 added/removed lines and line ranges swapped — so the reverse diff no longer has
 to be written by hand. Whole-file deletes and writes cannot be reversed from the
@@ -730,7 +774,13 @@ diff alone; that is reported instead of guessed.
 restores the most recent journal transaction, which is what makes a crashed or
 partial apply recoverable. The journal is a hash chain (`prev` + entry → `hash`),
 and `thaum audit` walks both the journal and the metrics ledger and reports the
-first broken link. Set `historyFile`
+first broken link. `thaum replay` goes further: it re-derives every transaction
+from the recorded pre-image (the backup) and the recorded ops, compares the
+result with the post-image hash the journal claims, and reports files whose
+current bytes disagree with the journal's last word on them. It writes nothing,
+so it is safe to run in CI; a mismatch means the journal and the tree have
+diverged, and drift means something edited a file outside the journal. Set
+`historyFile`
 (or `SYMBOLIC_HISTORY_FILE`) to keep the confirmed ring across processes, and run
 `thaum init` to scaffold it along with a `.thaum/` gitignore entry.
 
@@ -926,7 +976,14 @@ input/output ratio, not to bill anything.
   opt-in fuzzy tier matches on non-whitespace characters and always warns.
   Content that no longer appears at all is reported as stale, not repaired.
 - Apply is synchronous and single-process: a per-root lock prevents interleaved
-  applies, but large files are not offloaded to a worker thread.
+  applies, and a plan is refused if the bytes it was made against moved (see
+  `--expect-hash`), but large files are not offloaded to a worker thread.
+- Rollback restores from the pre-images held in memory for the transaction being
+  committed; a process killed between renames relies on `thaum recover` reading
+  the journal. Neither path can undo a `chmod` that already succeeded.
+  `thaum replay` verifies recorded transactions against their own backups — it
+  skips move rows (replayed by the source row), binary files, and transactions
+  whose ops or backups were not recorded by an older Thaum.
 - `.gitattributes` / `.editorconfig` indent policy, `interdiff`/compose, `Only in`
   directory diffs, and binary patches via `git apply` are not implemented.
 - Shell analysis is Bash-only and does not expand globs or variables; anything it
@@ -941,6 +998,11 @@ input/output ratio, not to bill anything.
 - Symbol tables and cross-file impact analysis, the refactor algebra
   (`rename` / `extract` / `inline`), interval-algebra `compose` / `interdiff`,
   and style inference are not implemented.
+- Multi-agent edit coordination (per-agent plans, region ownership, merge
+  suggestions), external verifier adapters (LSP, `tsc`/`rustc`/`go`, test
+  runners) and structural (AST) diff are not implemented. Review stays
+  deterministic and lexical: it reports `PASS`/`FAIL` on what it can prove and
+  does not claim a check it never ran.
 
 ---
 

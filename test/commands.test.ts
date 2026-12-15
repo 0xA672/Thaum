@@ -98,5 +98,9 @@ test('memory, compact and context answer from the session', () => {
 
   const ctx = parseIntent('context', { inTokens: 12725, contextWindow: 200000 });
   assert.equal(ctx.intent, 'context');
-  assert.equal(ctx.reply!, 'context 12,725 / 200,000 tokens (6.4%), 187,275 left');
+  const [line, provenance] = ctx.reply!.split('\n');
+  assert.equal(line, 'context 12,725 / 200,000 tokens (6.4%), 187,275 left');
+  // The second line states which authority set the budget and that the count is
+  // Thaum's own estimate rather than a provider measurement.
+  assert.equal(provenance, 'budget 200,000 set by config; input 12,725 counted by Thaum (estimate)');
 });

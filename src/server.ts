@@ -15,7 +15,8 @@ import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { variantOf, gatesFor } from './variant.js';
 import {
-  contextOf, contextHeaders, describeContext, limitObject, contextWindow, maxOutput,
+  contextOf, contextHeaders, describeContext, describeBudget, contextBudget,
+  limitObject, contextWindow, maxOutput,
 } from './context.js';
 import { sessionKey, shouldCompact, compact, describeMemory } from './memory.js';
 import {
@@ -30,7 +31,7 @@ import {
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.0';
+const VERSION = '1.5.1';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -608,14 +609,27 @@ async function handle(
       ? body.text
       : JSON.stringify(body.messages || body.input || '');
     const used = body.tokens !== undefined ? Number(body.tokens) : countTokens(transcript);
-    const info = contextOf(Number.isFinite(used) ? used : 0, reqCfg, String(body.model || cfg.modelId));
+    // A number the caller supplies is the provider's own count. Otherwise we
+    // counted with cl100k_base, which is exact for OpenAI-family tokenizers and
+    // an estimate for any other provider — so it is reported as an estimate
+    // rather than dressed up as a measurement.
+    const contextOpts = {
+      ...reqCfg,
+      contextAccuracy: body.tokens !== undefined ? 'exact' : 'estimated',
+      ...(body.advertisedContext !== undefined
+        ? { advertisedContext: Number(body.advertisedContext) }
+        : {}),
+    };
+    const info = contextOf(Number.isFinite(used) ? used : 0, contextOpts, String(body.model || cfg.modelId));
     return sendJson(res, 200, {
       object: 'context',
       ...info,
+      budget: contextBudget(contextOpts),
       message: describeContext(info),
+      provenance: describeBudget(info),
       memory: cfg.memory === false ? 'off' : describeMemory(reqCfg.sessionId || 'default'),
-      window: contextWindow(reqCfg),
-      maxOutput: maxOutput(reqCfg),
+      window: contextWindow(contextOpts),
+      maxOutput: maxOutput(contextOpts),
     });
   }
 

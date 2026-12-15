@@ -19,12 +19,92 @@ import {
 import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
-import { locate, reanchorHunk } from './anchors.js';
+import { locate, reanchorHunk, applyOpsToText } from './anchors.js';
 import { detectProfile } from './lang-profile.js';
 import { reviewOps } from './review.js';
 import { config } from './config.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
+
+/** sha1 of a file's bytes, or null when it does not exist. */
+export function fileHash(abs: string): string | null {
+  try {
+    return sha1(readFileSync(abs));
+  } catch {
+    return null;
+  }
+}
+
+/** The hash a plan recorded for a file it read, or null when it did not exist. */
+export function preImageHash(original: Buffer | null): string | null {
+  return original ? sha1(original) : null;
+}
+
+/**
+ * Put already-committed files back to the pre-image they were planned against,
+ * newest first. Returns the paths that could not be restored.
+ *
+ * This is the rollback half of a commit. The journal has already recorded the
+ * transaction by the time this runs, so restoring here is idempotent with
+ * `recover`: whichever of the two finishes the job, the bytes end up the same.
+ */
+export function restorePreImages(
+  rows: ReadonlyArray<{ abs: string; rel: string; original: Buffer | null }>,
+): string[] {
+  const failed: string[] = [];
+  for (const row of rows) {
+    try {
+      if (row.original) writeAtomic(row.abs, row.original);
+      else if (existsSync(row.abs)) rmSync(row.abs, { force: true });
+    } catch {
+      failed.push(row.rel);
+    }
+  }
+  return failed;
+}
+
+/** A plan that is no longer safe to land: the bytes moved since it was made. */
+export interface ApplyConflict {
+  path: string;
+  /** The pre-image hash the plan was made against, or `absent`. */
+  expected: string;
+  /** The hash found now, or null when the file is gone. */
+  actual: string | null;
+  reason: 'changed-since-plan' | 'changed-since-read';
+}
+
+/** What `applyOpsToDisk` reports, whether it wrote or refused. */
+export interface ApplyResult {
+  applied: number;
+  dryRun: boolean;
+  results: Array<Record<string, unknown>>;
+  errors: string[];
+  blocked?: boolean;
+  journal?: string;
+  idempotent?: boolean;
+  conflicts?: ApplyConflict[];
+}
+
+/**
+ * Normalize a caller's pre-image expectations: a `Map` or a plain object of
+ * repo-relative path -> sha1 hex. `absent`/`missing`/`none` means "this file
+ * must not exist", which is how a create-only plan states its precondition.
+ */
+function expectationMap(value: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!value) return out;
+  const entries: Array<[string, unknown]> = value instanceof Map
+    ? [...(value as Map<string, unknown>)]
+    : Object.entries(value as Record<string, unknown>);
+  for (const [rawPath, rawWant] of entries) {
+    if (typeof rawPath !== 'string' || !rawPath) continue;
+    const want = String(rawWant ?? '').trim().toLowerCase();
+    if (!want) continue;
+    const path = rawPath.replace(/\\/g, '/').replace(/^\.\//, '');
+    out.set(path, want === 'absent' || want === 'missing' || want === 'none' ? 'absent' : want);
+  }
+  return out;
+}
 
 /** Replace exactly one occurrence without interpreting `$` in the replacement. */
 function replaceFirst(text: string, needle: string, replacement: string): string {
@@ -187,6 +267,148 @@ export function preImages(root: string, opts: Opts = {}): Map<string, string> {
   return out;
 }
 
+/** One replayed journal row: what was recorded against what the ops re-derive. */
+export interface ReplayRow {
+  txn: string;
+  path: string;
+  op: string;
+  /** The post-image hash the journal recorded, or `absent` for a delete. */
+  expected: string;
+  /** The hash the recorded transformation produces from the recorded pre-image. */
+  replayed: string | null;
+  ok: boolean;
+  /** Why the row could not be verified, when it could not be. */
+  note?: string;
+}
+
+/** The result of replaying the journal against its own backups. */
+export interface ReplayReport {
+  ok: boolean;
+  /** The hash chain still validates. */
+  chain: boolean;
+  txns: number;
+  /** Rows whose transformation was re-derived and compared. */
+  checked: number;
+  /** Rows that could not be verified (missing backup, binary, no ops recorded). */
+  skipped: number;
+  rows: ReplayRow[];
+  /** Files whose current bytes disagree with the last recorded post-image. */
+  drift: Array<{ path: string; expected: string; actual: string | null }>;
+}
+
+/**
+ * Deterministic replay: re-derive every journaled transaction from its recorded
+ * pre-image and the recorded ops, then compare the result with the post-image
+ * hash the journal claims. Nothing is written.
+ *
+ * This proves the journal is internally consistent — the transformation it says
+ * it ran, run again, still produces what it says it produced. It also reports
+ * drift: files whose current bytes disagree with the journal's last record for
+ * them, which is what an edit made outside the journal looks like.
+ */
+export function replayJournal(root: string): ReplayReport {
+  const entries = journalEntries(root);
+  const chain = auditJournal(root).ok;
+  const rows: ReplayRow[] = [];
+  const drift: Array<{ path: string; expected: string; actual: string | null }> = [];
+
+  const groups: Array<{ txn: string; rows: Array<Record<string, any>> }> = [];
+  for (const e of entries) {
+    const txn = String(e.txn ?? '');
+    const last = groups[groups.length - 1];
+    if (last && last.txn === txn) last.rows.push(e);
+    else groups.push({ txn, rows: [e] });
+  }
+
+  let checked = 0;
+  let skipped = 0;
+  const lastByPath = new Map<string, string>();
+
+  for (const group of groups) {
+    const recorded = group.rows.find((r) => Array.isArray(r.ops))?.ops as Op[] | undefined;
+    for (const row of group.rows) {
+      const path = String(row.path ?? '');
+      const op = String(row.op ?? '');
+      const expected = String(row.outputHash ?? row.after ?? 'absent');
+      lastByPath.set(path, expected);
+
+      const skip = (note: string): void => {
+        skipped += 1;
+        rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: true, note });
+      };
+
+      if (!recorded) { skip('no transformation recorded (journal predates provenance)'); continue; }
+      if (op === 'move') { skip('a move is replayed by its source row'); continue; }
+
+      // The pre-image the transaction actually saw, straight from its backup.
+      let text: string | null = null;
+      let bom = false;
+      let eol = '\n';
+      if (op !== 'create') {
+        const name = String(row.backup ?? row.before ?? '');
+        let pre: ReadText;
+        try {
+          pre = readTextFile(join(journalDir(root), 'backups', name));
+        } catch {
+          skip('pre-image backup is missing, so this row cannot be verified');
+          continue;
+        }
+        if (pre.binary) { skip('binary file; the journal records only its hash'); continue; }
+        text = pre.text ?? '';
+        bom = pre.bom === true;
+        eol = pre.eol || '\n';
+      }
+
+      // Apply the recorded ops for this path, in order, exactly as a write would.
+      const pathOps = recorded.filter((o) => (o.kind === 'move' ? o.from === path || o.to === path : o.path === path));
+      let failure: string | undefined;
+      for (const o of pathOps) {
+        if (o.kind === 'write' || o.kind === 'add') {
+          text = String(o.content ?? '').replace(/\r\n?/g, '\n');
+          continue;
+        }
+        if (o.kind === 'delete') { text = null; continue; }
+        if (o.kind !== 'update') { failure = `cannot replay a ${o.kind} op`; break; }
+        if (text == null) { failure = 'an update targets a file with no pre-image'; break; }
+        const profile = detectProfile(path, text, {});
+        let applied = applyOpsToText(text, [o], profile ? { profile } : {});
+        // The writer may have needed fuzzy re-anchoring to land this edit; the
+        // replay gets the same allowance before its result is called a mismatch.
+        if (!applied.ok) applied = applyOpsToText(text, [o], profile ? { profile, fuzzy: true } : { fuzzy: true });
+        if (!applied.ok) { failure = `the recorded edit no longer applies: ${applied.reason}`; break; }
+        text = applied.text;
+      }
+      if (failure) {
+        rows.push({ txn: group.txn, path, op, expected, replayed: null, ok: false, note: failure });
+        continue;
+      }
+
+      const replayed = text == null ? null : sha1(Buffer.from(encodeText(text, { bom, eol }), 'utf8'));
+      const ok = expected === 'absent' ? replayed == null : replayed === expected;
+      checked += 1;
+      rows.push({ txn: group.txn, path, op, expected, replayed, ok });
+    }
+  }
+
+  // Drift: what the worktree holds now versus the journal's last word on it.
+  for (const [path, expected] of lastByPath) {
+    const actual = fileHash(join(root, path));
+    if (expected === 'absent' ? actual != null : actual !== expected) {
+      drift.push({ path, expected, actual });
+    }
+  }
+
+  return {
+    ok: chain && rows.every((r) => r.ok) && drift.length === 0,
+    chain,
+    txns: groups.length,
+    checked,
+    skipped,
+    rows,
+    drift,
+  };
+}
+
 /** Restore the most recent apply transaction (all journal rows sharing a txn). */
 export function recoverLast(root: string): {
   txn?: unknown;
@@ -300,18 +522,15 @@ interface FileState {
   tmp?: string;
 }
 
-export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): {
-  applied: number;
-  dryRun: boolean;
-  results: Array<Record<string, unknown>>;
-  errors: string[];
-  blocked?: boolean;
-  journal?: string;
-  idempotent?: boolean;
-} {
+export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult {
   const {
     root = process.cwd(), dryRun = false, force = false, review = false, fuzzy = false,
   } = opts;
+  // Provenance: who asked for this transaction, which request it came from, and
+  // (for an undo) which earlier transaction this one is the inverse of.
+  const actor = String(opts.actor ?? 'unknown');
+  const request = opts.request == null ? null : String(opts.request);
+  const parents: string[] = Array.isArray(opts.parents) ? opts.parents.map((p: unknown) => String(p)) : [];
   const rootAbs = resolve(root);
   const results: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
@@ -345,6 +564,28 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): {
   const mark = (st: FileState): void => {
     if (!touched.includes(st.abs)) touched.push(st.abs);
   };
+
+  // Optimistic concurrency control. A plan is only allowed to land if the file
+  // still holds the bytes the plan was made against: another agent, an editor or
+  // a second `thaum apply` may have moved the file since, and silently
+  // overwriting that is the one failure a journal cannot repair.
+  const conflicts: ApplyConflict[] = [];
+  const blocked = (list: ApplyConflict[]): ApplyResult => ({
+    applied: 0,
+    dryRun,
+    results: [],
+    errors: list.map((c) => `CONFLICT ${c.path}: expected ${c.expected}, found ${c.actual ?? '(absent)'}; nothing was written`),
+    blocked: true,
+    conflicts: list,
+  });
+
+  for (const [rel, expected] of expectationMap(opts.expectHashes)) {
+    const abs = containedPath(rootAbs, rel);
+    const actual = abs ? fileHash(abs) : null;
+    const stale = expected === 'absent' ? actual != null : actual !== expected;
+    if (stale) conflicts.push({ path: rel, expected, actual, reason: 'changed-since-plan' });
+  }
+  if (conflicts.length) return blocked(conflicts);
 
   if (review) {
     const report = reviewOps(ops, {});
@@ -510,6 +751,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): {
   }
 
   const txn = `${Date.now().toString(36)}-${process.pid}`;
+  let commitFailure: string | null = null;
 
   withLock(rootAbs, () => {
     const existing = journalEntries(rootAbs);
@@ -540,6 +782,19 @@ interface PlanRow {
       plan.push({ abs, rel, st, nextBuf });
     }
 
+    // The read that produced the plan happened before this lock was taken; that
+    // window is exactly where a concurrent writer hides. Compare what is on disk
+    // now with the bytes the plan was computed from, and refuse the whole
+    // transaction if anything moved. Nothing is staged or journaled yet.
+    for (const p of plan) {
+      const current = fileHash(p.abs);
+      const recorded = preImageHash(p.st.original);
+      if (current !== recorded) {
+        conflicts.push({ path: p.rel, expected: recorded ?? 'absent', actual: current, reason: 'changed-since-read' });
+      }
+    }
+    if (conflicts.length) return;
+
     // Phase 1: stage every new body next to its target. Nothing in the worktree
     // changes until all of them are staged, so a failure here (disk full, a
     // permission, a name collision) leaves the tree exactly as it was instead of
@@ -562,29 +817,69 @@ interface PlanRow {
     }
 
     // Phase 2: journal the whole transaction, then move everything into place.
+    // Every row of one transaction shares a timestamp, an actor and a request,
+    // and states the content hash on both sides of the change: `before`/`backup`
+    // already carry the pre-image hash, `inputHash`/`outputHash` say so under the
+    // names a reader of the provenance looks for.
+    const at = new Date().toISOString();
+    let firstRow = true;
     for (const p of plan) {
       const backup = p.st.original ? backupBuffer(rootAbs, p.st.original) : null;
+      const after = p.nextBuf ? sha1(p.nextBuf) : null;
       prevHash = appendJournal(rootAbs, {
         txn,
         idem,
-        at: new Date().toISOString(),
+        at,
         op: p.nextBuf ? (p.st.original ? 'write' : 'create') : 'delete',
         path: p.rel,
         before: backup,
-        after: p.nextBuf ? sha1(p.nextBuf) : null,
+        after,
         backup,
         mode: p.st.mode,
+        actor,
+        request,
+        inputHash: backup ?? 'absent',
+        outputHash: after ?? 'absent',
+        ...(parents.length ? { parents } : {}),
+        // The transformation itself, recorded once per transaction so a replay
+        // can re-derive the post-image instead of merely trusting it.
+        ...(firstRow ? { ops: ops || [] } : {}),
       }, prevHash);
+      firstRow = false;
     }
-    for (const p of plan) {
-      if (!p.nextBuf) { if (existsSync(p.abs)) rmSync(p.abs, { force: true }); continue; }
-      if (!p.tmp) throw new Error(`staged write for ${p.rel} has no temp file`);
-      renameSync(p.tmp, p.abs);
-      if (p.st.mode != null) {
-        try { chmodSync(p.abs, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+    // The moves themselves are all-or-nothing: if one fails, the ones already
+    // done go back to their pre-image. The journal has been written by now, so
+    // `thaum recover` can finish any file this could not restore.
+    const committed: PlanRow[] = [];
+    try {
+      for (const p of plan) {
+        if (!p.nextBuf) { if (existsSync(p.abs)) rmSync(p.abs, { force: true }); committed.push(p); continue; }
+        if (!p.tmp) throw new Error(`staged write for ${p.rel} has no temp file`);
+        renameSync(p.tmp, p.abs);
+        committed.push(p);
+        if (p.st.mode != null) {
+          try { chmodSync(p.abs, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+        }
       }
+    } catch (err) {
+      const unrestored = restorePreImages(
+        [...committed].reverse().map((p) => ({ abs: p.abs, rel: p.rel, original: p.st.original })),
+      );
+      for (const p of plan) {
+        if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }
+      }
+      commitFailure = unrestored.length
+        ? `${(err as Error).message}; could not restore ${unrestored.join(', ')} — run \`thaum recover\` to restore from the journal`
+        : `${(err as Error).message}; rolled back ${committed.length} file(s), nothing was left half-applied`;
     }
   });
+
+  if (conflicts.length) return blocked(conflicts);
+  if (commitFailure) {
+    return {
+      applied: 0, dryRun: false, results: [], errors: [commitFailure], blocked: true, journal: journalPath,
+    };
+  }
 
   return { applied, dryRun, results, errors, journal: journalPath };
 }

@@ -28,7 +28,7 @@ import type { PlanResult } from './tool-adapter.js';
 type ParsedArgs = Opts & { _: string[] };
 import { reviewOps, reviewText } from './review.js';
 import { reverseOps } from './reverse.js';
-import { applyOpsToDisk, recoverLast, auditJournal } from './apply.js';
+import { applyOpsToDisk, recoverLast, auditJournal, journalEntries, replayJournal } from './apply.js';
 import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
 } from './resolve.js';
@@ -48,6 +48,7 @@ usage:
   thaum undo [--apply]                    invert the last confirmed patch
   thaum recover                           restore the last apply from the journal
   thaum audit                             verify the journal and metrics hash chains
+  thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
   thaum learn [--dry-run|--accept N]      propose config changes from the ledger
   thaum feedback ok|bad                   tag this install's last verdict
@@ -68,6 +69,11 @@ options:
   --explain         include normalization decisions
   --force           apply despite review errors, and allow overwriting files
   --pick <path>     answer "which file?" when a pathless diff matches several
+  --expect-hash <path>=<sha1>
+                    refuse to write unless the file still has those bytes
+                    (path=absent asserts the file must not exist yet)
+  --actor <name>    who is applying this (recorded in the journal)
+  --request <label> the request this edit serves (recorded in the journal)
   -h, --help        this text`;
 
 function parseArgs(argv: string[]): ParsedArgs {
@@ -86,6 +92,12 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--json') opts.json = true;
     else if (a === '--explain') opts.explain = true;
     else if (a === '--force') opts.force = true;
+    else if (a === '--actor') opts.actor = argv[++i];
+    else if (a === '--request') opts.request = argv[++i];
+    else if (a === '--expect-hash') {
+      opts.expect = opts.expect || [];
+      opts.expect.push(argv[++i]);
+    }
     else if (a === '--pick') {
       opts.pick = opts.pick || [];
       opts.pick.push(argv[++i]);
@@ -101,6 +113,24 @@ function parseArgs(argv: string[]): ParsedArgs {
 function readInput(file: unknown): string {
   if (!file || file === '-') return readFileSync(0, 'utf8');
   return readFileSync(resolve(String(file)), 'utf8');
+}
+
+/**
+ * `--expect-hash path=sha1` (repeatable). The value is the sha1 of the bytes the
+ * plan was written against; `path=absent` asserts the file must not exist yet.
+ */
+function expectationEntries(opts: ParsedArgs): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of opts.expect || []) {
+    const s = String(raw || '');
+    const at = s.lastIndexOf('=');
+    if (at <= 0) fail(`--expect-hash needs path=sha1 or path=absent (got "${s}")`, 2);
+    const path = s.slice(0, at).replace(/\\/g, '/').replace(/^\.\//, '');
+    const want = s.slice(at + 1).trim().toLowerCase();
+    if (!want) fail(`--expect-hash needs a hash for ${path} (or \`absent\`)`, 2);
+    out.set(path, want);
+  }
+  return out;
 }
 
 function fail(message: unknown, code = 1): never {
@@ -180,6 +210,9 @@ function cmdApply(opts: ParsedArgs) {
     dryRun: opts.dryRun === true,
     force: opts.force === true,
     fuzzy: cfg.fuzzyReanchor === true,
+    expectHashes: expectationEntries(opts),
+    actor: opts.actor == null ? 'cli' : String(opts.actor),
+    request: opts.request == null ? null : String(opts.request),
   });
 
   if (opts.json) {
@@ -193,6 +226,9 @@ function cmdApply(opts: ParsedArgs) {
     for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
     process.stdout.write(`${opts.dryRun ? 'would apply' : 'applied'} ${result.applied} operation(s) under ${root}\n`);
   }
+  // A conflict is its own outcome: nothing was written because the plan went
+  // stale, which a caller must not confuse with a failed apply of a fresh plan.
+  if (result.conflicts?.length) process.exit(2);
   if (result.errors.length) process.exit(1);
   if (!opts.dryRun) {
     rememberApplied(parsed.normalized, parsed.ops);
@@ -230,7 +266,18 @@ function cmdUndo(opts: ParsedArgs) {
 
   if (opts.apply) {
     const root = opts.root || cfg.root || process.cwd();
-    const result = applyOpsToDisk(reversed.ops, { root, force: true, fuzzy: cfg.fuzzyReanchor === true });
+    // The transaction being undone is the newest one in the journal: recording
+    // it as a parent is what makes "which edit did this undo?" answerable.
+    const recent = journalEntries(root);
+    const parentTxn = recent.length ? String(recent[recent.length - 1].txn || '') : '';
+    const result = applyOpsToDisk(reversed.ops, {
+      root,
+      force: true,
+      fuzzy: cfg.fuzzyReanchor === true,
+      actor: opts.actor == null ? 'cli' : String(opts.actor),
+      request: opts.request == null ? null : String(opts.request),
+      parents: parentTxn ? [parentTxn] : [],
+    });
     if (opts.json) {
       process.stdout.write(`${JSON.stringify({ ops: reversed.ops, result }, null, 2)}\n`);
     } else {
@@ -267,13 +314,52 @@ function cmdAudit(opts: ParsedArgs) {
   const journal = auditJournal(root);
   const metrics = auditMetrics(root);
   const ok = journal.ok && metrics.ok;
+  const entries = journalEntries(root);
+  const last = entries.length ? entries[entries.length - 1] : null;
+  const lastTxn = last
+    ? {
+      txn: String(last.txn ?? ''),
+      actor: String(last.actor ?? 'unknown'),
+      request: last.request == null ? null : String(last.request),
+      files: entries.filter((e) => e.txn === last.txn).length,
+      at: String(last.at ?? ''),
+    }
+    : null;
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, ok }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, ok, lastTxn }, null, 2)}\n`);
   } else {
     process.stdout.write(`journal: ${journal.ok ? `ok (${journal.entries} entries)` : `BROKEN at entry ${journal.at}`}\n`);
     process.stdout.write(`metrics: ${metrics.ok ? `ok (${metrics.entries} entries)` : `BROKEN at entry ${metrics.at}`}\n`);
+    if (lastTxn) {
+      const request = lastTxn.request ? ` for ${lastTxn.request}` : '';
+      process.stdout.write(`last txn: ${lastTxn.txn} by ${lastTxn.actor}${request} (${lastTxn.files} file(s), ${lastTxn.at})\n`);
+    }
   }
   if (!ok) process.exit(1);
+}
+
+function cmdReplay(opts: ParsedArgs) {
+  const cfg = effectiveConfig(opts);
+  const root = opts.root || cfg.root || process.cwd();
+  const report = replayJournal(root);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    if (!report.ok) process.exit(1);
+    return;
+  }
+  for (const r of report.rows) {
+    const status = r.note ? `skipped (${r.note})` : r.ok ? 'replayed' : 'MISMATCH';
+    process.stdout.write(`  ${status} ${r.path} [${r.op}] in ${r.txn}\n`);
+  }
+  for (const d of report.drift) {
+    process.stdout.write(`  drift ${d.path}: the journal says ${d.expected}, the file is ${d.actual ?? '(absent)'}\n`);
+  }
+  const chain = report.chain ? 'chain ok' : 'CHAIN BROKEN';
+  process.stdout.write(
+    `${chain}; ${report.txns} transaction(s), ${report.checked} replayed, `
+    + `${report.skipped} skipped, ${report.drift.length} drifted\n`,
+  );
+  if (!report.ok) process.exit(1);
 }
 
 function cmdStats(opts: ParsedArgs) {
@@ -411,6 +497,7 @@ function main() {
     case 'undo': return cmdUndo(opts);
     case 'recover': return cmdRecover(opts);
     case 'audit': return cmdAudit(opts);
+    case 'replay': return cmdReplay(opts);
     case 'stats': return cmdStats(opts);
     case 'learn': return cmdLearn(opts);
     case 'feedback': return cmdFeedback(opts);
