@@ -13,7 +13,7 @@
         "symbolic-edit": {
           "name": "Symbolic Edit (tool calls)",
           "tool_call": true,
-          "limit": { "context": 200000, "output": 8192 }
+          "limit": { "context": 120115099, "output": 8192 }
         }
       }
     }

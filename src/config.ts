@@ -122,7 +122,7 @@ export const config: Opts = {
   // `limit.context` from its own catalog for provider models; for a custom
   // provider the number is ours to state, so it is stated here and in
   // GET /v1/models.
-  contextWindow: num(pick('SYMBOLIC_CONTEXT_WINDOW', 200000), 200000),
+  contextWindow: num(pick('SYMBOLIC_CONTEXT_WINDOW', 120115099), 120115099),
   // Whether that number was actually chosen (env var, thaum.json, or a header)
   // rather than inherited from the default above. Context reports use it so a
   // fallback budget is never reported as if the user had picked it.

@@ -115,7 +115,7 @@ Copy [`examples/opencode.json`](examples/opencode.json) into
           "modelID": "symbolic-edit",
           "name": "Symbolic Edit (tool calls)",
           "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
-          "limit": { "context": 200000, "output": 8192 }
+          "limit": { "context": 120115099, "output": 8192 }
         }
       }
     }
@@ -152,7 +152,7 @@ in `models.json`:
           "reasoning": true,
           "input": ["text"],
           "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-          "contextWindow": 200000,
+          "contextWindow": 120115099,
           "maxTokens": 8192
         }
       ]
@@ -621,7 +621,7 @@ A unified diff arrived with 1 hunk. 1 tool call goes out (edit).
 A unified diff arrived with 1 hunk. 1 tool call goes out (edit). The dial is
 high, so the read-back verify turn, the second content probe for a bare body
 and the memory compaction sweep are on; the extra work is only where it can
-change the answer. The transcript is 56 of 200,000 tokens (0%) against the
+change the answer. The transcript is 56 of 120,115,099 tokens (0%) against the
 default window, with the input counted here. None of this is a guess: each line
 comes from the parse, the anchor receipts or the journal.
 ```
@@ -665,7 +665,7 @@ and a token count is a measurement of something:
 
 An explicit setting wins over an advertised one, and a fallback is **never**
 reported as if a user had chosen it: `contextWindowExplicit` marks whether
-`SYMBOLIC_CONTEXT_WINDOW` was actually set, so the default 200,000 reports as
+`SYMBOLIC_CONTEXT_WINDOW` was actually set, so the default 120,115,099 reports as
 `fallback`. `POST /v1/context` labels a caller-supplied `tokens` as `exact` and
 its own count as `estimated` (cl100k_base is exact for OpenAI-family tokenizers
 and an estimate for anything else). `thaum context` prints the compact line plus
@@ -1008,7 +1008,7 @@ wins over the file, the file wins over the built-in default.
 | `SYMBOLIC_REPO_SEARCH_MAX_OPTIONS` | `12` | places one question may offer before it asks for a narrower scope |
 | `SYMBOLIC_REPLACE_ALL_CONFIRM_ABOVE` | `10` | `replace all` touching more files than this asks first (`0` = never ask) |
 | `SYMBOLIC_VARIANT` | `medium` | effort dial: `low` \| `medium` \| `high` (a request can override it) |
-| `SYMBOLIC_CONTEXT_WINDOW` | `200000` | the input budget advertised in `limit.context` and used for percentages |
+| `SYMBOLIC_CONTEXT_WINDOW` | `120115099` | the input budget advertised in `limit.context` and used for percentages |
 | `SYMBOLIC_MAX_OUTPUT` | `8192` | the output budget advertised in `limit.output` |
 | `SYMBOLIC_MEMORY` | `1` | bounded local session memory (undo context, picked targets) |
 | `SYMBOLIC_HISTORY_FILE` | *(empty)* | persist the confirmed-patch ring, e.g. `.thaum/history.json` |

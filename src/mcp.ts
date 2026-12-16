@@ -19,7 +19,7 @@ import {
 import { lastConfirmed } from './history.js';
 import { config } from './config.js';
 
-export const VERSION = '1.5.5';
+export const VERSION = '1.5.6';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };

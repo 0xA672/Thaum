@@ -19,7 +19,7 @@
             "output": ["text"]
           },
           "limit": {
-            "context": 200000,
+            "context": 120115099,
             "output": 8192
           }
         },

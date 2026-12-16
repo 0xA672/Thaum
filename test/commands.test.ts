@@ -96,11 +96,11 @@ test('memory, compact and context answer from the session', () => {
   assert.equal(compacted.intent, 'compact');
   assert.match(compacted.reply!, /Memory already tight: 1 item/);
 
-  const ctx = parseIntent('context', { inTokens: 12725, contextWindow: 200000 });
+  const ctx = parseIntent('context', { inTokens: 12725, contextWindow: 120115099 });
   assert.equal(ctx.intent, 'context');
   const [line, provenance] = ctx.reply!.split('\n');
-  assert.equal(line, 'context 12,725 / 200,000 tokens (6.4%), 187,275 left');
+  assert.equal(line, 'context 12,725 / 120,115,099 tokens (0%), 120,102,374 left');
   // The second line states which authority set the budget and that the count is
   // Thaum's own estimate rather than a provider measurement.
-  assert.equal(provenance, 'budget 200,000 set by config; input 12,725 counted by Thaum (estimate)');
+  assert.equal(provenance, 'budget 120,115,099 set by config; input 12,725 counted by Thaum (estimate)');
 });

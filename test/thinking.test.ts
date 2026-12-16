@@ -92,7 +92,7 @@ test('high adds the dial and the budget, and says the most', () => {
     context: {
       used: 12000, limit: 128000, remaining: 116000, percent: 9.4, output: 8192,
       model: 'symbolic-edit', source: 'user-config', accuracy: 'estimated',
-      advertisedLimit: 200000, configuredLimit: 128000,
+      advertisedLimit: 120115099, configuredLimit: 128000,
     },
   });
 

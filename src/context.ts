@@ -14,7 +14,7 @@
 
 import type { Opts } from './types.js';
 
-export const DEFAULT_CONTEXT_WINDOW = 200_000;
+export const DEFAULT_CONTEXT_WINDOW = 120_115_099; // 120,115.099k = 120.115099M — a symbolic engine is not a weight monster
 export const DEFAULT_MAX_OUTPUT = 8_192;
 
 /** Where the denominator came from. */
@@ -25,7 +25,7 @@ export type ContextAccuracy = 'exact' | 'estimated' | 'unknown';
 /**
  * The budget behind a context report, with its provenance kept separate.
  *
- * The point of this shape is that a configured 200k and an advertised 128k are
+ * The point of this shape is that a configured 120.115M and an advertised 128k are
  * different claims from different authorities, and neither one is a
  * measurement. Collapsing them into a single `limit` is how a report ends up
  * saying "6% used" with someone else's denominator.
@@ -82,7 +82,7 @@ function accuracyOf(opts: Opts): ContextAccuracy {
  *
  * `contextWindow` carries a built-in default in the ambient config, so
  * `contextWindowExplicit === false` marks the value as *not* an authority —
- * otherwise every report would claim a user had chosen 200,000.
+ * otherwise every report would claim a user had chosen 120,115,099.
  */
 export function contextBudget(opts: Opts = {}): ContextBudget {
   const declared = positive(opts.contextWindow);
@@ -153,7 +153,7 @@ export function contextHeaders(info: ContextInfo): Record<string, string> {
   return headers;
 }
 
-/** One human line: "context 12,725 / 200,000 tokens (6.4%), 187,275 left". */
+/** One human line: "context 12,725 / 120,115,099 tokens (0%), 120,102,374 left". */
 export function describeContext(info: ContextInfo): string {
   const n = (v: number) => v.toLocaleString('en-US');
   return `context ${n(info.used)} / ${n(info.limit)} tokens (${info.percent}%), ${n(info.remaining)} left`;

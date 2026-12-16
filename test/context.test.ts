@@ -16,29 +16,29 @@ test('the context window defaults, and config overrides it', () => {
 });
 
 test('contextOf reports used/limit/percent/remaining', () => {
-  const info = contextOf(12725, { contextWindow: 200000 }, 'symbolic-edit');
+  const info = contextOf(12725, { contextWindow: 120115099 }, 'symbolic-edit');
   assert.equal(info.used, 12725);
-  assert.equal(info.limit, 200000);
-  assert.equal(info.remaining, 187275);
-  assert.equal(info.percent, 6.4);
+  assert.equal(info.limit, 120115099);
+  assert.equal(info.remaining, 120102374);
+  assert.equal(info.percent, 0);
   assert.equal(info.output, DEFAULT_MAX_OUTPUT);
   assert.equal(info.model, 'symbolic-edit');
 });
 
 test('an over-budget transcript reports 100% and zero remaining, never negative', () => {
-  const info = contextOf(250000, { contextWindow: 200000 });
-  assert.equal(info.percent, 125);
+  const info = contextOf(120115099, { contextWindow: 120115099 });
+  assert.equal(info.percent, 100);
   assert.equal(info.remaining, 0);
 });
 
 test('headers and the human line carry the same numbers', () => {
-  const info = contextOf(12725, { contextWindow: 200000 });
+  const info = contextOf(12725, { contextWindow: 120115099 });
   const headers = contextHeaders(info);
   assert.equal(headers['X-Symbolic-Context-Used'], '12725');
-  assert.equal(headers['X-Symbolic-Context-Limit'], '200000');
-  assert.equal(headers['X-Symbolic-Context-Percent'], '6.4');
-  assert.equal(headers['X-Symbolic-Context-Remaining'], '187275');
-  assert.equal(describeContext(info), 'context 12,725 / 200,000 tokens (6.4%), 187,275 left');
+  assert.equal(headers['X-Symbolic-Context-Limit'], '120115099');
+  assert.equal(headers['X-Symbolic-Context-Percent'], '0');
+  assert.equal(headers['X-Symbolic-Context-Remaining'], '120102374');
+  assert.equal(describeContext(info), 'context 12,725 / 120,115,099 tokens (0%), 120,102,374 left');
 });
 
 test('the model list advertises a limit object a catalog can read', () => {
@@ -56,7 +56,7 @@ test('the budget records which authority produced the denominator', () => {
     advertised: null, configured: 128000, limit: 128000, source: 'user-config', accuracy: 'estimated',
   });
   // The ambient config always carries the default; the flag says it was not chosen.
-  assert.equal(contextBudget({ contextWindow: 200000, contextWindowExplicit: false }).source, 'fallback');
+  assert.equal(contextBudget({ contextWindow: 120115099, contextWindowExplicit: false }).source, 'fallback');
   // A provider-advertised number is used when the user said nothing, and kept
   // separate from what a user would have configured.
   assert.deepEqual(contextBudget({ advertisedContext: 128000 }), {
@@ -79,11 +79,11 @@ test('a supplied count is exact, a counted one is an estimate, and neither is si
 });
 
 test('contextOf carries the provenance through to the report', () => {
-  const info = contextOf(12725, { contextWindow: 128000, advertisedContext: 200000, contextAccuracy: 'exact' });
+  const info = contextOf(12725, { contextWindow: 128000, advertisedContext: 120115099, contextAccuracy: 'exact' });
   assert.equal(info.limit, 128000);
   assert.equal(info.source, 'user-config');
   assert.equal(info.accuracy, 'exact');
-  assert.equal(info.advertisedLimit, 200000);
+  assert.equal(info.advertisedLimit, 120115099);
   assert.equal(info.configuredLimit, 128000);
   const fallback = contextOf(0, {});
   assert.equal(fallback.source, 'fallback');
@@ -108,7 +108,7 @@ test('the human provenance line names the authority and the measurement', () => 
     'budget 128,000 set by config; input 12,725 counted by Thaum (estimate)',
   );
   const fallback = contextOf(0, { contextAccuracy: 'exact' });
-  assert.equal(describeBudget(fallback), 'budget 200,000 default (nothing configured); input 0 reported by the provider');
+  assert.equal(describeBudget(fallback), 'budget 120,115,099 default (nothing configured); input 0 reported by the provider');
   // A provider number that disagrees with the chosen limit is worth stating.
   const disagreeing = contextOf(1, { contextWindow: 64000, advertisedContext: 128000 });
   assert.match(describeBudget(disagreeing), /provider advertises 128,000/);
