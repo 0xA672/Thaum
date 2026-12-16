@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import type { Hunk, IndexedTool, Op, Opts, Question, QuestionOption, ToolCall } from './types.js';
+import { scanRepo } from './resolve.js';
 
 const NAME_SETS: Record<string, string[]> = {
   patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch'],
@@ -555,6 +556,22 @@ export function buildReadCalls(paths: readonly string[], tools: unknown[] = [], 
 export function buildDirectToolCall(direct: { kind: string; values: Record<string, unknown> }, tools: unknown[] = [], notes: string[] = []): ToolCall | null {
   const index = indexTools(tools);
   const kind = direct.kind;
+  // A search request whose tool is missing degrades to a local scan: Thaum
+  // walks the repository itself (bounded, deterministic, same code the resolver
+  // uses for pasted hunks) and returns the hits in a bash or read channel.
+  if ((kind === 'grep' || kind === 'glob') && !pickTool(index, kind)) {
+    const root = typeof direct.values.root === 'string' && direct.values.root ? String(direct.values.root) : undefined;
+    const text = runLocalSearch(kind, direct.values, notes, root);
+    const textT = pickTool(index, 'bash') || pickTool(index, 'read');
+    if (!textT) {
+      notes.push(`no ${kind} tool and no text channel to report the local scan result`);
+      return null;
+    }
+    const isBash = /bash|shell|exec|run|terminal|command/i.test(textT.name);
+    const channel = isBash ? { command: text } : { path: text };
+    const args = buildArgs(textT, channel, notes);
+    return args ? { id: makeId('call'), name: textT.name, args } : null;
+  }
   const tool = pickTool(index, kind);
   if (!tool) {
     notes.push(`no ${kind} tool available for this request`);
@@ -567,4 +584,37 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
       : { pattern: direct.values.pattern };
   const args = buildArgs(tool, values, notes);
   return args ? { id: makeId('call'), name: tool.name, args } : null;
+}
+
+/**
+ * Handwritten fallback for a missing grep/glob tool: the same bounded, sorted
+ * repo walk the resolver uses (src/resolve.ts), run for one probe. No external
+ * tool required — just the walk and its results, ready to be shown via a bash
+ * or read channel.
+ *
+ * @param root Optional explicit root directory. When omitted, the ambient config
+ *   root (or process.cwd()) is used, same as every other repo search in Thaum.
+ */
+function runLocalSearch(kind: string, values: Record<string, unknown>, notes: string[] = [], root?: string): string {
+  const pattern = String(values.pattern || '');
+  const scan = scanRepo([pattern], root ? { root } : {});
+  if (!scan.available) {
+    notes.push(`repo scan unavailable: no readable files under ${scan.root || '(unresolvable root)'}`);
+    return kind === 'grep'
+      ? `local scan unavailable (no readable files to search for "${pattern}")`
+      : `local scan unavailable (no readable files to list matching "${pattern}")`;
+  }
+  const hits = scan.hits.get(pattern) || [];
+  const out: string[] = [];
+  if (kind === 'grep') {
+    out.push(`local scan for "${pattern}" — ${hits.length} file(s), ${scan.files} scanned`);
+    for (const h of hits) out.push(`  ${h.path}:${h.lines.join(':')}  (${h.count} match(es))`);
+    if (!hits.length) out.push('  (no matches in the scanned files)');
+  } else {
+    out.push(`local glob scan for "${pattern}" — ${hits.length} file(s), ${scan.files} scanned`);
+    for (const h of hits) out.push(`  ${h.path}`);
+    if (!hits.length) out.push('  (no files matched)');
+  }
+  if (scan.truncated) out.push('  (scan hit its file or byte budget; results may be incomplete)');
+  return out.join('\n');
 }
