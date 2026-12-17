@@ -34,7 +34,7 @@ import {
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.8';
+const VERSION = '1.5.9';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -68,7 +68,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Request-Id',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Request-Id',
 };
 
 // Used by the /parse debugging endpoint when no tool schema is supplied.
@@ -440,6 +440,11 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
     'X-Symbolic-Receipts': String(result.meta.receipts?.length || 0),
     'Server-Timing': `thaum;dur=${ms}`,
   };
+  const certificates = result.meta.certificates;
+  if (Array.isArray(certificates) && certificates.length) {
+    headers['X-Symbolic-Certificates'] = String(certificates.length);
+    headers['X-Symbolic-Certificate-Digest'] = String(result.meta.certificateDigest || '');
+  }
   const warnings = result.meta.warnings || [];
   if (warnings.length) {
     const encoded = encodeURIComponent(JSON.stringify(warnings.slice(0, 8)).slice(0, 1800));

@@ -736,6 +736,15 @@ are checked against real bytes instead of applied blind:
 | none | the diff is stale | a `stale hunk` warning; the edit is still sent so the harness can decide |
 | more than once | ambiguous | context is grown from the file until the anchor is unique; if it cannot be, the original edit is kept and a warning is emitted |
 
+Context growth is **scope-aware**, following the backward-slicing result that
+the enclosing scope is a better context granule than raw line counts. After
+uniform padding up to `maxContext` (default 8) fails to make a hunk unique, the
+anchor grows to the enclosing declaration — the nearest preceding line at a
+strictly smaller indentation — and then to the rest of that block, still
+requiring the candidate to appear exactly once in the file. Ambiguity is never
+traded away for a bigger context: if neither phase proves uniqueness, the hunk
+is reported as ambiguous and (when an `ask` tool exists) put to the user.
+
 A read result that looks truncated (`... [truncated]`, `(N more lines)`) is never
 used as an anchor. Re-anchoring never guesses content: added lines are re-indented
 relative to the removed/context line they replace, and every other byte comes
@@ -755,11 +764,41 @@ corrective edit (`sym_fix_*`).
 
 ---
 
-Every anchored hunk carries a certificate: `{tier, pad, anchorSha, unique}`.
+Every anchored hunk carries a receipt: `{tier, pad, anchorSha, unique}`.
 `pad` is how many context lines were added before the anchor became unique, and
-`anchorSha` is a digest of the exact anchor bytes. Certificates are returned on
+`anchorSha` is a digest of the exact anchor bytes. Receipts are returned on
 the response (`X-Symbolic-Receipts` counts them; `/parse` returns the list), so a
 caller can check that no edit rests on an ambiguous or stale anchor.
+
+### Proof-carrying certificates
+
+Borrowing the proof-carrying-code idea (and its 2025 neuro-symbolic form), every
+emitted plan also carries **patch certificates** in `meta.certificates`, with the
+plan digest in `X-Symbolic-Certificate-Digest` and the count in
+`X-Symbolic-Certificates`. One certificate per operation binds:
+
+- the target path and operation kind;
+- the **edit rule** of each hunk — `insert`, `delete`, `replace`, `mixed` or `noop`
+  (the explicit edit-rule taxonomy from EditLord/ICML 2025 and PATCH/TOSEM 2025);
+- the `sha256` of the exact `oldString` and `newString` the harness will receive;
+- the **anchor proof**: tier, whether uniqueness was proved against the read bytes,
+  context pad, and drift from the `@@` prior — or `null` when no proof exists.
+
+Each certificate ends with `sha256` over its canonical body. Import
+`verifyCertificate` / `verifyCertificates` from `src/certificate.ts` (built to
+`dist/src/certificate.js`) to re-hash a plan without trusting the engine's prose:
+change one byte of a hunk, a path or an anchor claim, and the hash no longer
+matches. The thinking block states the same facts, so the proof and the
+narration come from one source.
+
+### Research map
+
+| Mechanism | Research basis | Where it lands |
+| --- | --- | --- |
+| Proof-carrying patch certificates | Proof-Carrying Neuro-Symbolic Code (arXiv:2504.12031, 2025); proof-carrying code | `src/certificate.ts`, `meta.certificates`, `X-Symbolic-Certificate-*` |
+| Scope-aware anchor context | Holloway & Elenberg, *On the Role of Context Granularity in LLM-Driven Program Repair* (NeurIPS 2024 workshop) | `reanchorHunk` scope phase in `src/anchors.ts` |
+| Explicit edit-rule taxonomy | EditLord (ICML 2025); PATCH (TOSEM 2025) | `classifyEditRule` in `src/certificate.ts`, certificate narration |
+| Harness feedback as symbolic ground truth | Maddila, *Agentic Program Repair from Test Failures at Scale* (arXiv:2507.18755, 2025): static/test feedback raised solve rate 28.5% → 42.3% | `src/feedback.ts` + repair flow in `src/respond.ts` |
 
 ## How tool calls are chosen
 

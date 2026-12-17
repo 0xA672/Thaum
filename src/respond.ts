@@ -22,6 +22,7 @@ import {
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
+import { buildCertificates, certificateDigest } from './certificate.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -539,6 +540,18 @@ function receiptsOf(ops: readonly Op[]): ReceiptInfo[] {
   return out;
 }
 
+/**
+ * Attach the proof-carrying certificates for the operations about to be sent.
+ * They travel in the meta, and the HTTP layer surfaces their count and plan
+ * digest in headers; verifyCertificates() re-checks them without trusting us.
+ */
+function attachCertificates(meta: DecisionMeta, ops: readonly Op[]): void {
+  if (!ops.length) return;
+  const certificates = buildCertificates(ops);
+  meta.certificates = certificates;
+  meta.certificateDigest = certificateDigest(certificates);
+}
+
 /* ----------------------------- asking the user ---------------------------- */
 // A pasted hunk can be ambiguous: the same text lives in several files, or a
 // plain `replace` hits one line five times. opencode v2 ships a `question` tool
@@ -757,6 +770,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       // The plan knows which change each call carries. The harness's verdict
       // arrives later, keyed by the call's id, and that is what joins the two.
       recordLandings(norm.text, fix.landings);
+      attachCertificates(meta, anchored.ops);
       return toolsResult(fix.calls, {
         ...meta,
         format: 'verify-repair',
@@ -894,6 +908,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       // The plan knows which change each call carries. The harness's verdict
       // arrives later, keyed by the call's id, and that is what joins the two.
       recordLandings(norm.text, plan.landings);
+      attachCertificates(meta, usable);
       return toolsResult(plan.calls, {
         ...meta,
         format: 'repair',
@@ -1074,6 +1089,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
           ...meta, format: 'nl:undo', intent: 'undo',
         }, inTokens);
       }
+      attachCertificates(meta, reversed.ops);
       return toolsResult(plan.calls, { ...meta, format: 'nl:undo', strategy: 'undo', intent: 'undo' }, inTokens);
     }
     ops = sanitizeOps(intentResult?.ops ?? [], warnings, opts);
@@ -1152,6 +1168,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
   meta.ops = ops.length;
   meta.receipts = receiptsOf(ops);
+  attachCertificates(meta, ops);
   if (ops.length) rememberApplied(norm.text, ops);
 
   // Optional two-turn preflight: some opencode builds require a read first.

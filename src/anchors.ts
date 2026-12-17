@@ -367,40 +367,82 @@ export function reanchorHunk(fileText: unknown, hunk: Hunk, opts: Opts = {}): Re
     ? findTokenMatches(lines, targetLines, opts.profile).length
     : tierIndices(lines, targetLines, keyFn).length);
 
+  // One candidate window around `start`; accepted only when it is unique.
+  const tryWindow = (start: number, from: number, to: number): Rewrite | null => {
+    const middle = lines.slice(start, start + oldLines.length);
+    if (!middle.length) return null;
+    const newMiddle = buildRegion(middle, hunk);
+    const prefix = lines.slice(from, start);
+    const suffix = lines.slice(start + oldLines.length, to);
+    const candidateOldLines = [...prefix, ...middle, ...suffix];
+    const candidateOld = candidateOldLines.join('\n');
+    const exactCount = countOccurrences(text, candidateOld);
+    const looseCount = exactCount ? exactCount : countMatches(candidateOldLines);
+    const unique = exactCount === 1 || (exactCount === 0 && looseCount === 1);
+    if (!unique) return null;
+    const left = start - from;
+    const right = to - (start + oldLines.length);
+    const changes: Change[] = [
+      ...prefix.map((t) => ({ type: 'ctx', text: t } as Change)),
+      ...rewriteChanges(middle, newMiddle, hunk),
+      ...suffix.map((t) => ({ type: 'ctx', text: t } as Change)),
+    ];
+    return {
+      changes,
+      old: candidateOld,
+      new: [...prefix, ...newMiddle, ...suffix].join('\n'),
+      expanded: left + right > 0,
+      pad: Math.max(left, right),
+      kind: loc.kind,
+      unique: true,
+      append: false,
+      drift: loc.drift ?? null,
+      prior: loc.prior === true,
+    };
+  };
+
   const padMax = Number.isFinite(opts.maxContext) ? opts.maxContext : 8;
   for (let pad = 0; pad <= padMax; pad += 1) {
     for (const start of starts as number[]) {
       const from = Math.max(0, start - pad);
       const to = Math.min(lines.length, start + oldLines.length + pad);
-      const middle = lines.slice(start, start + oldLines.length);
-      if (!middle.length) continue;
-      const newMiddle = buildRegion(middle, hunk);
-      const prefix = lines.slice(from, start);
-      const suffix = lines.slice(start + oldLines.length, to);
-      const candidateOldLines = [...prefix, ...middle, ...suffix];
-      const candidateOld = candidateOldLines.join('\n');
-      const exactCount = countOccurrences(text, candidateOld);
-      const looseCount = exactCount ? exactCount : countMatches(candidateOldLines);
-      const unique = exactCount === 1 || (exactCount === 0 && looseCount === 1);
-      if (!unique) continue;
-      const changes: Change[] = [
-        ...prefix.map((t) => ({ type: 'ctx', text: t } as Change)),
-        ...rewriteChanges(middle, newMiddle, hunk),
-        ...suffix.map((t) => ({ type: 'ctx', text: t } as Change)),
-      ];
-      return {
-        changes,
-        old: candidateOld,
-        new: [...prefix, ...newMiddle, ...suffix].join('\n'),
-        expanded: pad > 0,
-        pad,
-        kind: loc.kind,
-        unique: true,
-        append: false,
-        drift: loc.drift ?? null,
-        prior: loc.prior === true,
-      };
+      const found = tryWindow(start, from, to);
+      if (found) return found;
     }
+  }
+
+  // Scope-aware context. When uniform padding runs out, grow the anchor to the
+  // enclosing declaration instead of pulling in arbitrary neighbours: the
+  // nearest preceding line at a strictly smaller indentation is the block
+  // header that gives this region its identity — the minimal backward
+  // control/definition dependency for the edit, following the backward-slicing
+  // context-granularity result that enclosing scope disambiguates better than
+  // raw line counts. This only widens the search; uniqueness is still proved
+  // against the same bytes, and nothing here is sent until it is.
+  const indentOf = (line: string): number => lead(line).length;
+  const scopeSpan = Math.max(padMax * 4, 24);
+  for (const start of starts as number[]) {
+    const baseIndent = indentOf(lines[start] ?? '');
+    if (baseIndent === 0) continue; // top-level: no enclosing declaration to show
+    let header = -1;
+    for (let i = start - 1; i >= Math.max(0, start - scopeSpan); i -= 1) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      if (indentOf(line) < baseIndent) { header = i; break; }
+    }
+    if (header < 0) continue;
+    const found = tryWindow(start, header, start + oldLines.length);
+    if (found) return found;
+    // Still ambiguous (identical bodies under identical headers): include the
+    // rest of the enclosing block up to its dedent, bounded.
+    let end = start + oldLines.length;
+    while (end < lines.length && end < header + scopeSpan * 2) {
+      const line = lines[end];
+      if (line.trim() && indentOf(line) < baseIndent) break;
+      end += 1;
+    }
+    const wider = tryWindow(start, header, end);
+    if (wider) return wider;
   }
   return null;
 }

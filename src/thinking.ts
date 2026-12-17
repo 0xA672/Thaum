@@ -15,6 +15,7 @@
 
 import type { ContextInfo } from './context.js';
 import type { Decision, Opts, QuestionBrief, ReceiptInfo, Variant } from './types.js';
+import type { PatchCertificate } from './certificate.js';
 import { quoteGuidance, type FailureInsight } from './feedback.js';
 import { gatesFor, normalizeVariant } from './variant.js';
 
@@ -39,6 +40,9 @@ interface Facts {
   warnings: string[];
   /** The engine's read of each harness rejection, and what it did about it. */
   feedback: FailureInsight[];
+  /** Proof-carrying certificates attached to the planned operations. */
+  certificates: PatchCertificate[];
+  certificateDigest: string | null;
 }
 
 const plural = (n: number, one: string, many = `${one}s`): string => (n === 1 ? one : many);
@@ -56,6 +60,8 @@ function factsOf(result: Decision, variant: Variant): Facts {
   const questions: QuestionBrief[] = Array.isArray(meta.questions) ? meta.questions : [];
   const warnings: string[] = Array.isArray(meta.warnings) ? meta.warnings : [];
   const feedback: FailureInsight[] = Array.isArray(meta.feedback) ? (meta.feedback as FailureInsight[]) : [];
+  const certificates: PatchCertificate[] = Array.isArray(meta.certificates) ? (meta.certificates as PatchCertificate[]) : [];
+  const certificateDigest = meta.certificateDigest ? String(meta.certificateDigest) : null;
   const tiers: Record<string, number> = {};
   const paths: string[] = [];
   let padded = 0;
@@ -108,6 +114,8 @@ function factsOf(result: Decision, variant: Variant): Facts {
     cache: meta.cache ? String(meta.cache) : null,
     warnings,
     feedback,
+    certificates,
+    certificateDigest,
   };
 }
 
@@ -117,6 +125,7 @@ function trivial(f: Facts): boolean {
     && f.questions.length === 0
     && f.receipts.length === 0
     && f.feedback.length === 0
+    && f.certificates.length === 0
     && !f.refused
     && !f.verified
     && f.toolNames.length === 0;
@@ -220,6 +229,29 @@ function feedbackStory(f: Facts): string | null {
   return `${lead}${why}`;
 }
 
+/**
+ * The proof-carrying certificate sentence: what rule each hunk expresses, how
+ * many hunks hold a unique anchor proof, and the digest that pins the plan.
+ * Every claim is read from the certificate itself, never assumed.
+ */
+function certificateStory(f: Facts): string | null {
+  if (!f.certificates.length) return null;
+  const hunks = f.certificates.flatMap((c) => (Array.isArray(c?.hunks) ? c.hunks : []));
+  const rules = new Map<string, number>();
+  for (const h of hunks) {
+    if (h?.rule && h.rule !== 'noop') rules.set(h.rule, (rules.get(h.rule) || 0) + 1);
+  }
+  const ruleText = [...rules].map(([rule, n]) => `${n} ${plural(n, rule)}`).join(', ');
+  const anchored = hunks.filter((h) => h?.anchor && h.anchor.unique === true).length;
+  const unpinned = hunks.length - anchored;
+  const parts: string[] = [];
+  parts.push(ruleText ? `Each planned edit carries a certificate (${ruleText})` : 'Each planned edit carries a certificate');
+  if (anchored) parts.push(`${anchored} ${plural(anchored, 'hunk')} ${anchored === 1 ? 'is' : 'are'} pinned by a unique anchor proof`);
+  if (unpinned) parts.push(`${unpinned} ${plural(unpinned, 'hunk')} ${unpinned === 1 ? 'has' : 'have'} no unique anchor proof`);
+  const digest = f.certificateDigest ? `, and the plan digest is ${f.certificateDigest.slice(0, 12)}…` : '';
+  return `${parts.join('; ')}${digest} — a harness can re-hash the plan and reject any alteration.`;
+}
+
 function outcome(f: Facts): string | null {
   if (f.mode === 'tools' && f.toolNames.length) {
     const counts = new Map<string, number>();
@@ -295,9 +327,9 @@ export function buildThinking(result: Decision, opts: Opts = {}): string | null 
     if (!doubtLine && !repairLine && !feedbackLine && !outcomeLine) return null;
     sentences.push(doubtLine, feedbackLine, repairLine, outcomeLine);
   } else if (variant === 'medium') {
-    sentences.push(arrival(facts), feedbackStory(facts), anchoring(facts), doubt(facts), outcome(facts));
+    sentences.push(arrival(facts), feedbackStory(facts), certificateStory(facts), anchoring(facts), doubt(facts), outcome(facts));
   } else {
-    sentences.push(arrival(facts), feedbackStory(facts), anchoring(facts), doubt(facts), outcome(facts), dial(facts), budget(facts), CLOSING);
+    sentences.push(arrival(facts), feedbackStory(facts), certificateStory(facts), anchoring(facts), doubt(facts), outcome(facts), dial(facts), budget(facts), CLOSING);
   }
 
   const text = sentences.filter((s): s is string => !!s).join(' ');
