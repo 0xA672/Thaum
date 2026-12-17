@@ -303,7 +303,11 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
 
     const reversedOps = [];
     for (const patch of patches) {
-      const reversed = reverseOps(patch.ops || []);
+      // Only what landed is reversed. A patch of three hunks whose second one
+      // was rejected must not be undone as a whole: the two that arrived are
+      // reversed, and the one that never happened is left alone.
+      const ops = patch.landed ? patch.landed : (patch.ops || []);
+      const reversed = reverseOps(ops);
       reversedOps.push(...(reversed.ops || []));
     }
     if (!reversedOps.length) {

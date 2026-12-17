@@ -19,11 +19,66 @@ export interface PatchRecord {
   ops: Op[];
   status: 'planned' | 'confirmed';
   at: number;
+  /**
+   * The ops each emitted call carries, keyed by the call's id.
+   *
+   * The plan is the only place where a call and the change it makes are in the
+   * same hand, so the plan records that pairing and the harness's verdict is
+   * joined back to it by call id. The text of a call cannot serve as the join
+   * key: a repair turn re-anchors the hunk against the real file, so the same
+   * change is emitted with the file's own indentation and context, and no text
+   * match can recognise it as the change it came from.
+   */
+  landings?: Array<{ id: string; ops: Op[] }>;
+  /**
+   * The changes that actually landed.
+   *
+   * `undefined` means the whole patch landed. A list means only those changes
+   * did — which is the case when a patch of three hunks had one of them
+   * rejected by the harness. Undo has to reverse exactly what arrived, so
+   * this is what keeps it from reversing a change that never happened.
+   *
+   * The list holds the changes themselves, not references to positions in
+   * `ops`. A repair turn re-plans a narrowed list against the real file, so
+   * an index would mean one thing in the turn that planned the patch and
+   * another in the turn that repaired it.
+   */
+  landed?: Op[];
 }
 
 const MAX = 16;
 let loaded = false;
 let entries: PatchRecord[] = [];
+
+/**
+ * The key one patch is stored under.
+ *
+ * The payload names the patch, so the same payload always finds the same
+ * entry — across the plan turn, the repair turn and the turn that confirms
+ * what landed.
+ */
+function entryKey(patchText: unknown, ops: readonly Op[] = []): string {
+  const text = String(patchText ?? '');
+  return hashText(text || JSON.stringify(ops));
+}
+
+/**
+ * The ops a call carried, or null when the call's plan is not known here.
+ *
+ * The plan is the only place where a call and the change it makes are in the
+ * same hand, so the plan records that pairing and the harness's verdict is
+ * joined back to it by call id. The text of a call cannot serve as the join
+ * key: a repair turn re-anchors the hunk against the real file, so the same
+ * change is emitted with the file's own indentation and context, and no text
+ * match can recognise it as the change it came from.
+ */
+export function landingFor(patchText: unknown, callId: string): Op[] | null {
+  load();
+  const hit = entries.find((e) => e.key === entryKey(patchText));
+  if (!hit || !hit.landings) return null;
+  const found = hit.landings.find((l) => l.id === String(callId ?? ''));
+  return found ? found.ops : null;
+}
 
 function filePath() {
   return config.historyFile ? resolve(config.historyFile) : '';
@@ -56,10 +111,36 @@ function save() {
 export function rememberApplied(patchText: unknown, ops: Op[]): void {
   load();
   if (!ops || !ops.length) return;
-  const key = hashText(patchText || JSON.stringify(ops));
+  const key = entryKey(patchText, ops);
   if (entries.some((e) => e.key === key)) return;
   entries.push({ key, ops, status: 'planned', at: Date.now() });
   while (entries.length > MAX) entries.shift();
+  save();
+}
+
+/**
+ * Record the ops each emitted call carries.
+ *
+ * The plan is the only place where a call and the change it makes are in the
+ * same hand, so the plan records that pairing and the harness's verdict is
+ * joined back to it by call id.
+ */
+export function recordLandings(
+  patchText: unknown,
+  landings: ReadonlyArray<{ id: string; ops: Op[] }>,
+): void {
+  load();
+  if (!landings || !landings.length) return;
+  const key = entryKey(patchText);
+  const hit = entries.find((e) => e.key === key);
+  if (!hit) return;
+  const table = hit.landings || [];
+  for (const l of landings) {
+    const at = table.findIndex((t) => t.id === l.id);
+    if (at >= 0) table[at] = { id: l.id, ops: l.ops.map((o) => o) };
+    else table.push({ id: l.id, ops: l.ops.map((o) => o) });
+  }
+  hit.landings = table;
   save();
 }
 
@@ -96,15 +177,34 @@ export function confirmAllPending(paths: Iterable<string> | null = null): void {
 
 export function confirmApplied(patchText: unknown): PatchRecord | null {
   load();
-  const key = hashText(patchText || '');
+  const key = entryKey(patchText);
   const hit = entries.find((e) => e.key === key);
   if (hit && hit.status !== 'confirmed') { hit.status = 'confirmed'; save(); }
   return hit || null;
 }
 
+/**
+ * Confirm the changes of a patch that the harness said landed.
+ *
+ * `landed` holds the changes that arrived; `null` means the whole patch
+ * arrived. The point of the list is that a patch of three hunks whose second
+ * one was rejected is not "not confirmed" — it is confirmed for the two that
+ * landed, and undo reverses those two.
+ */
+export function confirmLanded(patchText: unknown, landed: readonly Op[] | null): PatchRecord | null {
+  load();
+  const key = entryKey(patchText);
+  const hit = entries.find((e) => e.key === key);
+  if (!hit) return null;
+  if (hit.status !== 'confirmed') hit.status = 'confirmed';
+  hit.landed = landed ? landed.map((o) => o) : undefined;
+  save();
+  return hit;
+}
+
 export function recallApplied(patchText: unknown): PatchRecord | null {
   load();
-  const key = hashText(patchText || '');
+  const key = entryKey(patchText);
   return entries.find((e) => e.key === key) || null;
 }
 
@@ -139,7 +239,7 @@ export function recentConfirmed(n = 1): PatchRecord[] {
 
 export function dropApplied(patchText: unknown): void {
   load();
-  const key = hashText(patchText || '');
+  const key = entryKey(patchText);
   const i = entries.findIndex((e) => e.key === key);
   if (i >= 0) { entries.splice(i, 1); save(); }
 }

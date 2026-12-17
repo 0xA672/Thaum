@@ -53,6 +53,14 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
     && r.tags?.warnings === '0');
   const stale = count((r) => r.name === 'anchor'
     && (r.tags?.tier === 'stale' || r.tags?.outcome === 'not-unique'));
+  // The harness's own verdicts. A rejected edit is ground truth about the
+  // plan: the harness refused it, and it said why.
+  const failed = (reason?: string): number => count((r) => r.name === 'tool_verdict'
+    && r.tags?.verdict === 'failed'
+    && (reason == null || r.tags?.reason === reason));
+  const failedAny = failed();
+  const notFound = failed('not_found') + failed('missing_file');
+  const ambiguous = failed('ambiguous');
 
   const out: Array<Omit<Proposal, 'id'>> = [];
   if (badClean >= min && current.verify !== true) {
@@ -72,6 +80,36 @@ export function propose(root: string, opts: Opts = {}): Proposal[] {
       value: true,
       evidence: stale,
       reason: `${stale} anchor(s) were stale or ambiguous. Reading the file before planning makes the anchor come from real bytes.`,
+    });
+  }
+  if (notFound >= min && current.preflightRead !== true) {
+    out.push({
+      kind: 'set-config',
+      key: 'preflightRead',
+      value: true,
+      evidence: notFound,
+      reason: `The harness rejected ${notFound} edit(s) because the removed lines were not in the file. `
+        + 'Reading the file before planning anchors the change to the bytes that are actually there.',
+    });
+  }
+  if (ambiguous >= min && current.preflightRead !== true) {
+    out.push({
+      kind: 'set-config',
+      key: 'preflightRead',
+      value: true,
+      evidence: ambiguous,
+      reason: `The harness rejected ${ambiguous} edit(s) because the removed lines matched more than one place. `
+        + 'Reading the file first turns "matches in three files" into one concrete choice.',
+    });
+  }
+  if (failedAny >= min && current.verify !== true) {
+    out.push({
+      kind: 'set-config',
+      key: 'verify',
+      value: true,
+      evidence: failedAny,
+      reason: `The harness rejected ${failedAny} of the calls it was given. `
+        + 'Reading the touched files back after applying shows exactly which change landed.',
     });
   }
 

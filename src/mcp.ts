@@ -12,6 +12,7 @@ import { planCalls, canonicalPatch, DEFAULT_TOOLS } from './tool-adapter.js';
 import { reviewOps, reviewText } from './review.js';
 import { verifyOps, candidateTexts } from './anchors.js';
 import { reverseOps } from './reverse.js';
+
 import { applyOpsToDisk } from './apply.js';
 import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
@@ -19,7 +20,7 @@ import {
 import { lastConfirmed } from './history.js';
 import { config } from './config.js';
 
-export const VERSION = '1.5.6';
+export const VERSION = '1.5.7';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -139,7 +140,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
   if (name === 'undo') {
     const last = lastConfirmed();
     if (!last) return textContent('No confirmed patch in this process to undo.');
-    const reversed = reverseOps(last.ops);
+    const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
     if (!reversed.ops.length) return textContent(`The last patch cannot be reversed from its diff alone.\n${reversed.warnings.join('\n')}`);
     const payload: Record<string, any> = {
       ops: reversed.ops,

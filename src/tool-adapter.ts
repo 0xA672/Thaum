@@ -109,6 +109,9 @@ export function makeId(prefix = 'call') {
   return `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
 }
 
+/** The random half of a call id, so a unit can be encoded into one. */
+const randPart = (): string => randomUUID().replace(/-/g, '').slice(0, 16);
+
 /* ------------------------- canonical *** Begin Patch ----------------------- */
 
 export function canonicalPatch(ops: readonly Op[], notes: string[] = []): string {
@@ -313,6 +316,16 @@ export interface PlanResult {
   notes: string[];
   strategy: string;
   receipts: Array<{ path: string | null } & Record<string, unknown>>;
+  /**
+   * The ops each call carries.
+   *
+   * The plan is the only place where a call and the change it makes are in the
+   * same hand, so the plan records that pairing and the harness's verdict is
+   * joined back to it by call id. The text of a call cannot serve as the join
+   * key: a repair turn re-anchors the hunk against the real file, so the same
+   * change is emitted with the file's own indentation and context.
+   */
+  landings: Array<{ id: string; ops: Op[] }>;
 }
 
 export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts = {}): PlanResult {
@@ -331,56 +344,73 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     ? 'patch'
     : (force || 'per-op');
   const calls: ToolCall[] = [];
+  const landings: Array<{ id: string; ops: Op[] }> = [];
 
-  const add = (tool: IndexedTool, values: Record<string, unknown>, prefix?: string): boolean => {
+  const add = (
+    tool: IndexedTool,
+    values: Record<string, unknown>,
+    prefix?: string,
+    carries?: readonly Op[],
+  ): boolean => {
     const args = buildArgs(tool, values, notes);
     if (!args) return false;
-    calls.push({ id: makeId(prefix || opts.idPrefix || 'call'), name: tool.name, args });
+    const base = prefix || opts.idPrefix || 'call';
+    const id = `${base}_${randPart()}`;
+    calls.push({ id, name: tool.name, args });
+    if (carries && carries.length) landings.push({ id, ops: carries.map((o) => o) });
     return true;
   };
 
-  const emitOne = (op: Op): void => {
+  const emitOne = (op: Op, opIndex: number): void => {
     if (op.kind === 'add' || op.kind === 'write') {
-      if (force === 'bash' && scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
-      if (writeT && add(writeT, { path: op.path, content: op.content })) return;
-      if (patchT && add(patchT, { patchText: canonicalPatch([{ ...op, kind: 'add' }], notes) })) return;
-      if (scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) })) return;
+      if (force === 'bash' && scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) }, undefined, [op])) return;
+      if (writeT && add(writeT, { path: op.path, content: op.content }, undefined, [op])) return;
+      if (patchT && add(patchT, { patchText: canonicalPatch([{ ...op, kind: 'add' }], notes) }, undefined, [op])) return;
+      if (scripting && bashT && add(bashT, { command: writeBash(op.path, op.content, driver) }, undefined, [op])) return;
       notes.push(`cannot apply ${op.kind} on ${op.path}: no write/patch/bash tool`);
       return;
     }
     if (op.kind === 'update') {
+      let hunkIndex = 0;
       for (const h of op.hunks) {
         const old = hunkOld(h);
         const nw = hunkNew(h);
-        if (old === nw) continue;
+        if (old === nw) { hunkIndex += 1; continue; }
         const editValues: Record<string, any> = { path: op.path, oldString: old, newString: nw };
         if (op.replaceAll === true || h.replaceAll === true) editValues.replaceAll = true;
+        // One hunk is one change, so the call carries that hunk alone. The
+        // change it makes is named by the op that carries it, which is what
+        // the plan records and the verdict is joined to.
+        const carries: Op[] = [{ ...op, hunks: [h] }];
 
         if (old.length) {
           if (force === 'bash' && scripting && bashT
-            && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
+            && add(bashT, { command: replaceBash(op.path, old, nw, driver) }, undefined, carries)) { hunkIndex += 1; continue; }
           if (force === 'patch' && patchT
-            && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
-          if (editT && (force === 'edit' || !force) && add(editT, editValues)) continue;
-          if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
-          if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) })) continue;
+            && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
+          if (editT && (force === 'edit' || !force) && add(editT, editValues, undefined, carries)) { hunkIndex += 1; continue; }
+          if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
+          if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) }, undefined, carries)) { hunkIndex += 1; continue; }
           notes.push(`cannot edit ${op.path}: no edit/patch/bash tool`);
+          hunkIndex += 1;
           continue;
         }
         // Pure insertion with zero context: edit(oldString) cannot express it.
-        if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) })) continue;
-        if (scripting && bashT && add(bashT, { command: insertBash(op.path, h.startNew || 1, addedLines(h), driver) })) {
+        if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
+        if (scripting && bashT && add(bashT, { command: insertBash(op.path, h.startNew || 1, addedLines(h), driver) }, undefined, carries)) {
           notes.push(`insertion in ${op.path} used a line-number shell fallback (no context in diff)`);
+          hunkIndex += 1;
           continue;
         }
         notes.push(`insertion in ${op.path} has no context; add context lines or expose the patch tool`);
+        hunkIndex += 1;
       }
       return;
     }
     if (op.kind === 'delete') {
-      if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) })) return;
-      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
-      if (bashT && add(bashT, { command: rmCommand(op.path) })) return;
+      if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
+      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) }, undefined, [op])) return;
+      if (bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
       if (writeT && add(writeT, { path: op.path, content: '' })) {
         notes.push(`wrote an empty file instead of deleting ${op.path}`);
         return;
@@ -389,19 +419,24 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
       return;
     }
     if (op.kind === 'move') {
-      if (force === 'bash' && bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
-      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) })) return;
-      if (bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) })) return;
+      if (force === 'bash' && bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) }, undefined, [op])) return;
+      if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) }, undefined, [op])) return;
+      if (bashT && add(bashT, { command: mvCommand(op.from || op.path, op.to) }, undefined, [op])) return;
       notes.push(`cannot move ${op.from || op.path}: no patch/bash tool`);
     }
   };
 
   if (strategy === 'patch' && patchT) {
     const patchOps = ops.filter((o) => o.kind !== 'write');
-    if (patchOps.length) add(patchT, { patchText: canonicalPatch(patchOps, notes) });
-    for (const op of ops.filter((o) => o.kind === 'write')) emitOne(op);
+    // The patch tool is atomic: it lands the whole body or nothing, so the
+    // call carries every op the body covers.
+    if (patchOps.length) add(patchT, { patchText: canonicalPatch(patchOps, notes) }, undefined, patchOps);
+    ops.forEach((op, i) => {
+      if (op.kind !== 'write') return;
+      emitOne(op, i);
+    });
   } else {
-    for (const op of ops) emitOne(op);
+    ops.forEach((op, i) => emitOne(op, i));
   }
 
   // Cap the call count: extra per-file edits collapse into one patch call.
@@ -411,7 +446,11 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     const args = patchOps.length ? buildArgs(patchT, { patchText: canonicalPatch(patchOps, notes) }, notes) : null;
     if (args) {
       calls.length = 0;
-      calls.push({ id: makeId('call'), name: patchT.name, args });
+      landings.length = 0;
+      // The collapsed call carries every op, and it lands as one unit.
+      const id = `call_${randPart()}`;
+      calls.push({ id, name: patchT.name, args });
+      landings.push({ id, ops: patchOps.map((o) => o) });
       strategy = 'patch';
       notes.push(`collapsed the patch into one call because SYMBOLIC_MAX_CALLS=${opts.maxCalls}`);
     }
@@ -423,7 +462,7 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     .filter((h) => h.receipt)
     .map((h) => ({ path: op.path as string | null, ...h.receipt })));
 
-  return { calls, notes, strategy, receipts };
+  return { calls, notes, strategy, receipts, landings };
 }
 
 /* ---------------------------------- ask ----------------------------------- */

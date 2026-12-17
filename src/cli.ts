@@ -321,7 +321,7 @@ function cmdUndo(opts: ParsedArgs) {
   if (!last) {
     fail('no confirmed patch to undo in this process (set historyFile in thaum.json to persist across runs)');
   }
-  const reversed = reverseOps(last.ops);
+  const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
   if (!reversed.ops.length) fail(`nothing to undo\n${reversed.warnings.join('\n')}`);
 
   if (opts.apply) {

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   reset, record, observe, flush, readMetrics, auditMetrics,
-  snapshot, prometheus, hashTag, recordFeedback,
+  snapshot, prometheus, hashTag, recordFeedback, recordVerdicts,
 } from '../src/metrics.js';
 import { propose, accept, readConfig } from '../src/learn.js';
 import { parseIntent } from '../src/intents.js';
@@ -106,6 +106,35 @@ test('learn ignores evidence below the threshold', () => {
   flush(dir);
   assert.deepEqual(propose(dir, { minEvidence: 2 }), []);
   assert.equal(propose(dir, { minEvidence: 1 })[0].key, 'verify');
+});
+
+test('the harness\'s failed edits become proposals of their own', () => {
+  reset();
+  const dir = tempDir();
+  // Two edits the harness refused because the removed lines were not in the
+  // file, and one that landed. The refusal is the evidence.
+  recordVerdicts([
+    { id: 'call_a', verdict: 'failed', reason: 'not_found', kind: 'edit' },
+    { id: 'call_b', verdict: 'failed', reason: 'not_found', kind: 'edit' },
+    { id: 'call_c', verdict: 'ok', kind: 'edit' },
+  ]);
+  flush(dir);
+  const proposals = propose(dir, { minEvidence: 2 });
+  const preflight = proposals.find((p) => p.key === 'preflightRead');
+  assert.ok(preflight, 'the rejected edits should propose reading the file first');
+  assert.equal(preflight?.value, true);
+  assert.equal(preflight?.evidence, 2);
+});
+
+test('a rejected edit is counted once, however many turns quote it', () => {
+  reset();
+  const dir = tempDir();
+  const verdicts = [{ id: 'call_x', verdict: 'failed', reason: 'not_found', kind: 'edit' }];
+  recordVerdicts(verdicts);
+  recordVerdicts(verdicts);
+  flush(dir);
+  const rows = readMetrics(dir).filter((r) => r.name === 'tool_verdict');
+  assert.equal(rows.length, 1);
 });
 
 test('recordFeedback persists immediately', () => {

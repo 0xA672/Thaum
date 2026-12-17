@@ -508,7 +508,7 @@ counts towards `Applied N change(s)`.
 | `run npm test` / `git status` | `bash` |
 | `list src/**/*.ts` / `grep for TODO` | `glob` / `grep` |
 | `ping`, `help` | short text reply |
-| `undo` | inverse of the last confirmed patch (persisted when `historyFile` is set) |
+| `undo` | inverse of the last confirmed patch (persisted when `historyFile` is set); a patch that only partly landed is undone only where it landed |
 | `undo the last 3 edits` / `undo 3` | inverse of the last N confirmed patches, newest first (N ≤ 10) |
 | `revert src/app.js` | inverse of the most recent confirmed patch that touched that path |
 | `memory` / `what do you remember` | what this conversation's memory holds |
@@ -671,10 +671,18 @@ its own count as `estimated` (cl100k_base is exact for OpenAI-family tokenizers
 and an estimate for anything else). `thaum context` prints the compact line plus
 the provenance line.
 
-Defaults are `SYMBOLIC_CONTEXT_WINDOW=200000` and `SYMBOLIC_MAX_OUTPUT=8192`; a
-request may override the window with `X-Symbolic-Context-Window`, and state the
-provider's advertised budget with `X-Symbolic-Advertised-Context` (or
-`advertisedContext` in the `/v1/context` body).
+Defaults are `SYMBOLIC_CONTEXT_WINDOW=120115099` (≈120.1M tokens) and
+`SYMBOLIC_MAX_OUTPUT=8192`; a request may override the window with
+`X-Symbolic-Context-Window`, and state the provider's advertised budget with
+`X-Symbolic-Advertised-Context` (or `advertisedContext` in the `/v1/context`
+body).
+
+The window is enormous on purpose. A symbolic engine does not carry a model's
+weights: it re-derives each turn from the message list, so a large budget costs
+little more than a small one, and a transcript that never has to be truncated is
+one that never loses a hunk to a context cut. The number is still reported with
+its provenance — a configured 120M and a provider's advertised 128k are different
+claims, and the report says which one it divided by.
 
 ---
 
@@ -703,6 +711,13 @@ Compaction is a deterministic sweep, not a summary, and it explains itself:
 `compact memory` runs it on demand and reports `Compacted 3 memory item(s):
 2 one-off, 1 superseded; 6 kept.` High variants sweep automatically once a
 session passes 24 entries; low and medium never spend the pass.
+
+One kind of note is worth naming: a path the harness **rejected** an edit on.
+That is the engine's most expensive fact — the plan was wrong once — so a later
+turn that touches the same path reads the file first instead of repeating the
+blind attempt. The note is scoped to the conversation that produced it: a
+rejection in one conversation is not a reason to re-read that path in another
+that merely shares the same default session key.
 
 ---
 
@@ -787,6 +802,50 @@ If your opencode build requires a file to be read before it can be edited, set
 `SYMBOLIC_PREFLIGHT_READ=1`: the service emits `read` calls on turn one and the
 actual edits on turn two, then terminates. That is an extra round trip, so it is
 off by default.
+
+### What the harness said about the call
+
+Every tool call comes back with a verdict, and that verdict is the most valuable
+signal in the whole loop — it is the difference between "I think this edit
+landed" and "the file said no". The service reads it per call, and it reads it
+the way the harness meant it:
+
+| Where the verdict lives | How it is read |
+| --- | --- |
+| `isError` / `is_error` / `error` / `status` | believed outright; nothing in the text can override it |
+| the text of an `edit` / `write` / `patch` result | read as a verdict, because that output *is* one |
+| the text of a `read` / `grep` / `bash` result | **not** read as a verdict — that output is data |
+
+That last row is the important one. A `grep` for the word "error" succeeded; it
+printed the word. Only `edit`, `write` and `patch` are judged by their output,
+and a `bash` call is judged by its output only when it is one of the engine's own
+edit fallbacks (`rm`, `mv`, or a base64 payload) — an ordinary command is not an
+edit, so `npm test` failing is not a failed edit. A call that says nothing is
+`unknown`, and `unknown` is never reported as success or as failure.
+
+What that buys:
+
+- **The report quotes the harness.** A rejected edit reads
+  `Nothing was applied: the edit on src/app.js was rejected — the harness said:
+  Error: oldString not found in file.` The engine paraphrases nothing, and it
+  quotes the reason only when the text actually reads like one — a payload that
+  merely travelled beside an `is_error` flag is not reported as an explanation.
+- **A half-failed patch is not fully confirmed.** The plan records which change
+  each emitted call carries, and the harness's verdict names the call — so a
+  patch of three hunks whose second one was refused is confirmed for the two
+  that arrived. `undo` reverses those two and leaves the one that never
+  happened alone. The pairing is recorded by the plan rather than recovered
+  from the call's text, because a repair turn re-anchors the hunk against the
+  real file: the same change comes back with the file's own indentation and
+  context, so no text match could recognise it as the change it came from.
+- **The refusal is remembered.** The rejected path goes into session memory, and
+  a later turn that touches it reads the file first instead of repeating the
+  blind attempt. The memory is scoped to the conversation: a rejection in one
+  conversation is not a reason to re-read that path in another.
+- **The refusal is counted.** Every verdict is a row in the metrics ledger
+  (`tool_verdict`), counted once however many later turns quote it, and
+  `thaum learn` turns those rows into proposals — see
+  [Measuring our own verdicts](#measuring-our-own-verdicts).
 
 ### Request-level knobs
 
@@ -938,6 +997,13 @@ Feedback is explicit and local: `POST /feedback` (or an `X-Symbolic-Feedback:
 ok|bad` header) tags the last response, and `thaum feedback ok|bad` does the same
 from a shell. Nothing is sent anywhere.
 
+The harness's own verdicts are recorded too. Every tool call the service emits
+gets a `tool_verdict` row with the outcome (`ok`, `failed`, `unknown`), the kind
+of call, and — when the call failed — why (`not_found`, `ambiguous`,
+`permission`, `missing_file`, `conflict`, `invalid`). Each call is counted once,
+however many later turns quote it, so the counts measure events rather than
+turns.
+
 `thaum learn` turns the counts into deterministic proposals:
 
 ```
@@ -949,6 +1015,12 @@ learn: 2 proposal(s) from 14 ledger row(s)
      ...
 $ thaum learn --accept 2   # writes verify:true into thaum.json
 ```
+
+The proposals now include the harness's refusals, not just the service's own
+counters: edits the harness rejected because the removed lines were not in the
+file, or because they matched in more than one place, are evidence for reading
+the file before planning — which is what turns "matches in three files" into
+one concrete choice.
 
 Only `set-config` proposals are auto-applicable, and only with `--accept`; the
 loop is measure → propose → sign → data → behaviour, never measure → guess.

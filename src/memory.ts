@@ -213,6 +213,25 @@ export function memorySize(session = 'default'): number {
   return bucket(session).length;
 }
 
+/**
+ * The paths the harness recently rejected, newest first.
+ *
+ * A rejection is the engine's most expensive fact: the plan was wrong once,
+ * and the next turn planning the same edit blind would repeat it. The caller
+ * uses this to force a read before re-attempting, the same way a preflight
+ * works — but driven by evidence instead of configuration.
+ */
+export function rejectedPaths(session = 'default', limit = 8): string[] {
+  const out: string[] = [];
+  for (const entry of [...bucket(session)].reverse()) {
+    if (entry.kind !== 'note' || !entry.key.startsWith('rejected:')) continue;
+    const path = entry.key.slice('rejected:'.length);
+    if (path && path !== 'unknown' && !out.includes(path)) out.push(path);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export function resetMemory(): void {
   sessions.clear();
   seq = 0;

@@ -15,7 +15,11 @@ import {
 import { rememberPending, peekPending, recentPending } from './pending.js';
 import { gatesFor, normalizeVariant } from './variant.js';
 import { contextOf } from './context.js';
-import { remember } from './memory.js';
+import { remember, rejectedPaths } from './memory.js';
+import {
+  readVerdict, mutationKind, classifyFailure as verdictClassifyFailure,
+  type ToolKind, type ToolVerdict,
+} from './verdict.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -27,6 +31,10 @@ interface History {
   toolMsgs?: WireMessage[];
   mutatedPaths?: Set<string>;
   successfulMutations?: number;
+  /** Every verdict read this turn, with the harness's own words. */
+  verdicts?: ToolVerdict[];
+  /** The ids of the calls the harness said succeeded. */
+  okCalls?: string[];
   errored?: boolean;
   verifyDone?: boolean;
   fixAttempted?: boolean;
@@ -38,7 +46,7 @@ import { resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
 import { reverseOps } from './reverse.js';
-import { rememberApplied, confirmAllPending, lastConfirmed } from './history.js';
+import { rememberApplied, confirmAllPending, confirmLanded, lastConfirmed, recordLandings, landingFor } from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
 import { config as symbolicConfig } from './config.js';
 import { encodeCl100k } from './encoder.js';
@@ -61,8 +69,6 @@ export function countTokens(text: unknown): number {
     return Math.ceil(s.length / 4);
   }
 }
-
-const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous)\b/i;
 
 const PARSE_CACHE = createLru(Number(process.env.SYMBOLIC_CACHE_SIZE || 64));
 
@@ -102,29 +108,29 @@ function callKind(name: unknown): string {
   return classifyToolName(name);
 }
 
-function isHelperKind(kind: unknown): boolean {
-  // `ask` never touches a file: counting it as a mutation would make the
-  // terminal reply claim "Applied 1 change(s)" for a question.
-  return kind === 'read' || kind === 'grep' || kind === 'glob' || kind === 'ask' || kind === 'other';
+/**
+ * Does this call change files?
+ *
+ * `edit`, `write` and `patch` do. A `bash` call does only when it is one of
+ * the engine's own edit fallbacks — an ordinary command's output is data, and a
+ * failing `npm test` is not a failed edit.
+ */
+function mutatesCall(call: WireMessage | undefined): boolean {
+  if (!call) return false;
+  const kind = call.kind as ToolKind;
+  if (kind === 'read' || kind === 'grep' || kind === 'glob' || kind === 'ask' || kind === 'other') return false;
+  return mutationKind(kind, call.args) != null;
 }
 
-function structuredError(m: WireMessage): boolean | null {
-  if (typeof m?.isError === 'boolean') return m.isError;
-  if (typeof m?.is_error === 'boolean') return m.is_error;
-  if (typeof m?.error === 'string') return m.error.length > 0;
-  if (m?.error && typeof m.error === 'object') return true;
-  if (typeof m?.status === 'string') return /error|fail|reject/i.test(m.status);
-  return null;
+/** The kind to judge this call's output by, or null when it is not an edit. */
+function verdictKindFor(call: WireMessage | undefined): ToolKind | null {
+  if (!call) return null;
+  return mutationKind(call.kind as ToolKind, call.args);
 }
 
 /** What kind of failure does this tool result describe, if any? */
 export function classifyFailure(content: unknown): string | null {
-  const s = String(content || '');
-  if (/permission denied|EACCES|EPERM|read-only file system|operation not permitted|access denied/i.test(s)) return 'permission';
-  if (/ambiguous|multiple matches|matches multiple|more than one match/i.test(s)) return 'ambiguous';
-  if (/not found in file|oldString|old_string|no match|could not find|does not contain|failed to find|string to replace|search text|not unique/i.test(s)) return 'not_found';
-  if (/no such file|does not exist|ENOENT/i.test(s)) return 'missing_file';
-  return 'unknown';
+  return verdictClassifyFailure(content);
 }
 
 function analyzeHistory(messages: readonly WireMessage[]): History {
@@ -162,7 +168,8 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
         if (id.startsWith('sym_verify_')) verifyIds.push(id);
         if (id.startsWith('sym_repair_')) repairIds.push(id);
         if (id.startsWith('sym_fix_')) fixIds.push(id);
-        if (!isHelperKind(kind) && i > lastUserIdx) {
+        const call = { id, name, kind, args, index: i };
+        if (mutatesCall(call) && i > lastUserIdx) {
           mutatingCallCount += 1;
           editsAfterUser = true;
         }
@@ -187,24 +194,39 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const failures: History['failures'] = [];
   const mutatedPaths = new Set<string>();
   let successfulMutations = 0;
-  for (const { m, id, text } of toolMsgs) {
+  const verdicts: ToolVerdict[] = [];
+  const okCalls: string[] = [];
+  for (const { m, id } of toolMsgs) {
     const call = callById.get(id);
-    if (!call || isHelperKind(call.kind)) continue;
-    const structured = structuredError(m);
-    const looksError = structured === true || (structured === null && FAILURE_RE.test(text));
-    if (!looksError) {
-      successfulMutations += 1;
-      const p = pathOf(call.args);
-      if (p) mutatedPaths.add(normalizePath(p));
+    if (!call) continue;
+    const judgementKind = verdictKindFor(call);
+    if (!judgementKind) continue;
+    // The harness's own verdict, read the way the harness meant it: a structured
+    // flag first, and the text only for a tool whose output *is* a verdict.
+    const verdict = readVerdict(m, judgementKind, id, call.name, pathOf(call.args));
+    verdicts.push(verdict);
+    if (verdict.verdict === 'failed') {
+      failures.push({
+        id,
+        kind: call.kind,
+        path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
+        reason: verdict.reason ?? 'unknown',
+        // Only the harness's own explanation is kept. A payload that merely
+        // travelled with the result is not a reason and must not be reported
+        // as one.
+        content: verdict.message,
+      });
       continue;
     }
-    failures.push({
-      id,
-      kind: call.kind,
-      path: pathOf(call.args) ? normalizePath(pathOf(call.args)) : null,
-      reason: classifyFailure(text) ?? 'unknown',
-      content: text.slice(0, 400),
-    });
+    if (verdict.verdict === 'unknown') {
+      // The harness said nothing about this call. That is not a failure, but it
+      // is also not a confirmed change, so it is neither counted nor claimed.
+      continue;
+    }
+    successfulMutations += 1;
+    okCalls.push(id);
+    const p = pathOf(call.args);
+    if (p) mutatedPaths.add(normalizePath(p));
   }
 
   const hasResults = (ids: readonly string[]): boolean => ids.length > 0 && ids.every((id) => resultsById.has(id));
@@ -214,7 +236,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     if (!ids.length) return false;
     const last = lastIndexOf(ids);
     for (const c of callById.values()) {
-      if (c.index > last && !isHelperKind(c.kind)) return true;
+      if (c.index > last && mutatesCall(c)) return true;
     }
     return false;
   };
@@ -225,17 +247,17 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyPending = hasResults(verifyIds) && !mutatingAfter(verifyIds);
   const repairPending = hasResults(repairIds) && !mutatingAfter(repairIds);
   const verifyDone = !!verifyIds.length && hasResults(verifyIds);
-  const repairAttempted = [...callById.values()].some((c) => c.id?.startsWith?.('sym_repair_') && !isHelperKind(c.kind));
+  const repairAttempted = [...callById.values()].some((c) => c.id?.startsWith?.('sym_repair_') && mutatesCall(c));
   const fixAttempted = fixIds.length > 0;
 
   const lastMutation = Math.max(-1, ...[...callById.values()]
-    .filter((c) => !isHelperKind(c.kind))
+    .filter((c) => mutatesCall(c))
     .map((c) => c.index));
   const unresolved = failures.filter((f) => {
     const idx = callById.get(f.id ?? '')?.index ?? -1;
     if (idx >= lastMutation) return true;
     return ![...callById.values()].some((c) => c.index > idx
-      && !isHelperKind(c.kind)
+      && mutatesCall(c)
       && (!f.path || !pathOf(c.args) || normalizePath(pathOf(c.args)) === f.path));
   });
 
@@ -245,7 +267,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const firstMutation = Math.min(
     Infinity,
     ...[...callById.values()]
-      .filter((c) => !isHelperKind(c.kind) && c.index > lastUserIdx)
+      .filter((c) => mutatesCall(c) && c.index > lastUserIdx)
       .map((c) => c.index),
   );
   const preTexts = new Map();
@@ -276,6 +298,8 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     mutatingCallCount,
     successfulMutations,
     mutatedPaths,
+    okCalls,
+    verdicts,
     editsAfterUser,
     toolResults: toolMsgs.length > 0,
     errored: unresolved.length > 0,
@@ -342,7 +366,7 @@ function shortEcho(text: unknown): string {
 function failureText(hist: History): string {
   const f = hist.failures[0];
   if (!f) return 'A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.';
-  const where = f.path ? ` on ${f.path}` : '';
+  const where = f.path ? ` on ${f.path}` : null;
   const map: Record<string, string[]> = {
     permission: ['the file is not writable', 'check the file permissions, or edit a different path'],
     not_found: ['the removed lines (oldString) are not in the file', 're-read the file and re-send that region with more context'],
@@ -350,7 +374,18 @@ function failureText(hist: History): string {
     missing_file: ['the file does not exist', 'check the path, or create the file first'],
   };
   const [why, next] = map[f.reason] || ['the harness rejected the call', 're-send the change, or check the tool schema'];
-  return `Nothing was applied: the edit${where} failed because ${why}.\nNext: ${next}.`;
+  // The harness said something specific about why it refused. That is the most
+  // useful sentence in this report, so it is quoted rather than paraphrased:
+  // "oldString not found in file" tells the user more than any gloss of it.
+  const said = String(f.content || '').trim();
+  const spoken = said
+    ? `the harness said: ${said}`
+    : `it failed because ${why}`;
+  const head = where
+    ? `Nothing was applied: the edit on ${f.path} was rejected — ${spoken}.`
+    : `Nothing was applied: the edit was rejected — ${spoken}.`;
+  const others = hist.failures.length > 1 ? ` (and ${hist.failures.length - 1} more call(s) failed)` : '';
+  return `${head}${others}\nNext: ${next}.`;
 }
 
 /** One line per touched file, so "8 changes" is never a mystery. */
@@ -510,7 +545,7 @@ function detectAskTurn(messages: readonly WireMessage[], hist: History): WireMes
   const asks = [...hist.callById.values()].filter((c) => c.kind === 'ask');
   if (!asks.length) return null;
   const call = asks[asks.length - 1];
-  const movedOn = [...hist.callById.values()].some((c) => c.index > call.index && !isHelperKind(c.kind));
+  const movedOn = [...hist.callById.values()].some((c) => c.index > call.index && mutatesCall(c));
   if (movedOn) return null;
   const answered = hist.resultsById.get(call.id);
   const last = messages[messages.length - 1];
@@ -637,6 +672,10 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   const meta: DecisionMeta = {
     model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens, cache: cached ? 'HIT' : 'MISS', outTokens: 0, variant,
     context: contextOf(inTokens, opts, model),
+    // The harness's own verdicts for every call in this turn. They travel in
+    // the meta so the boundary can count them in the ledger: a rejected edit
+    // is the one piece of ground truth about whether the plan was right.
+    verdicts: hist.verdicts || [],
   };
   const bases = parsed.ops.some((o) => o.kind === 'update') ? preImageBases(runOpts) : null;
   const anchorOpts = bases ? { ...runOpts, bases } : runOpts;
@@ -689,6 +728,9 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     warnings.push(...fix.notes);
     if (fix.calls.length) {
       rememberApplied(norm.text, anchored.ops);
+      // The plan knows which change each call carries. The harness's verdict
+      // arrives later, keyed by the call's id, and that is what joins the two.
+      recordLandings(norm.text, fix.landings);
       return toolsResult(fix.calls, {
         ...meta,
         format: 'verify-repair',
@@ -720,6 +762,9 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     warnings.push(...plan.notes);
     if (plan.calls.length) {
       rememberApplied(norm.text, anchored.ops);
+      // The plan knows which change each call carries. The harness's verdict
+      // arrives later, keyed by the call's id, and that is what joins the two.
+      recordLandings(norm.text, plan.landings);
       return toolsResult(plan.calls, {
         ...meta,
         format: 'repair',
@@ -781,7 +826,21 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       }
     }
     if ((hist.successfulMutations ?? 0) > 0 && !hist.errored) {
-      confirmAllPending(hist.mutatedPaths);
+      // Confirm only what the harness said landed. A patch of three hunks whose
+      // second one was rejected is confirmed for the two that arrived, so undo
+      // reverses those two and not the one that never happened.
+      //
+      // The join is by call id: the plan recorded which change each call
+      // carried, and the harness's verdict names the call. Reading the change
+      // out of the call's text would not work — a repair turn re-anchors the
+      // hunk against the real file, so the same change is emitted with the
+      // file's own indentation.
+      const landed: Op[] = [];
+      for (const id of hist.okCalls || []) {
+        const ops = landingFor(norm.text, id);
+        if (ops) landed.push(...ops);
+      }
+      confirmLanded(norm.text, landed.length ? landed : null);
       // A one-off note: it explains the next few turns, then compaction drops it.
       if (gates.memory && opts.memory !== false) {
         const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
@@ -790,6 +849,20 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
           key: `edit:${paths.join(',')}`,
           text: `applied ${hist.successfulMutations} change(s) to ${paths.join(', ') || 'no path'}`,
           path: paths.length ? String(paths[0]) : undefined,
+          session: opts.sessionId,
+        });
+      }
+    }
+    // The harness rejected something. That is the most expensive fact in this
+    // turn: the plan was wrong, and the engine needs to know so the next turn
+    // does not repeat it. One entry per rejected path, and it is a one-off.
+    if (hist.failures.length && gates.memory && opts.memory !== false) {
+      for (const f of hist.failures.slice(0, 4)) {
+        remember({
+          kind: 'note',
+          key: `rejected:${f.path || 'unknown'}`,
+          text: `the harness rejected the edit on ${f.path || 'an unknown path'} (${f.reason}). Re-send it with more context, or read the file first.`,
+          path: f.path || undefined,
           session: opts.sessionId,
         });
       }
@@ -946,7 +1019,23 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   if (ops.length) rememberApplied(norm.text, ops);
 
   // Optional two-turn preflight: some opencode builds require a read first.
-  if (opts.preflightRead && !hist.preflightPending && ops.length) {
+  // Independently of configuration, a path the harness already rejected is read
+  // first: the session memory says the last blind attempt failed there, so the
+  // retry is anchored to real bytes instead of repeating the failure.
+  //
+  // The remembered path only counts when this conversation actually contains a
+  // rejection of it. Memory survives the conversation, but a rejection of
+  // `src/a.js` is not a reason to re-read `src/a.js` in a different
+  // conversation that merely shares the same default session key.
+  const rejectedInThisChat = (opts.memory === false ? [] : rejectedPaths(opts.sessionId))
+    .filter((p) => [...hist.callById.values()]
+      .some((c) => mutatesCall(c) && c.index > hist.lastUserIdx
+        && normalizePath(String(pathOf(c.args) ?? '')) === p));
+  const wantsPreflight = !!opts.preflightRead || ops.some((o) => {
+    const p = o.kind === 'move' ? o.from : o.path;
+    return p != null && rejectedInThisChat.includes(normalizePath(p));
+  });
+  if (wantsPreflight && !hist.preflightPending && ops.length) {
     const targets = [...new Set(ops.map((o) => (o.kind === 'move' ? o.from : o.path)).filter((p): p is string => !!p))];
     const missing = targets.filter((p) => !hist.readPaths.has(p));
     if (missing.length) {
@@ -983,5 +1072,8 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       inTokens,
     );
   }
+  // The plan knows which change each call carries. The harness's verdict
+  // arrives later, keyed by the call's id, and that is what joins the two.
+  recordLandings(norm.text, plan.landings);
   return toolsResult(calls, { ...meta, strategy: plan.strategy }, inTokens);
 }

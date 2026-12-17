@@ -29,6 +29,7 @@ const RING_MAX = 2000;
 const TAG_KEYS = new Set([
   'tier', 'outcome', 'format', 'strategy', 'intent', 'dialect', 'lang',
   'cached', 'warnings', 'ok', 'action', 'code', 'le',
+  'verdict', 'reason', 'kind',
 ]);
 
 const SAFE = /^[a-z0-9_:.+-]{1,40}$/;
@@ -60,6 +61,16 @@ let pending: MetricRow[] = [];
 const counters = new Map<string, CounterCell>();
 const histograms = new Map<string, HistogramCell>();
 let ring: MetricRow[] = [];
+
+/**
+ * The calls whose verdict has already been counted.
+ *
+ * A rejected edit stays in the conversation, so every later turn would see it
+ * again and count it again. The ledger must count an event once, not once per
+ * turn that mentions it, so the ids are remembered for the life of the
+ * process. The ids are random per call, so this cannot collide.
+ */
+const countedCalls = new Set<string>();
 
 function canonical(tags: Record<string, unknown>): string {
   return Object.keys(tags || {}).sort().map((k) => `${k}=${tags[k]}`).join(',');
@@ -259,6 +270,10 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
     warnings: (meta.warnings || []).length,
   };
   record('response', tags);
+  // The harness's verdicts for the calls this turn made. Each call is counted
+  // once, however many later turns quote it.
+  const verdicts = (meta.verdicts as Array<{ id?: string; verdict?: string; reason?: string; kind?: string }> | undefined) || [];
+  recordVerdicts(verdicts);
   for (const r of meta.receipts || []) {
     record('anchor', { tier: r.tier, outcome: r.unique ? 'unique' : 'not-unique' });
     // How far the anchor sat from where the paste said it belonged, and how much
@@ -276,6 +291,33 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
 /** Record explicit satisfaction and flush immediately (rare, valuable). */
 export function recordFeedback(ok: unknown, warnings: unknown, root: string | null, opts: Opts = {}): void {
   record('feedback', { ok: ok === 'bad' ? 'bad' : 'ok', warnings: Number(warnings) || 0 });
+  if (root) flush(root, opts);
+}
+
+/**
+ * Record what the harness said about each tool call.
+ *
+ * This is the evidence the whole feedback loop rests on: the harness's own
+ * verdict for each call, kept as counts. A rejected edit is the one piece of
+ * ground truth about whether the engine's plan was right, so it is worth
+ * keeping — and a call is counted once, no matter how many later turns quote
+ * it.
+ */
+export function recordVerdicts(
+  verdicts: readonly { id?: string; verdict?: string; reason?: string; kind?: string }[] | null | undefined,
+  root: string | null = null,
+  opts: Opts = {},
+): void {
+  if (!verdicts || !verdicts.length) return;
+  for (const v of verdicts) {
+    const id = String(v?.id ?? '');
+    if (!id || countedCalls.has(id)) continue;
+    countedCalls.add(id);
+    const verdict = v?.verdict === 'ok' ? 'ok' : v?.verdict === 'failed' ? 'failed' : 'unknown';
+    const tags: Record<string, unknown> = { verdict, kind: String(v?.kind ?? '') };
+    if (v?.reason) tags.reason = v.reason;
+    record('tool_verdict', tags);
+  }
   if (root) flush(root, opts);
 }
 
@@ -302,4 +344,5 @@ export function reset(): void {
   counters.clear();
   histograms.clear();
   ring = [];
+  countedCalls.clear();
 }

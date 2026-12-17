@@ -25,7 +25,8 @@ import {
   responsesToChat, chatToResponses, responsesSseFrames,
   anthropicToChat, chatToAnthropic, anthropicSseFrames,
 } from './interop.js';
-import { reverseOps } from './reverse.js';import { reviewOps, reviewText } from './review.js';
+import { reverseOps } from './reverse.js';
+import { reviewOps, reviewText } from './review.js';
 import { recallSession, rememberSession } from './sessions.js';
 import { lastConfirmed } from './history.js';
 import {
@@ -33,7 +34,7 @@ import {
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.6';
+const VERSION = '1.5.7';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -602,7 +603,7 @@ async function handle(
     if (!last) {
       return sendJson(res, 200, { ops: [], patch: '', warnings: ['no confirmed patch in this process to undo'] }, { 'X-Request-Id': requestId });
     }
-    const reversed = reverseOps(last.ops);
+    const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
     const patch = reversed.ops.length ? canonicalPatch(reversed.ops, []) : '';
     return sendJson(res, 200, { ops: reversed.ops, patch, warnings: reversed.warnings }, { 'X-Request-Id': requestId });
   }
