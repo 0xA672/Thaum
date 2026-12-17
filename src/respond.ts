@@ -8,9 +8,10 @@ import { parseIntent } from './intents.js';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
-import { anchorOps, verifyOps, candidateTexts } from './anchors.js';
+import { anchorOps, verifyOps, candidateTexts, locate } from './anchors.js';
 import {
   resolveUnresolved, applySelections, selectFromAnswer, describeQuestions, needsOccurrenceCheck,
+  occurrenceQuestion,
 } from './resolve.js';
 import { rememberPending, peekPending, recentPending } from './pending.js';
 import { gatesFor, normalizeVariant } from './variant.js';
@@ -20,6 +21,7 @@ import {
   readVerdict, mutationKind, classifyFailure as verdictClassifyFailure,
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
+import { analyzeFailures, type FailureInsight } from './feedback.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -363,9 +365,10 @@ function shortEcho(text: unknown): string {
   return first.replace(/^(?:please\s+)/i, '').trim().slice(0, 80);
 }
 
-function failureText(hist: History): string {
+function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const f = hist.failures[0];
   if (!f) return 'A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.';
+  const ins = feedback[0];
   const where = f.path ? ` on ${f.path}` : null;
   const map: Record<string, string[]> = {
     permission: ['the file is not writable', 'check the file permissions, or edit a different path'],
@@ -385,7 +388,18 @@ function failureText(hist: History): string {
     ? `Nothing was applied: the edit on ${f.path} was rejected — ${spoken}.`
     : `Nothing was applied: the edit was rejected — ${spoken}.`;
   const others = hist.failures.length > 1 ? ` (and ${hist.failures.length - 1} more call(s) failed)` : '';
-  return `${head}${others}\nNext: ${next}.`;
+  // What the engine concluded from the harness's words, and what it did about
+  // them, is the next thing a person wants to read — not a generic tip.
+  const tail = ins
+    ? (ins.action === 'skip'
+      ? `Nothing to do: ${ins.rationale}`
+      : ins.tried
+        ? `What I tried: ${ins.rationale}`
+        : ins.action === 'none'
+          ? `Why no retry: ${ins.rationale}`
+          : `Next: ${ins.rationale}`)
+    : `Next: ${next}.`;
+  return `${head}${others}\n${tail}`;
 }
 
 /** One line per touched file, so "8 changes" is never a mystery. */
@@ -407,8 +421,8 @@ function refusalText(refused: ReadonlyArray<{ path?: string | null; reason: stri
   return `the read result for ${paths.join(', ')} looks truncated, so it cannot anchor or verify this edit. Read ${which} again with offset/limit and re-send the change`;
 }
 
-function terminalText(hist: History): string {
-  if (hist.errored) return failureText(hist);
+function terminalText(hist: History, feedback: FailureInsight[] = []): string {
+  if (hist.errored) return failureText(hist, feedback);
   if (!hist.successfulMutations) {
     return 'No changes were applied. Nothing in the last message needed an edit — send a diff or a command like `help`.';
   }
@@ -666,6 +680,17 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   const { payload, source } = pickPayload(messages, hist);
   const { norm, parsed, cached } = parseCached(payload, runOpts);
   const warnings = [...(parsed.warnings || [])];
+  // The harness's rejection is the most specific ground truth in the loop. Read
+  // its words once, up front, so every branch below acts on the same diagnosis
+  // and the thinking block can say why.
+  const hasAskTool = tools.some((t: any) => classifyToolName(t?.function?.name ?? t?.name ?? '') === 'ask');
+  const replaceAllAsked = (parsed.ops || []).some((o) => o.replaceAll === true)
+    || /\b(?:replace|substitute|swap|change)\s+(?:all|every|each)\b|\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?(?:occurrences?|instances?|matches?|copies?)\b/i.test(norm.text || '');
+  const feedback = analyzeFailures(hist.failures, {
+    replaceAll: replaceAllAsked,
+    canAsk: hasAskTool,
+    attempted: !!hist.repairAttempted,
+  });
   const inTokens = countTokens(JSON.stringify(messages));
   runOpts.inTokens = inTokens;
   runOpts.modelId = model;
@@ -676,6 +701,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     // the meta so the boundary can count them in the ledger: a rejected edit
     // is the one piece of ground truth about whether the plan was right.
     verdicts: hist.verdicts || [],
+    ...(feedback.length ? { feedback } : {}),
   };
   const bases = parsed.ops.some((o) => o.kind === 'update') ? preImageBases(runOpts) : null;
   const anchorOpts = bases ? { ...runOpts, bases } : runOpts;
@@ -747,8 +773,29 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
 
   // --- repair turn: we asked for the file, now rebuild the failing edit --------
-  if (hist.repairPending && !hist.repairAttempted) {
-    const targets = failingOps(parsed.ops, hist.failures);
+  // An answer to the repair question brings its own resolved ops, so the rebuild
+  // must not run again on that same turn — it would only re-ask the question.
+  if (hist.repairPending && !hist.repairAttempted && !askOps) {
+    // The harness may have named an alternative path ("did you mean ...").
+    // Retarget the failing op to it before anchoring, so the rebuilt edit lands
+    // where the harness said the file actually is.
+    const suggestionFor = (path: string | null | undefined): string | null => {
+      if (!path) return null;
+      const key = normalizePath(path);
+      for (let i = 0; i < hist.failures.length; i += 1) {
+        if (normalizePath(hist.failures[i].path) !== key) continue;
+        const sp = feedback[i]?.suggestedPath;
+        if (sp && normalizePath(sp) !== key) return sp;
+      }
+      return null;
+    };
+    const targets = failingOps(parsed.ops, hist.failures).map((op) => {
+      const from = op.kind === 'move' ? op.from : op.path;
+      const to = suggestionFor(from);
+      if (!to) return op;
+      warnings.push(`using the path the harness named (${to}) instead of ${from}`);
+      return op.kind === 'move' ? { ...op, from: to, to: to } : { ...op, path: to };
+    });
     const anchored = anchorOps(targets, hist.fileTexts, anchorOpts);
     warnings.push(...anchored.warnings);
     if (anchored.refused.length) {
@@ -758,23 +805,105 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         inTokens,
       );
     }
-    const plan = planCalls(anchored.ops, tools, { ...opts, idPrefix: 'sym_repair' });
+    // Read the rebuilt hunks against the harness's guidance. A hunk that is
+    // still stale after the fresh read would be rejected exactly as before, so
+    // it is not resent; a hunk that is still ambiguous either becomes
+    // replace-all (the user asked for every occurrence) or a question to the
+    // user listing the matching places.
+    const usable: Op[] = [];
+    const asks: Question[] = [];
+    const stalePaths: string[] = [];
+    anchored.ops.forEach((op, opIndex) => {
+      if (op.kind !== 'update' || !Array.isArray(op.hunks)) { usable.push(op); return; }
+      const kept: Hunk[] = [];
+      const ambiguous: Hunk[] = [];
+      for (const h of op.hunks) {
+        const rec = h.receipt;
+        if (rec && rec.unique === false) {
+          if (rec.tier === 'stale') { stalePaths.push(op.path ?? 'the file'); continue; }
+          ambiguous.push(h);
+          continue;
+        }
+        kept.push(h);
+      }
+      if (ambiguous.length && !replaceAllAsked) {
+        let asked = 0;
+        const list = (hist.fileTexts instanceof Map ? hist.fileTexts.get(normalizePath(op.path)) : null) || [];
+        for (const h of ambiguous) {
+          const old = hunkOld(h);
+          let allLines: number[] = [];
+          for (const t of list) {
+            const loc = locate(t, old, anchorOpts);
+            if (loc.indices?.length) { allLines = [...new Set(loc.indices.map((i) => i + 1))]; break; }
+          }
+          if (!allLines.length) continue;
+          asks.push(occurrenceQuestion(opIndex, String(op.path), allLines.slice(0, 12), old.split('\n')[0].slice(0, 40), allLines.length));
+          asked += 1;
+        }
+        if (asked) { usable.push(op); return; }
+        // No line numbers in the read to offer as choices; resend and let the
+        // harness decide rather than inventing options.
+        kept.push(...ambiguous);
+      } else if (ambiguous.length) {
+        warnings.push(`replace-all on ${op.path}: the text matches more than once, and the request asked for every occurrence`);
+      }
+      const all = [...kept, ...ambiguous];
+      if (all.length) usable.push(replaceAllAsked && ambiguous.length ? { ...op, replaceAll: true, hunks: all } : { ...op, hunks: all });
+    });
+    if (asks.length) {
+      const calls = buildAskCalls(asks, tools, warnings);
+      const askId = calls[0]?.id || `sym_ask_text_${hashText(norm.text).slice(0, 12)}`;
+      const texts = new Map<string, string>();
+      for (const op of anchored.ops) {
+        if (op.kind !== 'update' || !op.path) continue;
+        const list = hist.fileTexts instanceof Map ? hist.fileTexts.get(normalizePath(op.path)) : null;
+        if (list?.length) texts.set(op.path, list[0]);
+      }
+      rememberPending({ id: askId, ops: anchored.ops, questions: asks, texts, payload: norm.text });
+      const questionMeta = {
+        ...meta,
+        ops: 0,
+        questions: asks.map((q) => ({
+          header: q.header, question: q.question, options: q.options.map((o) => o.label),
+        })),
+      };
+      if (calls.length) {
+        return toolsResult(calls, { ...questionMeta, format: 'repair-ask', strategy: 'repair-ask' }, inTokens);
+      }
+      return textResult(
+        `Even after reading the file, the text matches more than once:\n\n${describeQuestions(asks)}\n\nReply with the number, the path, or "all".`,
+        { ...questionMeta, format: 'repair-ask' },
+        inTokens,
+      );
+    }
+    if (!usable.length) {
+      const files = [...new Set(stalePaths)].join(', ') || 'the file';
+      return textResult(
+        `I re-read ${files} after the harness rejected the edit, and the removed lines still are not there — the paste is older than the file. Re-send that region with more context.`,
+        { ...meta, format: 'repair-stale', ops: 0, strategy: 'repair-stale' },
+        inTokens,
+      );
+    }
+    if (stalePaths.length) {
+      warnings.push(`left ${stalePaths.length} stale hunk(s) out of the repair on ${[...new Set(stalePaths)].join(', ')}: the removed lines are still not in the freshly read file`);
+    }
+    const plan = planCalls(usable, tools, { ...opts, idPrefix: 'sym_repair' });
     warnings.push(...plan.notes);
     if (plan.calls.length) {
-      rememberApplied(norm.text, anchored.ops);
+      rememberApplied(norm.text, usable);
       // The plan knows which change each call carries. The harness's verdict
       // arrives later, keyed by the call's id, and that is what joins the two.
       recordLandings(norm.text, plan.landings);
       return toolsResult(plan.calls, {
         ...meta,
         format: 'repair',
-        ops: anchored.ops.length,
+        ops: usable.length,
         strategy: 'repair',
-        receipts: receiptsOf(anchored.ops),
+        receipts: receiptsOf(usable),
       }, inTokens);
     }
     return textResult(
-      `The edit failed and could not be rebuilt from the file contents (${failureText(hist)})`,
+      `The edit failed and could not be rebuilt from the file contents.\n${failureText(hist, feedback)}`,
       { ...meta, format: 'repair-failed', ops: 0 },
       inTokens,
     );
@@ -800,10 +929,17 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     && !askOps;
 
   if (stopForResults) {
-    // Failed edit + file text available + no repair yet -> ask for the file.
-    const repairable = hist.failures.some((f) => f.reason === 'not_found' || f.reason === 'ambiguous');
-    if (repairable && !hist.repairAttempted) {
-      const targets = [...new Set(hist.failures.map((f) => f.path).filter((p): p is string => !!p))];
+    // Failed edit + a recoverable cause + no repair yet -> ask for the file.
+    // The harness's own words decide what counts as recoverable: a missing
+    // match, an ambiguous match, a stale read, or a path it named as the one
+    // meant all lead to a fresh read; a permission refusal does not.
+    const recoverable = feedback.some((ins) => ins.action === 'reread'
+      || ins.action === 'ask' || ins.action === 'replace-all' || ins.action === 'fix-path');
+    if (recoverable && !hist.repairAttempted) {
+      const targets = [...new Set([
+        ...hist.failures.map((f) => f.path),
+        ...feedback.map((ins) => ins.suggestedPath),
+      ].filter((p): p is string => !!p))];
       if (targets.length) {
         const reads = buildReadCalls(targets, tools, warnings, 'sym_repair_read');
         if (reads.length) {
@@ -867,7 +1003,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         });
       }
     }
-    return textResult(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
+    return textResult(terminalText(hist, feedback), { ...meta, format: 'terminal' }, inTokens);
   }
 
   // No tools (title/summary calls, tool_choice:none, echo model): never emit
@@ -1062,7 +1198,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     const already = hist.mutatingCallCount;
     calls = calls.slice(already, already + 1);
     if (calls.length) warnings.push('parallel_tool_calls=false: emitting one call this turn');
-    else if (already > 0) return textResult(terminalText(hist), { ...meta, format: 'terminal' }, inTokens);
+    else if (already > 0) return textResult(terminalText(hist, feedback), { ...meta, format: 'terminal' }, inTokens);
   }
 
   if (!calls.length) {

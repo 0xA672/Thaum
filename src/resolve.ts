@@ -338,7 +338,13 @@ function fileQuestion(opIndex: number, cands: Candidate[], total: number): Quest
   };
 }
 
-function occurrenceQuestion(opIndex: number, path: string, lines: readonly number[], preview: string): Question {
+export function occurrenceQuestion(
+  opIndex: number,
+  path: string,
+  lines: readonly number[],
+  preview: string,
+  total = lines.length,
+): Question {
   const options: QuestionOption[] = lines.map((line) => ({
     label: labelSafe(`${path}:${line}`),
     description: clip(`line ${line}${preview ? ` · ${preview}` : ''}`, 90),
@@ -346,7 +352,7 @@ function occurrenceQuestion(opIndex: number, path: string, lines: readonly numbe
   }));
   options.push({
     label: 'All occurrences',
-    description: `replace all ${lines.length} matches in ${path}`,
+    description: `replace all ${total} matches in ${path}`,
     value: { path, all: true },
   });
   return {
@@ -354,7 +360,7 @@ function occurrenceQuestion(opIndex: number, path: string, lines: readonly numbe
     opIndex,
     path,
     header: 'Which match',
-    question: `That text appears ${lines.length} times in ${path}. Which occurrence should I replace?`,
+    question: `That text appears ${total} times in ${path}. Which occurrence should I replace?`,
     options,
     multiple: true,
   };

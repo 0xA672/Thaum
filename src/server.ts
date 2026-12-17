@@ -34,7 +34,7 @@ import {
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.7';
+const VERSION = '1.5.8';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;

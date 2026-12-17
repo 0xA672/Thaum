@@ -15,6 +15,7 @@
 
 import type { ContextInfo } from './context.js';
 import type { Decision, Opts, QuestionBrief, ReceiptInfo, Variant } from './types.js';
+import { quoteGuidance, type FailureInsight } from './feedback.js';
 import { gatesFor, normalizeVariant } from './variant.js';
 
 /** Everything the narration is allowed to say, read from the decision itself. */
@@ -36,6 +37,8 @@ interface Facts {
   context: ContextInfo | null;
   cache: string | null;
   warnings: string[];
+  /** The engine's read of each harness rejection, and what it did about it. */
+  feedback: FailureInsight[];
 }
 
 const plural = (n: number, one: string, many = `${one}s`): string => (n === 1 ? one : many);
@@ -52,6 +55,7 @@ function factsOf(result: Decision, variant: Variant): Facts {
   const receipts: ReceiptInfo[] = Array.isArray(meta.receipts) ? meta.receipts : [];
   const questions: QuestionBrief[] = Array.isArray(meta.questions) ? meta.questions : [];
   const warnings: string[] = Array.isArray(meta.warnings) ? meta.warnings : [];
+  const feedback: FailureInsight[] = Array.isArray(meta.feedback) ? (meta.feedback as FailureInsight[]) : [];
   const tiers: Record<string, number> = {};
   const paths: string[] = [];
   let padded = 0;
@@ -103,6 +107,7 @@ function factsOf(result: Decision, variant: Variant): Facts {
     context: (meta.context as ContextInfo) || null,
     cache: meta.cache ? String(meta.cache) : null,
     warnings,
+    feedback,
   };
 }
 
@@ -111,6 +116,7 @@ function trivial(f: Facts): boolean {
   return f.ops === 0
     && f.questions.length === 0
     && f.receipts.length === 0
+    && f.feedback.length === 0
     && !f.refused
     && !f.verified
     && f.toolNames.length === 0;
@@ -192,6 +198,28 @@ function doubt(f: Facts): string | null {
   return `${f.questions.length} things are ambiguous${label}, so I am asking about all of them in one turn instead of guessing any of them.`;
 }
 
+/**
+ * What the harness rejected, and what the engine concluded from its words.
+ *
+ * The quote is the harness's own message (trimmed), so the block never
+ * paraphrases a rejection; the rationale is the recovery decision recorded by
+ * src/feedback.ts, which only names a retry the engine can actually make.
+ */
+function feedbackStory(f: Facts): string | null {
+  if (!f.feedback.length) return null;
+  const first = f.feedback[0];
+  const where = first.path ? ` on ${first.path}` : '';
+  const again = f.feedback.length > 1 ? ` (${f.feedback.length} calls were rejected; this is the first)` : '';
+  const said = first.guidance
+    ? `the harness said ${quoteGuidance(first)}`
+    : 'the harness rejected it without a message';
+  const lead = `The harness rejected the edit${where}${again}, and ${said}.`;
+  const why = first.rationale
+    ? ` ${first.rationale.charAt(0).toUpperCase()}${first.rationale.slice(1)}`
+    : '';
+  return `${lead}${why}`;
+}
+
 function outcome(f: Facts): string | null {
   if (f.mode === 'tools' && f.toolNames.length) {
     const counts = new Map<string, number>();
@@ -200,6 +228,10 @@ function outcome(f: Facts): string | null {
     const n = f.toolNames.length;
     return `${n} ${plural(n, 'tool call')} ${n === 1 ? 'goes' : 'go'} out (${summary}). The harness runs them; this service never touches the disk.`;
   }
+  if (f.format === 'repair-read') return 'That is why I ask for the file\'s current bytes before rebuilding the edit.';
+  if (f.format === 'repair') return 'The read is in hand, so I rebuild the hunk against the file\'s real bytes and emit the corrected edit.';
+  if (f.format === 'repair-ask') return 'Even against the real bytes the removed lines match more than once, so I ask which occurrence instead of picking one.';
+  if (f.format === 'repair-stale') return 'I re-read the file and the removed lines are still not there, so resending the same edit would be rejected again; I report it instead.';
   if (f.verified === 'confirmed') return 'The read-back matches what I said I would write, so the turn is closed.';
   if (f.verified === 'repair') return 'The read-back disagrees with the plan, so I re-anchor against what is actually there and emit the corrected calls.';
   if (f.verified === 'failed') return 'The read-back still disagrees, so I report the mismatch rather than claiming success.';
@@ -255,15 +287,17 @@ export function buildThinking(result: Decision, opts: Opts = {}): string | null 
   const sentences: Array<string | null> = [];
   if (variant === 'low') {
     // Low speaks only when the engine had to decide something; a clean anchor is
-    // not a thought, it is just work.
+    // not a thought, it is just work. A harness rejection is always a decision.
     const doubtLine = doubt(facts);
     const repairLine = (facts.tiers.merge3 || facts.tiers.stale) ? anchoring(facts) : null;
-    if (!doubtLine && !repairLine) return null;
-    sentences.push(doubtLine, repairLine);
+    const feedbackLine = feedbackStory(facts);
+    const outcomeLine = /^repair/.test(facts.format) ? outcome(facts) : null;
+    if (!doubtLine && !repairLine && !feedbackLine && !outcomeLine) return null;
+    sentences.push(doubtLine, feedbackLine, repairLine, outcomeLine);
   } else if (variant === 'medium') {
-    sentences.push(arrival(facts), anchoring(facts), doubt(facts), outcome(facts));
+    sentences.push(arrival(facts), feedbackStory(facts), anchoring(facts), doubt(facts), outcome(facts));
   } else {
-    sentences.push(arrival(facts), anchoring(facts), doubt(facts), outcome(facts), dial(facts), budget(facts), CLOSING);
+    sentences.push(arrival(facts), feedbackStory(facts), anchoring(facts), doubt(facts), outcome(facts), dial(facts), budget(facts), CLOSING);
   }
 
   const text = sentences.filter((s): s is string => !!s).join(' ');

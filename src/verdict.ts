@@ -69,7 +69,7 @@ export interface ToolVerdict {
 const VERDICT_KINDS = new Set<ToolKind>(['edit', 'write', 'patch']);
 
 /** Phrases a harness uses to report a rejected call. */
-const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous|cannot|unable to|does not match|no match)\b/i;
+const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous|cannot|unable to|does not match|no match|has not been read|not been read|read (?:it|the file) first|must read|must be read|has been modified|modified since|identical)\b/i;
 
 /** Phrases a harness uses to report success. */
 const SUCCESS_RE = /\b(?:ok|success(?:ful(?:ly)?)?|applied|done|written|created|updated|deleted|renamed|patched)\b/i;
