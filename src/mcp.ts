@@ -22,7 +22,7 @@ import {
 import { lastConfirmed, undoTargets } from './history.js';
 import { config } from './config.js';
 
-export const VERSION = '1.5.10';
+export const VERSION = '1.5.11';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };

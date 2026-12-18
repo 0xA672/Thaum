@@ -5,8 +5,9 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { shellVerdict } from './shell-policy.js';
-import { lastConfirmed, recentConfirmed, undoTargets } from './history.js';
+import { lastApplied, lastConfirmed, recentConfirmed, undoTargets } from './history.js';
 import { reverseOps } from './reverse.js';
+import { pendingSize } from './pending.js';
 import { compact, describeMemory, memorySize } from './memory.js';
 import { contextOf, describeContext, describeBudget } from './context.js';
 import type { Change, Op, Opts, UpdateOp } from './types.js';
@@ -278,7 +279,19 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   let m;
 
   if (/^(?:ping|pong|hi|hello|hey)\b/i.test(first)) {
-    return { ops: [], directTool: null, reply: 'pong - symbolic endpoint online. Send a diff or a short command.', intent: 'ping' };
+    // Build the status line from the real patch history and the pending queue,
+    // so a greeting never claims "all quiet" while a question is open.
+    const last = lastApplied();
+    const open = pendingSize();
+    const historyBit = !last ? 'no patches in history'
+      : last.status === 'confirmed' ? 'last patch confirmed'
+      : 'last patch still planned, not confirmed';
+    const status = open > 0
+      ? `${open} ${open === 1 ? 'question' : 'questions'} open, ${historyBit}`
+      : `nothing open, ${historyBit}`;
+    const tail = open > 0 ? 'answer that first, or slide a diff in to work around it.'
+      : 'slide a diff in when you are ready.';
+    return { ops: [], directTool: null, reply: `pong. ${status}. ${tail}`, intent: 'ping' };
   }
   if (/^(?:help|usage|\?)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: HELP, intent: 'help' };
