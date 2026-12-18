@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIntent, isGreeting, greetingStreak, GREETING_LADDER, GREETING_CAP, pongFingerprint, shellVerdict } from '../src/intents.js';
-import { rememberPending, settlePending, resetPending } from '../src/pending.js';
-import { resetHistory, clearHistory } from '../src/history.js';
+import { resetPending } from '../src/pending.js';
+import { resetHistory } from '../src/history.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting, clearSessions, resetSessions } from '../src/sessions.js';
 import { config } from '../src/config.js';
 import { normalizeText } from '../src/normalize.js';
@@ -163,22 +163,6 @@ test('replace keeps a file target as a path, quoted text verbatim', () => {
 // Repeated-greeting handling
 // ---------------------------------------------------------------------------
 
-/** Build a message list: [system?, user(greeting), assistant(pong), user(greeting), …] */
-function msgsForStreak(streak: number): Record<string, any>[] {
-  const msgs: Record<string, any>[] = [];
-  for (let i = 0; i < streak; i++) {
-    msgs.push({ role: 'user', content: 'hi' });
-    // Simulate the pong reply that parseIntent would produce.
-    // For i===0 (first greeting): no fingerprint (streak===0 canonical reply).
-    // For i>0: include [fp:h0p0] to simulate the ladder reply.
-    const fp = i > 0 ? ` [fp:${pongFingerprint()}]` : '';
-    msgs.push({ role: 'assistant', content: i === 0 ? `pong. ${i===0 ? '' : ''}nothing open, no patches in history. slide a diff in when you are ready.` : `pong.${fp}` });
-  }
-  // The current (last) user message is the one being processed now.
-  msgs.push({ role: 'user', content: 'hi' });
-  return msgs;
-}
-
 /** Simulate a conversation with a diff in the middle to test streak reset. */
 function msgsDiffBetween(): Record<string, any>[] {
   return [
@@ -238,12 +222,12 @@ test('second greeting gets a different, drier reply with [fp:]', () => {
     { role: 'assistant', content: 'pong. nothing open, no patches in history. slide a diff in when you are ready.' },
     { role: 'user', content: 'hi' },
   ];
-  const streak = greetingStreak(msgs);
   // The first-greeting pong reply has no [fp:], so it contributes 0 to the count,
   // but the pair (assistant pong, user greeting) at i=1 still satisfies the
   // streak condition (no fp → not counted but doesn't break).
   // So streak === 0 for this list. To test the second reply we need the
   // second-pair to have [fp:] embedded. Simulate a full history:
+  assert.equal(greetingStreak(msgs), 0);
   const fp = pongFingerprint();
   const msgs2 = [
     { role: 'user', content: 'hi' },
@@ -272,7 +256,6 @@ test('streak resets after a diff is applied', () => {
 test('streak resets when state fingerprint changes', () => {
   resetPending();
   resetHistory();
-  const fpOld = pongFingerprint(); // h0p0 — no history, no pending
   // Simulate a history with a confirmed patch → different fp.
   const fpNew = 'h1p0'; // different state
   const msgs = [
