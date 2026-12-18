@@ -4,7 +4,7 @@
 
 import { normalizeText, isDiffLike, firstFencedDiff } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
-import { parseIntent, isGreeting, greetingStreak, GREETING_LADDER, GREETING_CAP } from './intents.js';
+import { parseIntent, isGreeting, greetingStreak } from './intents.js';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
@@ -344,17 +344,6 @@ function findEarlierDiff(messages: readonly WireMessage[], lastUserIdx: number):
     if (fenced) return { payload: fenced, source: m.role === 'assistant' ? 'assistant' : 'user-recall' };
   }
   return null;
-}
-
-/**
- * Repeated-greeting reply: returns a dry ladder entry when streak ≥ 1, or null
- * when streak is 0 (caller uses parseIntent's canonical first-greeting reply).
- */
-function repeatedGreetingReply(messages: readonly Record<string, any>[]): string | null {
-  const streak = greetingStreak(messages);
-  if (streak === 0) return null;
-  const idx = Math.min(streak, GREETING_CAP);
-  return GREETING_LADDER[idx] || GREETING_LADDER[GREETING_CAP];
 }
 
 /** How many consecutive greeting turns appear at the tail of the message list. */
@@ -1141,8 +1130,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         if (takeUndoneGreeting(sessionKey)) {
           return textResult("you can't undo a hi. I was there.", { ...meta, format: 'nl:ping' }, inTokens);
         }
-        const dry = repeatedGreetingReply(messages);
-        text = dry ?? ir.reply ?? 'pong.';
+        text = ir.reply || 'pong.';
       } else {
         clearUndoneGreeting(opts.sessionId || 'default');
         text = ir.intent === 'unknown' ? shortEcho(norm.text ?? '') : (ir.reply ?? '');
@@ -1165,11 +1153,8 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       if (takeUndoneGreeting(sessionKey)) {
         return textResult("you can't undo a hi. I was there.", { ...meta, format: 'nl:ping' }, inTokens);
       }
-      const dry = repeatedGreetingReply(messages);
-      if (dry) {
-        return textResult(dry, { ...meta, format: 'nl:ping' }, inTokens);
-      }
-      // streak === 0: fall through to the canonical full reply from parseIntent.
+      // parseIntent returns the canonical reply for streak 0 and the
+      // fingerprint-tagged ladder reply for streak ≥ 1.
       return textResult(intentResult.reply || 'pong.', { ...meta, format: 'nl:ping' }, inTokens);
     }
     // Any non-greeting, non-undo input silently clears the flag.

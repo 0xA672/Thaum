@@ -5,11 +5,12 @@
 // nearest package.json is the one rule that holds for a test in `test/`, a
 // compiled test in `dist/test/` and an installed CLI.
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let cached: string | null = null;
+let cachedVersion: string | null = null;
 
 /** Nearest ancestor directory that holds a package.json. */
 export function packageRoot(start?: string): string {
@@ -33,7 +34,17 @@ export function repoFile(...parts: string[]): string {
   return join(packageRoot(), ...parts);
 }
 
+/** The package version from package.json: the single source of truth. */
+export function packageVersion(): string {
+  if (cachedVersion === null) {
+    const raw = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
+    cachedVersion = String(raw.version ?? '');
+  }
+  return cachedVersion;
+}
+
 /** Test hook: forget the cached root. */
 export function resetPackageRoot(): void {
   cached = null;
+  cachedVersion = null;
 }

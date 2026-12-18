@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseIntent, isGreeting, greetingStreak, GREETING_LADDER, GREETING_CAP, pongFingerprint, shellVerdict } from '../src/intents.js';
+import { parseIntent, isGreeting, greetingStreak, canonicalPongReply, GREETING_LADDER, GREETING_CAP, pongFingerprint, shellVerdict } from '../src/intents.js';
 import { resetPending } from '../src/pending.js';
 import { resetHistory } from '../src/history.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting, clearSessions, resetSessions } from '../src/sessions.js';
@@ -214,34 +214,61 @@ test('first greeting reply is byte-for-byte the canonical form', () => {
   assert.ok(!r.reply!.includes('[fp:'));
 });
 
-test('second greeting gets a different, drier reply with [fp:]', () => {
+test('second greeting after the real canonical first reply gets a drier ladder reply with [fp:]', () => {
   resetPending();
   resetHistory();
+  const first = parseIntent(normalizeText('hi'), { greetingStreak: 0 });
+  assert.equal(first.reply, canonicalPongReply(), 'first reply is the canonical text');
   const msgs = [
     { role: 'user', content: 'hi' },
-    { role: 'assistant', content: 'pong. nothing open, no patches in history. slide a diff in when you are ready.' },
+    { role: 'assistant', content: first.reply! },
     { role: 'user', content: 'hi' },
   ];
-  // The first-greeting pong reply has no [fp:], so it contributes 0 to the count,
-  // but the pair (assistant pong, user greeting) at i=1 still satisfies the
-  // streak condition (no fp → not counted but doesn't break).
-  // So streak === 0 for this list. To test the second reply we need the
-  // second-pair to have [fp:] embedded. Simulate a full history:
-  assert.equal(greetingStreak(msgs), 0);
+  // The canonical first reply has no [fp:], but its text matches the canonical
+  // reply for the current state, so it counts as one prior greeting in the same
+  // state: the second consecutive hi reaches the ladder.
+  assert.equal(greetingStreak(msgs), 1);
   const fp = pongFingerprint();
-  const msgs2 = [
+  const r = parseIntent(normalizeText('hi'), { greetingStreak: 1 });
+  assert.equal(r.intent, 'ping');
+  assert.equal(r.reply, `${GREETING_LADDER[1]} [fp:${fp}]`);
+  assert.ok(r.reply!.includes('[fp:'));
+  assert.notEqual(r.reply, first.reply);
+});
+
+test('third greeting advances to the next ladder entry', () => {
+  resetPending();
+  resetHistory();
+  const canonical = canonicalPongReply();
+  const fp = pongFingerprint();
+  const msgs = [
     { role: 'user', content: 'hi' },
-    { role: 'assistant', content: 'pong. nothing open, no patches in history. slide a diff in when you are ready.' },
+    { role: 'assistant', content: canonical },
     { role: 'user', content: 'hi' },
-    { role: 'assistant', content: GREETING_LADDER[1] + ` [fp:${fp}]` },
+    { role: 'assistant', content: `${GREETING_LADDER[1]} [fp:${fp}]` },
     { role: 'user', content: 'hi' },
   ];
-  const streak2 = greetingStreak(msgs2);
-  assert.equal(streak2, 1, 'one repeat with matching fp → streak 1');
-  const r = parseIntent(normalizeText('hi'), { greetingStreak: streak2 });
-  assert.equal(r.intent, 'ping');
-  assert.ok(r.reply!.includes('[fp:'));
-  assert.notEqual(r.reply, 'pong. nothing open, no patches in history. slide a diff in when you are ready.');
+  assert.equal(greetingStreak(msgs), 2);
+  const r = parseIntent(normalizeText('hi'), { greetingStreak: 2 });
+  assert.equal(r.reply, `${GREETING_LADDER[2]} [fp:${fp}]`);
+});
+
+test('canonical reply from a different state resets the streak', () => {
+  resetPending();
+  resetHistory();
+  const stale = 'pong. nothing open, last patch confirmed. slide a diff in when you are ready.';
+  assert.notEqual(stale, canonicalPongReply(), 'stale summary differs from current canonical text');
+  const msgs = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: stale },
+    { role: 'user', content: 'hi' },
+  ];
+  // State summary in the historical canonical reply no longer matches the
+  // current state → streak reset to 0 (canonical reply again).
+  assert.equal(greetingStreak(msgs), 0);
+  const r = parseIntent(normalizeText('hi'), { greetingStreak: 0 });
+  assert.equal(r.reply, canonicalPongReply());
+  assert.ok(!r.reply!.includes('[fp:'));
 });
 
 test('streak resets after a diff is applied', () => {

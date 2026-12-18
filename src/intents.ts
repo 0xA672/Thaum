@@ -33,13 +33,14 @@ export function isGreeting(input: unknown): boolean {
 }
 
 // Deterministic, count-indexed reply ladder. Index 0 is reserved for the
-// canonical full reply produced by parseIntent when streak === 0. Indices
-// 1..GREETING_CAP are repeats: progressively drier and shorter, capping at the
-// last entry. Each repeat reply embeds the state fingerprint so that a changed
-// snapshot (patch history moved, pending queue changed) breaks the streak on
-// the next greeting turn — the streak is always re-derived from messages.
+// canonical full reply produced by canonicalPongReply when streak === 0.
+// Indices 1..GREETING_CAP are repeats: progressively drier and shorter, capping
+// at the last entry. Each repeat reply embeds the state fingerprint so that a
+// changed snapshot (patch history moved, pending queue changed) breaks the
+// streak on the next greeting turn — the streak is always re-derived from
+// messages.
 export const GREETING_LADDER: string[] = [
-  '', // slot 0: unused; parseIntent's reply is the canonical first reply
+  '', // slot 0: unused; canonicalPongReply is the canonical first reply
   'pong. again. nothing has moved.',
   'pong. still here, no change.',
   'pong. same state.',
@@ -61,6 +62,28 @@ export function pongFingerprint(): string {
 }
 
 /**
+ * The canonical first-greeting reply, byte-for-byte stable for a given state.
+ * It carries no [fp:] marker: instead it states the current state summary in
+ * prose, so greetingStreak can compare a canonical reply from history against
+ * the canonical reply for the current state to detect a state change.
+ */
+export function canonicalPongReply(): string {
+  // Build the status line from the real patch history and the pending queue,
+  // so a greeting never claims "all quiet" while a question is open.
+  const last = lastApplied();
+  const open = pendingSize();
+  const historyBit = !last ? 'no patches in history'
+    : last.status === 'confirmed' ? 'last patch confirmed'
+    : 'last patch still planned, not confirmed';
+  const status = open > 0
+    ? `${open} ${open === 1 ? 'question' : 'questions'} open, ${historyBit}`
+    : `nothing open, ${historyBit}`;
+  const tail = open > 0 ? 'answer that first, or slide a diff in to work around it.'
+    : 'slide a diff in when you are ready.';
+  return `pong. ${status}. ${tail}`;
+}
+
+/**
  * How many consecutive greeting turns appear at the tail of the message list,
  * not counting the current turn (the one being processed now).
  *
@@ -68,26 +91,31 @@ export function pongFingerprint(): string {
  * message that isGreeting(). The streak resets when:
  *   - the assistant reply is not a pong reply,
  *   - the user message is not a greeting,
- *   - the state fingerprint embedded in the pong reply differs from the
- *     current fingerprint (state changed → reset to 0).
+ *   - a repeat reply's [fp:] differs from the current fingerprint, or a
+ *     canonical reply's text differs from the canonical reply for the current
+ *     state (state changed → reset to 0).
  *
- * Pong replies without a fingerprint (the first-greeting canonical reply)
- * contribute 0 to the count but do not break a later streak element that has
- * a matching fingerprint — they are simply not counted.
+ * A canonical first-greeting reply has no [fp:], but its prose states the
+ * current state summary. Comparing it against canonicalPongReply() lets it
+ * count as one prior greeting in the same state, so the second consecutive
+ * greeting in a real conversation reaches the ladder. If its text differs,
+ * the state moved and the streak resets.
  *
- * This is derived purely from the message list, so undo, truncation, and
- * repair replay all see the same count without a separate mutable counter.
+ * This is derived purely from the message list and current state, so undo,
+ * truncation, and repair replay all see the same count without a separate
+ * mutable counter.
  */
 export function greetingStreak(messages: readonly Record<string, any>[]): number {
   if (!messages?.length) return 0;
   const curFp = pongFingerprint();
+  const canonical = canonicalPongReply();
   let count = 0;
   // Walk backward: the last message is the current user greeting.
   // Consecutive pattern: user(greet) ← assistant(pong) ← user(greet) ← assistant(pong) ← …
   // Starting at the last user message, walk backward two at a time:
   //   the user message must be a greeting,
   //   the assistant message before it must be a pong reply,
-  //   and the pong reply's [fp:] (if present) must match the current fingerprint.
+  //   and the pong reply must belong to the current state.
   let i = messages.length - 1;
   while (i >= 1) {
     const userMsg = messages[i];
@@ -101,8 +129,12 @@ export function greetingStreak(messages: readonly Record<string, any>[]): number
     if (m) {
       if (m[1] !== curFp) break; // state changed → reset
       count += 1;
+    } else {
+      // Canonical first-greeting reply: no fingerprint, but its text encodes
+      // the state summary. Same text → same state; different → reset.
+      if (pongText.trim() !== canonical) break;
+      count += 1;
     }
-    // No fingerprint: first-greeting canonical reply; contributes 0, does not break.
     i -= 2;
   }
   return count;
@@ -385,25 +417,13 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   let m;
 
   if (isGreeting(norm.text)) {
-    // Build the status line from the real patch history and the pending queue,
-    // so a greeting never claims "all quiet" while a question is open.
-    const last = lastApplied();
-    const open = pendingSize();
-    const historyBit = !last ? 'no patches in history'
-      : last.status === 'confirmed' ? 'last patch confirmed'
-      : 'last patch still planned, not confirmed';
-    const status = open > 0
-      ? `${open} ${open === 1 ? 'question' : 'questions'} open, ${historyBit}`
-      : `nothing open, ${historyBit}`;
-    const tail = open > 0 ? 'answer that first, or slide a diff in to work around it.'
-      : 'slide a diff in when you are ready.';
     const fp = pongFingerprint();
     const streak: number = opts.greetingStreak ?? 0;
     // Index 0 = first greeting: canonical full reply, no fingerprint marker.
     // Index 1..: progressively drier ladder entries, each tagged with [fp:…]
     // so the next call can verify state has not moved.
     if (streak === 0) {
-      return { ops: [], directTool: null, reply: `pong. ${status}. ${tail}`, intent: 'ping' };
+      return { ops: [], directTool: null, reply: canonicalPongReply(), intent: 'ping' };
     }
     const idx = Math.min(streak, GREETING_CAP);
     const dry = GREETING_LADDER[idx] || GREETING_LADDER[GREETING_CAP];

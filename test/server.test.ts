@@ -4,6 +4,10 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAppServer } from '../src/server.js';
+import { canonicalPongReply, GREETING_LADDER } from '../src/intents.js';
+import { resetPending } from '../src/pending.js';
+import { resetHistory } from '../src/history.js';
+import { resetSessions } from '../src/sessions.js';
 
 const fn = (name: string, props: string[], required: string[] = []): Record<string, any> => ({
   type: 'function',
@@ -442,6 +446,35 @@ test('a pathless hunk is located over HTTP, and ambiguity asks with the question
   assert.equal(editArgs.path, 'b.js');
   assert.match(editArgs.oldString, /const shared = 2;/);
   assert.match(editArgs.newString, /const shared = 20;/);
+});
+
+test('sequential greetings over HTTP with growing history climb the ladder', async () => {
+  resetPending();
+  resetHistory();
+  resetSessions();
+  const messages: Record<string, any>[] = [];
+  const replies: string[] = [];
+  for (let turn = 0; turn < 4; turn += 1) {
+    messages.push({ role: 'user', content: 'hi' });
+    const body = await (await post('/v1/chat/completions', {
+      model: 'symbolic-edit',
+      messages: [...messages],
+      tools: TOOLS,
+    })).json();
+    const content = body.choices[0].message.content;
+    replies.push(content);
+    messages.push({ role: 'assistant', content });
+  }
+  // First greeting stays byte-for-byte canonical and carries no fingerprint.
+  assert.equal(replies[0], canonicalPongReply());
+  assert.equal(replies[0], 'pong. nothing open, no patches in history. slide a diff in when you are ready.');
+  assert.ok(!replies[0]!.includes('[fp:'));
+  // Second greeting ladders, third and fourth advance, each tagged with the
+  // state fingerprint so the next turn can verify the state did not move.
+  assert.equal(replies[1], `${GREETING_LADDER[1]} [fp:h0p0]`);
+  assert.equal(replies[2], `${GREETING_LADDER[2]} [fp:h0p0]`);
+  assert.equal(replies[3], `${GREETING_LADDER[3]} [fp:h0p0]`);
+  assert.equal(messages.length, 8);
 });
 
 test('a unique pathless hunk resolves to an edit with no question', async () => {
