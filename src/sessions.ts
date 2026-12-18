@@ -3,9 +3,19 @@
 // so we keep the last few turns keyed by the response id we returned.
 
 import { createLru } from './cache.js';
-
 const TTL_MS = 30 * 60 * 1000;
 const SESSIONS = createLru<{ messages: unknown[]; at: number }>(32);
+
+/**
+ * Session-scoped "an undone greeting is pending" flag.
+ *
+ * A single boolean per session key: when an explicit user undo removes a
+ * greeting turn (and no non-greeting turn), it is set. The next greeting in
+ * the same session consumes it and returns the easter-egg line. Any other
+ * input, or a session clear/reset, erases it. It is intentionally not a
+ * counter, not a list, and not a general memory of deleted content.
+ */
+const UNDONE_GREETING = new Map<string, boolean>();
 
 export function rememberSession(id: unknown, messages: unknown[]): void {
   if (!id) return;
@@ -22,8 +32,44 @@ export function recallSession(id: unknown): unknown[] | null {
 
 export function clearSessions(): void {
   SESSIONS.clear();
+  UNDONE_GREETING.clear();
 }
 
 export function sessionCount(): number {
   return SESSIONS.size;
+}
+
+// ---------------------------------------------------------------------------
+// Undone-greeting flag
+// ---------------------------------------------------------------------------
+
+/** Set the flag for this session. Call only from an explicit user undo. */
+export function setUndoneGreeting(session: string): void {
+  if (session) UNDONE_GREETING.set(session, true);
+}
+
+/**
+ * Check and consume the flag. Returns true exactly once; a second call in the
+ * same session (or after any intervening non-greeting input cleared it)
+ * returns false.
+ */
+export function takeUndoneGreeting(session: string): boolean {
+  if (!session) return false;
+  const hit = UNDONE_GREETING.get(session);
+  if (hit) {
+    UNDONE_GREETING.delete(session);
+    return true;
+  }
+  return false;
+}
+
+/** Clear the flag without consuming it (non-greeting input, clear, reset). */
+export function clearUndoneGreeting(session: string): void {
+  if (session) UNDONE_GREETING.delete(session);
+}
+
+/** Test hook: forget everything, including the undone-greeting flags. */
+export function resetSessions(): void {
+  SESSIONS.clear();
+  UNDONE_GREETING.clear();
 }

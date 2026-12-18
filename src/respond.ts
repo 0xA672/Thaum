@@ -4,10 +4,11 @@
 
 import { normalizeText, isDiffLike, firstFencedDiff } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
-import { parseIntent } from './intents.js';
+import { parseIntent, isGreeting, greetingStreak, GREETING_LADDER, GREETING_CAP } from './intents.js';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
+import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting } from './sessions.js';
 import { anchorOps, verifyOps, candidateTexts, locate } from './anchors.js';
 import {
   resolveUnresolved, applySelections, selectFromAnswer, describeQuestions, needsOccurrenceCheck,
@@ -344,6 +345,21 @@ function findEarlierDiff(messages: readonly WireMessage[], lastUserIdx: number):
   }
   return null;
 }
+
+/**
+ * Repeated-greeting reply: returns a dry ladder entry when streak ≥ 1, or null
+ * when streak is 0 (caller uses parseIntent's canonical first-greeting reply).
+ */
+function repeatedGreetingReply(messages: readonly Record<string, any>[]): string | null {
+  const streak = greetingStreak(messages);
+  if (streak === 0) return null;
+  const idx = Math.min(streak, GREETING_CAP);
+  return GREETING_LADDER[idx] || GREETING_LADDER[GREETING_CAP];
+}
+
+/** How many consecutive greeting turns appear at the tail of the message list. */
+// (greetingStreak is imported from intents.js — derived purely from messages,
+//  so undo / truncation / repair replay all see the same count.)
 
 function pickPayload(messages: readonly WireMessage[], hist: History): { payload: string; source: string } {
   const lastUserIdx = hist.lastUserIdx;
@@ -1118,9 +1134,19 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     } else if (model.includes('echo')) {
       text = shortEcho(norm.text);
     } else {
-      const ir = parseIntent(norm, runOpts);
+      const ir = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages) });
       meta.intent = ir.intent;
-      text = ir.intent === 'unknown' ? shortEcho(norm.text ?? '') : (ir.reply ?? '');
+      if (ir.intent === 'ping') {
+        const sessionKey = opts.sessionId || 'default';
+        if (takeUndoneGreeting(sessionKey)) {
+          return textResult("you can't undo a hi. I was there.", { ...meta, format: 'nl:ping' }, inTokens);
+        }
+        const dry = repeatedGreetingReply(messages);
+        text = dry ?? ir.reply ?? 'pong.';
+      } else {
+        clearUndoneGreeting(opts.sessionId || 'default');
+        text = ir.intent === 'unknown' ? shortEcho(norm.text ?? '') : (ir.reply ?? '');
+      }
       meta.format = `nl:${ir.intent}`;
     }
     return textResult(text, { ...meta, ops: parsed.ops.length }, inTokens);
@@ -1130,8 +1156,24 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   let anchorTexts = askTexts ? mergeAnchorTexts(hist.fileTexts, askTexts) : hist.fileTexts;
   let intentResult = null;
   if (!askOps && !ops.length) {
-    intentResult = parseIntent(norm, runOpts);
+    intentResult = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages) });
     meta.intent = intentResult.intent;
+    // Repeated greeting in the main path: use the dry ladder entry from messages.
+    if (intentResult.intent === 'ping') {
+      const sessionKey = opts.sessionId || 'default';
+      // Easter egg: consume the undone-greeting flag before the normal ladder.
+      if (takeUndoneGreeting(sessionKey)) {
+        return textResult("you can't undo a hi. I was there.", { ...meta, format: 'nl:ping' }, inTokens);
+      }
+      const dry = repeatedGreetingReply(messages);
+      if (dry) {
+        return textResult(dry, { ...meta, format: 'nl:ping' }, inTokens);
+      }
+      // streak === 0: fall through to the canonical full reply from parseIntent.
+      return textResult(intentResult.reply || 'pong.', { ...meta, format: 'nl:ping' }, inTokens);
+    }
+    // Any non-greeting, non-undo input silently clears the flag.
+    clearUndoneGreeting(opts.sessionId || 'default');
     // A harness without an ask tool gets the question as text, so the reply is an
     // ordinary user message ("2", "src/a.js", "all", "yes"). An unrecognised
     // message or an acknowledgement can answer an open question; a real command
@@ -1154,6 +1196,24 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   if (!askOps && !ops.length) {
     if (intentResult && intentResult.intent === 'undo') {
       const undoOps = sanitizeOps(intentResult.ops ?? [], warnings, opts);
+      // Easter egg: an explicit undo that removes only a greeting turn (no patch
+      // was reversed) sets a session-scoped flag, so the next greeting can say
+      // so. We check that the previous user turn was a greeting and that the
+      // undo produced no ops (i.e. nothing was actually reversed).
+      const sessionKey = opts.sessionId || 'default';
+      const prevUserIdx = (() => {
+        for (let i = hist.lastUserIdx - 1; i >= 0; i -= 1) {
+          if (messages[i]?.role === 'user') return i;
+        }
+        return -1;
+      })();
+      const prevWasGreeting = prevUserIdx >= 0 && isGreeting(textOf(messages[prevUserIdx]));
+      if (!undoOps.length && prevWasGreeting) {
+        setUndoneGreeting(sessionKey);
+      } else if (undoOps.length) {
+        // The undo reversed a real patch — clear the flag silently.
+        clearUndoneGreeting(sessionKey);
+      }
       if (!undoOps.length) {
         return textResult(
           intentResult.reply || 'No confirmed patch to undo.',
