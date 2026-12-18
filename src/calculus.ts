@@ -20,7 +20,7 @@ import {
   type Claim, type EvidenceRef,
   proven, observed, unknown, contradicted, allOf,
 } from './claim.js';
-import type { Hunk, Op, UpdateOp } from './types.js';
+import type { Change, Hunk, Op, UpdateOp } from './types.js';
 
 const sha256 = (text: unknown): string => createHash('sha256').update(String(text ?? '')).digest('hex');
 
@@ -438,26 +438,20 @@ export interface ComposeResult {
   reason?: string;
 }
 
-function singleContiguousReplace(hunk: Hunk): { old: string; next: string } | null {
-  const changes = hunk.changes || [];
-  if (!changes.length) return null;
-  // Conservative shape: only '-' lines then '+' lines, at least one of each.
-  let sawAdd = false;
-  let del = 0;
-  let add = 0;
-  for (const c of changes) {
-    if (c.type === 'del') {
-      if (sawAdd) return null;
-      del += 1;
-    } else if (c.type === 'add') {
-      sawAdd = true;
-      add += 1;
-    } else {
-      return null;
-    }
-  }
-  if (!del || !add) return null;
-  return { old: hunkOld(hunk), next: hunkNew(hunk) };
+function lineDiffChanges(oldText: string, newText: string): Change[] {
+  const oldLines = oldText.split('\n');
+  const newLines = newText.split('\n');
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < oldLines.length - prefix && suffix < newLines.length - prefix
+    && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) suffix += 1;
+  const changes: Change[] = [];
+  for (let i = 0; i < prefix; i += 1) changes.push({ type: 'ctx', text: oldLines[i]! });
+  for (let i = prefix; i < oldLines.length - suffix; i += 1) changes.push({ type: 'del', text: oldLines[i]! });
+  for (let i = prefix; i < newLines.length - suffix; i += 1) changes.push({ type: 'add', text: newLines[i]! });
+  for (let i = oldLines.length - suffix; i < oldLines.length; i += 1) changes.push({ type: 'ctx', text: oldLines[i]! });
+  return changes;
 }
 
 /**
@@ -467,12 +461,13 @@ function singleContiguousReplace(hunk: Hunk): { old: string; next: string } | nu
  *   * write(path, c1) then write(path, c2)  ⇒ write(path, c2), provided both
  *     write the same path and the intervening op is the adjacent one;
  *   * add(path) then delete(path)           ⇒ empty (identity), same path;
- *   * update(path, A→B) then update(path, B→C) ⇒ update(path, A→C), only when
- *     both are single contiguous replacements on the same single path, neither
- *     is replaceAll, the first hunk's new text is exactly the second hunk's old
- *     text, and the state proves the first old text has a single occurrence
- *     that precedes any other occurrence of B (or the state is unavailable, in
- *     which case the reduction is NOT claimed and the sequential pair is kept).
+ *   * update(path, A→B) then update(path, B→C) ⇒ update(path, A→C), when both
+ *     are single-hunk updates on the same single path, neither is replaceAll,
+ *     the first hunk's new text is exactly the second hunk's old text, and the
+ *     state proves the first old text has a single occurrence that precedes any
+ *     other occurrence of B (or the state is unavailable, in which case the
+ *     reduction is NOT claimed and the sequential pair is kept). Context lines
+ *     are preserved by a line diff of A against C.
  *
  * Otherwise the composition stays sequential when the two are independent
  * (disjoint paths), is `unknown` when interaction is unproven, and `undefined`
@@ -512,9 +507,9 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
     const ua = a as UpdateOp;
     const ub = b as UpdateOp;
     if (ua.replaceAll !== true && ub.replaceAll !== true && ua.hunks?.length === 1 && ub.hunks?.length === 1) {
-      const ra = singleContiguousReplace(ua.hunks[0]);
-      const rb = singleContiguousReplace(ub.hunks[0]);
-      if (ra && rb && ra.next === rb.old && ra.old !== ra.next && rb.old !== rb.next) {
+      const ra = { old: hunkOld(ua.hunks[0]!), next: hunkNew(ua.hunks[0]!) };
+      const rb = { old: hunkOld(ub.hunks[0]!), next: hunkNew(ub.hunks[0]!) };
+      if (ra.next === rb.old && ra.old !== ra.next && rb.old !== rb.next) {
         // The side condition: B = ra.next must not have an occurrence before
         // the replaced A, otherwise the second replacement could hit an earlier B.
         const path = pa.paths[0];
@@ -530,10 +525,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
             if (aCount === 1) {
               const reducedHunk: Hunk = {
                 ...ua.hunks[0],
-                changes: [
-                  ...ra.old.split('\n').map((text) => ({ type: 'del' as const, text })),
-                  ...rb.next.split('\n').map((text) => ({ type: 'add' as const, text })),
-                ],
+                changes: lineDiffChanges(ra.old, rb.next),
               };
               const reduced: Op = { ...ua, hunks: [reducedHunk] };
               return {

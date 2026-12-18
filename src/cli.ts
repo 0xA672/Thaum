@@ -16,11 +16,18 @@
 //   thaum --print-config | --version
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
-import { resolve, join } from 'node:path';
+import { resolve, join, relative, isAbsolute } from 'node:path';
 import { config, MODELS } from './config.js';
 import { repoFile } from './paths.js';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
+import type { Op } from './types.js';
+import { buildPlan, optimizePlan } from './plan.js';
+import { buildDependencyGraph, composePatches, type PatchSet } from './conflict.js';
+import {
+  renameSymbol, extractFunction, inlineFunction, type RefactorResult,
+} from './refactor.js';
+import { touchedPaths, type CalculusState } from './calculus.js';
 import { planCalls, canonicalPatch, toUnified, DEFAULT_TOOLS } from './tool-adapter.js';
 import type { PlanResult } from './tool-adapter.js';
 
@@ -58,6 +65,11 @@ usage:
   thaum normalize <file|-> [--explain]    print the cleaned-up diff
   thaum parse <file|-> [--explain]        print format, ops and planned calls
   thaum review <file|->                   deterministic lint of the diff
+  thaum plan <file|-> [--optimize]        build and print a PatchPlan IR (digest, conditions)
+  thaum conflict <diff>...                prove patch independence or report conflict witnesses
+  thaum refactor rename <file> <from> <to>
+  thaum refactor extract <file> <start> <end> <name> [--params a,b]
+  thaum refactor inline <file> <name>     symbolic refactorings (certificate + inverse)
   thaum init                              scaffold thaum.json and .gitignore
   thaum --print-config                    show effective configuration
   thaum --version
@@ -93,6 +105,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--accept') opts.accept = Number(argv[++i]);
     else if (a === '--min-evidence') opts.minEvidence = Number(argv[++i]);
     else if (a === '--json') opts.json = true;
+    else if (a === '--optimize') opts.optimize = true;
+    else if (a === '--write') opts.write = true;
+    else if (a === '--allow-exported') opts.allowExported = true;
+    else if (a === '--allow-warnings') opts.allowWarnings = true;
+    else if (a === '--params') opts.params = argv[++i];
     else if (a === '--explain') opts.explain = true;
     else if (a === '--force') opts.force = true;
     else if (a === '--actor') opts.actor = argv[++i];
@@ -504,6 +521,182 @@ function cmdReview(opts: ParsedArgs) {
   if (!report.ok) process.exitCode = 1;
 }
 
+/** Snapshot the touched files from disk for calculus/plan condition checks. */
+function diskStateFor(ops: readonly Op[], root: string): CalculusState {
+  const files: Record<string, string | null> = {};
+  for (const op of ops) {
+    for (const path of touchedPaths(op).paths) {
+      const full = resolve(root, path);
+      const rel = relative(root, full);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+      try {
+        files[path] = existsSync(full) ? readFileSync(full, 'utf8') : null;
+      } catch {
+        // Unreadable content stays unknown (not recorded as absent).
+      }
+    }
+  }
+  return { files };
+}
+
+function cmdPlan(opts: ParsedArgs) {
+  const file = opts._[1];
+  if (!file) fail('plan needs a diff file (or - for stdin)');
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const parsed = parseAny(normalizeText(readInput(file), cfg), cfg);
+  const state = diskStateFor(parsed.ops, root);
+  const base = buildPlan(parsed.ops, { state });
+  const optimized = opts.optimize ? optimizePlan(base, { state }) : null;
+  const plan = optimized ? optimized.plan : base;
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({
+      format: parsed.format,
+      plan,
+      optimization: optimized ? optimized.optimization : null,
+      warnings: parsed.warnings,
+    }, null, 2)}\n`);
+    return;
+  }
+  const lines = [
+    `format: ${parsed.format}`,
+    `ops: ${plan.ops.length}`,
+    `preconditions: ${plan.preconditions.length}  postconditions: ${plan.postconditions.length}`,
+    `dependencies: ${plan.dependencies.length}`,
+    `expected hashes: ${Object.keys(plan.expectedHashes).length}`,
+    `rollback: ${plan.rollbackStrategy.kind} (${plan.rollbackStrategy.claim.status})`,
+    `certificates: ${plan.certificates?.length ?? 0}`,
+    `digest: ${plan.digest}`,
+  ];
+  if (optimized) {
+    lines.push(`optimize: ${optimized.optimization.changed ? 'changed' : 'unchanged'} (${optimized.optimization.status}, ${optimized.optimization.claim.status})`);
+  }
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function cmdConflict(opts: ParsedArgs) {
+  const files = opts._.slice(1);
+  if (!files.length) fail('conflict needs at least one diff file');
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const patches: PatchSet[] = [];
+  const allOps: Op[] = [];
+  for (const f of files) {
+    const parsed = parseAny(normalizeText(readInput(f), cfg), cfg);
+    patches.push({ id: f, ops: parsed.ops });
+    allOps.push(...parsed.ops);
+  }
+  const state = diskStateFor(allOps, root);
+  const graph = buildDependencyGraph(patches, state);
+  const composition = composePatches(patches, state);
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ graph, composition }, null, 2)}\n`);
+  } else {
+    const lines = [
+      `patches: ${patches.map((p) => `${p.id} (${p.ops.length} op${p.ops.length === 1 ? '' : 's'})`).join(', ')}`,
+      `conflicts: ${graph.conflicts.length}`,
+      ...graph.conflicts.map((w) => `  - ${w.kind}: ${w.reason}${w.range ? ` [${w.range[0]}-${w.range[1]}]` : ''}`),
+      `edges: ${graph.edges.length}`,
+      ...graph.edges.map((e) => `  - ${e.from} -> ${e.to}: ${e.relation} (${e.reason})`),
+      `composition: ${composition.status}`,
+      `claim: ${composition.claim.status}${composition.claim.reason ? ` (${composition.claim.reason})` : ''}`,
+    ];
+    process.stdout.write(`${lines.join('\n')}\n`);
+  }
+  if (graph.conflicts.length || composition.status === 'conflict') process.exitCode = 1;
+}
+
+function cmdRefactor(opts: ParsedArgs) {
+  const sub = opts._[1];
+  const fileArg = opts._[2];
+  if (!sub || !fileArg) fail('usage: thaum refactor rename|extract|inline <file> ...');
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const full = resolve(root, fileArg);
+  const relPath = relative(root, full).replace(/\\/g, '/');
+  if (!relPath || relPath.startsWith('..') || isAbsolute(relPath)) {
+    fail(`refactor target ${fileArg} is outside the root`);
+  }
+  let text: string;
+  try {
+    text = readFileSync(full, 'utf8');
+  } catch (err) {
+    fail(`cannot read ${fileArg}: ${(err as Error).message}`);
+  }
+  const files = { [relPath]: text };
+  let result: RefactorResult;
+  if (sub === 'rename') {
+    const from = opts._[3];
+    const to = opts._[4];
+    if (!from || !to) fail('usage: thaum refactor rename <file> <from> <to>');
+    result = renameSymbol({
+      transform: 'rename', files, file: relPath, from, to,
+      allowExported: opts.allowExported === true,
+      allowWarnings: opts.allowWarnings === true,
+    });
+  } else if (sub === 'extract') {
+    const start = Number(opts._[3]);
+    const end = Number(opts._[4]);
+    const name = opts._[5];
+    if (!Number.isFinite(start) || !Number.isFinite(end) || !name) {
+      fail('usage: thaum refactor extract <file> <startLine> <endLine> <name> [--params a,b]');
+    }
+    const params = String(opts.params || '').split(',').map((s) => s.trim()).filter(Boolean);
+    result = extractFunction({
+      transform: 'extract', files, file: relPath, startLine: start, endLine: end, name, params,
+      allowWarnings: opts.allowWarnings === true,
+    });
+  } else if (sub === 'inline') {
+    const name = opts._[3];
+    if (!name) fail('usage: thaum refactor inline <file> <name>');
+    result = inlineFunction({
+      transform: 'inline', files, file: relPath, name,
+      allowWarnings: opts.allowWarnings === true,
+    });
+  } else {
+    return fail(`unknown refactor transform: ${sub}`);
+  }
+  let applied: unknown = null;
+  if (opts.write) {
+    if (result.status !== 'proven') {
+      fail(`refusing to write: ${result.status} — ${result.reasons.join('; ')}`, 2);
+    }
+    const audit = auditOps(result.ops, cfg);
+    if (audit.blocking.length) fail(`refusing to write: ${audit.blocking.join('; ')}`, 2);
+    const writeResult = applyOpsToDisk(result.ops, { root });
+    if (writeResult.errors.length || writeResult.blocked) {
+      fail(`apply failed: ${writeResult.errors.join('; ') || 'blocked'}`);
+    }
+    applied = writeResult;
+  }
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({
+      transform: result.transform,
+      status: result.status,
+      claim: result.claim,
+      reasons: result.reasons,
+      files: Object.fromEntries(result.files),
+      ops: result.ops,
+      inverse: result.inverse,
+      inverseClaim: result.inverseClaim,
+      certificate: result.certificate,
+      applied,
+    }, null, 2)}\n`);
+    return;
+  }
+  const lines = [
+    `transform: ${result.transform}`,
+    `status: ${result.status}`,
+    `claim: ${result.claim.status}${result.claim.reason ? ` (${result.claim.reason})` : ''}`,
+    ...result.reasons.map((r) => `reason: ${r}`),
+    `certificate: ${result.certificate.sha256}`,
+    `inverse: ${result.inverseClaim.status}`,
+    `ops: ${result.ops.length}`,
+  ];
+  if (applied) lines.push('applied: yes');
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
 function cmdInit() {
   const cwd = process.cwd();
   const file = join(cwd, 'thaum.json');
@@ -592,6 +785,9 @@ function main() {
     case 'normalize': return cmdNormalize(opts);
     case 'parse': return cmdParse(opts);
     case 'review': return cmdReview(opts);
+    case 'plan': return cmdPlan(opts);
+    case 'conflict': return cmdConflict(opts);
+    case 'refactor': return cmdRefactor(opts);
     case 'init': return cmdInit();
     case undefined: {
       process.stdout.write(`${HELP}\n`);

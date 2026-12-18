@@ -22,8 +22,8 @@ import {
   proven, unknown, contradicted, allOf, isKnown,
 } from './claim.js';
 import {
-  invertOps, snapshotOf, touchedPaths,
-  type CalculusState,
+  invertOps, snapshotOf, touchedPaths, composeSequence,
+  type CalculusState, type ComposeResult, type ComposeStatus,
 } from './calculus.js';
 import {
   buildCertificates, verifyCertificates, certificateDigest,
@@ -525,4 +525,102 @@ export function verifyPlan(
 /** True when a verification is a full pass; unknown is never a pass. */
 export function planVerified(report: PlanVerification): boolean {
   return report.ok && isKnown(report.preconditions) && isKnown(report.postconditions);
+}
+
+/* ------------------------------- optimizer -------------------------------- */
+
+export interface PlanOptimization {
+  changed: boolean;
+  status: ComposeStatus;
+  claim: Claim<boolean>;
+  originalDigest: string;
+  steps: ComposeResult[];
+  warnings: string[];
+}
+
+export interface PlanOptimizationResult {
+  plan: PatchPlan;
+  optimization: PlanOptimization;
+}
+
+export interface OptimizePlanOptions {
+  /** Current file state; needed to prove the side conditions of reductions. */
+  state?: CalculusState;
+  /**
+   * Carry the original pre/postconditions verbatim instead of re-deriving them
+   * for the reduced ops. Off by default: a reduction changes which intermediate
+   * conditions are meaningful, so the derived set is the sound default.
+   */
+  preserveConditions?: boolean;
+}
+
+/**
+ * Strictly reduce a plan using the patch calculus.
+ *
+ * Reductions are applied only when every composition step is `proven` (for
+ * example, a replace chain A→B→C when the unique-A-before-B side condition is
+ * established against the state). Unknown/undefined compositions leave the plan
+ * untouched: the optimizer never merges operations on string similarity alone,
+ * and it never silently drops an unproven step.
+ */
+export function optimizePlan(
+  plan: PatchPlan | null | undefined,
+  options: OptimizePlanOptions = {},
+): PlanOptimizationResult {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.ops)) {
+    const claim = unknown<boolean>('plan is not structurally valid');
+    return {
+      plan: plan as PatchPlan,
+      optimization: {
+        changed: false,
+        status: 'undefined',
+        claim,
+        originalDigest: '',
+        steps: [],
+        warnings: [claim.reason || 'plan is not structurally valid'],
+      },
+    };
+  }
+  const originalDigest = typeof plan.digest === 'string' ? plan.digest : planDigest(plan);
+  const sequence = composeSequence(plan.ops, options.state);
+  const unchanged = (): PlanOptimizationResult => ({
+    plan,
+    optimization: {
+      changed: false,
+      status: sequence.status,
+      claim: sequence.claim,
+      originalDigest,
+      steps: sequence.steps,
+      warnings: sequence.warnings,
+    },
+  });
+  if (sequence.status === 'undefined' || sequence.claim.status !== 'proven') {
+    return unchanged();
+  }
+  if (canonicalJson(sequence.ops) === canonicalJson(plan.ops)) {
+    return unchanged();
+  }
+  const rebuilt = buildPlan(sequence.ops, {
+    state: options.state,
+    expectedHashes: plan.expectedHashes,
+    ...(options.preserveConditions
+      ? {
+        preconditions: plan.preconditions,
+        postconditions: plan.postconditions,
+        dependencies: plan.dependencies,
+      }
+      : {}),
+    certificates: plan.certificates !== undefined,
+  });
+  return {
+    plan: rebuilt,
+    optimization: {
+      changed: true,
+      status: sequence.status,
+      claim: sequence.claim,
+      originalDigest,
+      steps: sequence.steps,
+      warnings: sequence.warnings,
+    },
+  };
 }
