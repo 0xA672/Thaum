@@ -37,9 +37,8 @@ export function sensitiveReason(path: unknown): string | null {
 
 /** Mask a matched secret so warnings never echo the credential itself. */
 export function maskSecret(match: unknown): string {
-  const s = String(match);
-  if (s.length <= 8) return '***';
-  return `${s.slice(0, 4)}…${s.slice(-2)}`;
+  void match;
+  return '***';
 }
 
 interface AddedLine {

@@ -55,6 +55,18 @@ const TRUNCATION = [
 /** True when a tool result looks like it was cut off by the harness. */
 export function isTruncated(text: unknown): boolean {
   const s = String(text ?? '');
+  if (!s) return false;
+  // Every marker is anchored at the end and ends with ']', ')' or '>'; checking
+  // the last non-space character turns the common case into one char compare.
+  let end = s.length - 1;
+  while (end >= 0) {
+    const code = s.charCodeAt(end);
+    if (code === 32 || code === 9 || code === 10 || code === 13) { end -= 1; continue; }
+    break;
+  }
+  if (end < 0) return false;
+  const last = s.charCodeAt(end);
+  if (last !== 93 && last !== 41 && last !== 62) return false;
   return TRUNCATION.some((re) => re.test(s));
 }
 
@@ -123,23 +135,20 @@ export function countOccurrences(haystack: unknown, needle: unknown): number {
   const hay = String(haystack ?? '');
   const target = String(needle ?? '');
   if (!target) return 0;
-  const starts = new Set<number>();
+  // Every hit resumes on the line after the previous one, so each hit is a
+  // distinct line-start placement and counting hits counts them directly. The
+  // old Set plus from-zero line scan made this quadratic on many matches.
+  let count = 0;
   let i = 0;
   while ((i = hay.indexOf(target, i)) !== -1) {
-    starts.add(lineStartOf(hay, i));
+    count += 1;
     // Every further hit on this line maps to the same start, so resume at the
     // next line instead of rescanning the rest of this one.
     const nl = hay.indexOf('\n', i);
     if (nl === -1) break;
     i = nl + 1;
   }
-  return starts.size;
-}
-
-function lineStartOf(text: string, byteIndex: number): number {
-  let line = 0;
-  for (let i = 0; i < byteIndex && i < text.length; i += 1) if (text[i] === '\n') line += 1;
-  return line;
+  return count;
 }
 
 /** The key function for one unification tier: whitespace-freedom, declared. */
@@ -242,11 +251,17 @@ export function locate(fileText: unknown, oldString: unknown, opts: Opts = {}): 
   };
 
   const exactStarts: number[] = [];
-  const seen = new Set<number>();
   let i = 0;
+  let lineNo = 0;
+  let scanned = 0;
   while ((i = text.indexOf(old, i)) !== -1) {
-    const start = lineStartOf(text, i);
-    if (!seen.has(start)) { seen.add(start); exactStarts.push(start); }
+    // Advance the line counter only over bytes not seen before: each hit is on
+    // a later line than the previous one, so the total scan stays linear.
+    while (scanned < i) {
+      if (text.charCodeAt(scanned) === 10) lineNo += 1;
+      scanned += 1;
+    }
+    exactStarts.push(lineNo);
     // Hits further along this line share the start above; skip to the next line.
     const nl = text.indexOf('\n', i);
     if (nl === -1) break;
@@ -655,8 +670,13 @@ export function verifyOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
     if (op.kind === 'add' || op.kind === 'write') {
       const all = textsFor(fileTexts, path);
       const texts = all.filter((t) => !isTruncated(t));
-      if (texts.length) { confirmed.push(path); applied.push(path); continue; }
-      if (all.length) problems.push({ path, reason: TRUNCATED_REASON });
+      if (!texts.length) {
+        if (all.length) problems.push({ path, reason: TRUNCATED_REASON });
+        continue;
+      }
+      const want = normHash(String(op.content ?? ''));
+      if (texts.some((t) => normHash(t) === want)) { confirmed.push(path); applied.push(path); continue; }
+      problems.push({ path, reason: 'the file content does not match what was written' });
       continue;
     }
     if (op.kind !== 'update') continue;

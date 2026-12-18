@@ -3,7 +3,7 @@
 // A `thaum.json` in the working directory (or SYMBOLIC_CONFIG) can override any
 // of them, so per-project settings do not have to be exported in a shell.
 import { readFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, relative, isAbsolute } from 'node:path';
 import type { Opts } from './types.js';
 
 const env = process.env;
@@ -205,7 +205,18 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   const verify = headers['x-symbolic-verify'];
   if (verify !== undefined) out.verify = bool(verify, out.verify);
   const root = headers['x-symbolic-root'];
-  if (root) out.root = String(root);
+  if (root) {
+    const requested = String(root);
+    if (!base.root) {
+      out.root = requested;
+    } else {
+      const baseRoot = resolve(String(base.root));
+      const abs = resolve(baseRoot, requested);
+      const rel = relative(baseRoot, abs);
+      // A request may pick a root inside the configured one, never widen it.
+      if (!rel.startsWith('..') && !isAbsolute(rel)) out.root = abs;
+    }
+  }
   const lang = headers['x-symbolic-lang'];
   if (lang) out.lang = String(lang);
   const variant = headers['x-symbolic-variant'];

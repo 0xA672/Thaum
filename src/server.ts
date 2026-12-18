@@ -28,13 +28,13 @@ import {
 import { reverseOps } from './reverse.js';
 import { reviewOps, reviewText } from './review.js';
 import { recallSession, rememberSession } from './sessions.js';
-import { lastConfirmed } from './history.js';
+import { lastConfirmed, undoTargets } from './history.js';
 import {
   recordOutcome, recordFeedback, snapshot as metricsSnapshot,
   prometheus, summary as metricsSummary, flush as flushMetrics,
 } from './metrics.js';
 
-const VERSION = '1.5.9';
+const VERSION = '1.5.10';
 
 /** A request body as it arrives: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -56,12 +56,31 @@ interface StatsLedger {
 }
 
 const rootOf = (cfg: Opts): string => resolve(cfg.root || process.cwd());
-let lastWarnings = 0;
+
+/** Per-server mutable state: one instance per createAppServer() call. */
+interface ServerRuntime {
+  stats: StatsLedger;
+  /** Warning count of the most recent completed response, for /feedback. */
+  lastWarnings: number;
+}
 
 /** A request may tag its own response with X-Symbolic-Feedback: ok|bad. */
-function observeFeedback(req: http.IncomingMessage, cfg: Opts): void {
+function observeFeedback(req: http.IncomingMessage, cfg: Opts, warnings: number): void {
   const value = String(req.headers['x-symbolic-feedback'] || '').toLowerCase();
-  if (value === 'ok' || value === 'bad') recordFeedback(value, lastWarnings, rootOf(cfg), cfg);
+  if (value === 'ok' || value === 'bad') recordFeedback(value, warnings, rootOf(cfg), cfg);
+}
+
+const LOCAL_ORIGIN = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
+
+/**
+ * A browser cross-origin request needs either a localhost origin or an API key.
+ * Without either, any web page the target user visits could drive the local
+ * service; non-browser clients send no Origin and are unaffected.
+ */
+function crossOriginForbidden(req: http.IncomingMessage, cfg: Opts): boolean {
+  const origin = String(req.headers.origin || '');
+  if (!origin || cfg.apiKey) return false;
+  return !LOCAL_ORIGIN.test(origin);
 }
 
 const CORS = {
@@ -135,6 +154,14 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
       req.removeListener('data', onData);
       req.removeListener('end', onEnd);
       req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+    };
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const err = Object.assign(new Error('request aborted'), { status: 400 });
+      reject(err);
     };
     const onData = (chunk: Buffer) => {
       if (settled) return;
@@ -165,6 +192,7 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
+    req.on('aborted', onAborted);
   });
 }
 
@@ -476,12 +504,17 @@ async function handle(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   cfg: Opts,
-  stats: StatsLedger,
+  runtime: ServerRuntime,
 ): Promise<void> {
+  const stats = runtime.stats;
   const started = Date.now();
   const url = new URL(req.url || '/', 'http://localhost');
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const requestId = String(req.headers['x-request-id'] || randomUUID().replace(/-/g, '').slice(0, 16));
+
+  if (crossOriginForbidden(req, cfg)) {
+    return sendError(res, 403, 'cross-origin requests need an API key or a localhost origin', 'permission_error');
+  }
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, CORS);
@@ -505,7 +538,12 @@ async function handle(
     if (path === '/v1/models' || path === '/models') return sendJson(res, 200, modelsResponse());
     const modelHit = /^\/(?:v1\/)?models\/(.+)$/.exec(path);
     if (modelHit) {
-      const id = decodeURIComponent(modelHit[1]);
+      let id: string;
+      try {
+        id = decodeURIComponent(modelHit[1]);
+      } catch {
+        return sendError(res, 404, 'Unknown model', 'not_found_error', 'model');
+      }
       const found = MODELS.find((m) => m.id === id);
       if (!found) return sendError(res, 404, `Unknown model ${id}`, 'not_found_error', 'model');
       return sendJson(res, 200, modelObject(found.id, found.name));
@@ -597,7 +635,12 @@ async function handle(
     if (value !== 'ok' && value !== 'bad') {
       return sendError(res, 400, "feedback must be 'ok' or 'bad'", 'invalid_request_error', 'ok');
     }
-    recordFeedback(value, lastWarnings, rootOf(cfg), cfg);
+    recordFeedback(
+      value,
+      body.warnings !== undefined && Number.isFinite(Number(body.warnings)) ? Number(body.warnings) : runtime.lastWarnings,
+      rootOf(cfg),
+      cfg,
+    );
     return sendJson(res, 200, { recorded: value }, { 'X-Request-Id': requestId });
   }
 
@@ -608,7 +651,7 @@ async function handle(
     if (!last) {
       return sendJson(res, 200, { ops: [], patch: '', warnings: ['no confirmed patch in this process to undo'] }, { 'X-Request-Id': requestId });
     }
-    const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
+    const reversed = reverseOps(undoTargets(last).ops);
     const patch = reversed.ops.length ? canonicalPatch(reversed.ops, []) : '';
     return sendJson(res, 200, { ops: reversed.ops, patch, warnings: reversed.warnings }, { 'X-Request-Id': requestId });
   }
@@ -617,6 +660,9 @@ async function handle(
     const raw = await readBody(req, cfg.maxBody);
     let body: Record<string, any>;
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    if (body.ops !== undefined && !Array.isArray(body.ops)) {
+      return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
+    }
     const parsed: { ops: Op[]; warnings: string[]; [k: string]: any } = body.ops
       ? { ops: body.ops, warnings: [] }
       : parseAny(normalizeText(body.text || '', reqCfg), reqCfg);
@@ -633,6 +679,9 @@ async function handle(
     const raw = await readBody(req, cfg.maxBody);
     let body: Record<string, any>;
     try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    if (body.ops !== undefined && !Array.isArray(body.ops)) {
+      return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
+    }
     const parsed = body.ops ? { ops: body.ops } : parseAny(normalizeText(body.text || '', reqCfg), reqCfg);
     const report = reviewOps(parsed.ops, reqCfg);
     return sendJson(res, 200, { report, text: reviewText(report) }, { 'X-Request-Id': requestId });
@@ -685,10 +734,10 @@ async function handle(
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
-    lastWarnings = result.meta.warnings?.length || 0;
+    runtime.lastWarnings = result.meta.warnings?.length || 0;
     recordOutcome(result, { dialect: 'chat', ms, root: rootOf(cfg), cfg });
     maybeCompactMemory(reqCfg, stats);
-    observeFeedback(req, cfg);
+    observeFeedback(req, cfg, runtime.lastWarnings);
     const headers = symbolicHeaders(result, requestId, ms);
     logLine(cfg, {
       route: path,
@@ -720,9 +769,9 @@ async function handle(
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
-    lastWarnings = result.meta.warnings?.length || 0;
+    runtime.lastWarnings = result.meta.warnings?.length || 0;
     recordOutcome(result, { dialect: 'responses', ms, root: rootOf(cfg), cfg });
-    observeFeedback(req, cfg);
+    observeFeedback(req, cfg, runtime.lastWarnings);
     const headers = symbolicHeaders(result, requestId, ms);
     const response = chatToResponses(result, body, cfg);
     if (body.store !== false) {
@@ -754,9 +803,9 @@ async function handle(
     const ms = Date.now() - started;
     record(stats, { result, format: result.meta.format || 'unknown', route: path, ms });
     persistStats(cfg, stats);
-    lastWarnings = result.meta.warnings?.length || 0;
+    runtime.lastWarnings = result.meta.warnings?.length || 0;
     recordOutcome(result, { dialect: 'anthropic', ms, root: rootOf(cfg), cfg });
-    observeFeedback(req, cfg);
+    observeFeedback(req, cfg, runtime.lastWarnings);
     const headers = symbolicHeaders(result, requestId, ms);
     const message = chatToAnthropic(result, body, cfg);
     if (body.stream) return sendSse(res, headers, anthropicSseFrames(message));
@@ -768,20 +817,22 @@ async function handle(
 
 export function createAppServer(overrides: Opts = {}) {
   const cfg: Opts = { ...config, ...overrides };
-  const stats = loadStats(cfg.statsFile);
+  const runtime: ServerRuntime = { stats: loadStats(cfg.statsFile), lastWarnings: 0 };
   const server = http.createServer(async (req, res) => {
     try {
-      await handle(req, res, cfg, stats);
+      await handle(req, res, cfg, runtime);
     } catch (err) {
       const e = err as { status?: number; message?: string };
-      if (!res.headersSent) sendError(res, e.status || 500, e.message || 'internal error', 'server_error');
-      else res.end();
+      if (!res.headersSent) {
+        const status = e.status || 500;
+        sendError(res, status, status >= 500 ? 'internal error' : (e.message || 'internal error'), 'server_error');
+      } else res.end();
       if (cfg.log) console.error(`[symbolic] error: ${e.message}`);
     }
   });
   const rootAbs = rootOf(cfg);
   server.on('close', () => flushMetrics(rootAbs, cfg));
-  (server as any).symbolicStats = stats;
+  (server as any).symbolicStats = runtime.stats;
   (server as any).symbolicConfig = cfg;
   return server;
 }

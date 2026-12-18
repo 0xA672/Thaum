@@ -13,6 +13,8 @@
 // duplicates, keeps the newest value for a key, and caps the ring. Nothing is
 // invented and nothing is sent anywhere.
 
+import { createLru } from './cache.js';
+
 export type MemoryKind = 'edit' | 'choice' | 'note' | 'fact';
 
 export interface MemoryEntry {
@@ -40,7 +42,8 @@ export const MAX_ENTRIES = 32;
 export const ONE_SHOT_TTL_MS = 10 * 60 * 1000;
 
 let seq = 0;
-const sessions = new Map<string, MemoryEntry[]>();
+const MAX_SESSIONS = 128;
+const sessions = createLru<MemoryEntry[]>(MAX_SESSIONS);
 
 const makeId = (): string => {
   seq += 1;
@@ -66,6 +69,11 @@ function bucket(session: string): MemoryEntry[] {
     sessions.set(session, list);
   }
   return list;
+}
+
+/** Read access that never creates a session entry. */
+function peek(session: string): MemoryEntry[] {
+  return sessions.get(session) || [];
 }
 
 export interface RememberInput {
@@ -110,7 +118,7 @@ export function remember(input: RememberInput): MemoryEntry {
 
 /** Everything remembered for a session, newest last. */
 export function recall(session = 'default', query?: string): MemoryEntry[] {
-  const list = [...bucket(session)];
+  const list = [...peek(session)];
   if (!query) return list;
   const needle = String(query).toLowerCase();
   return list.filter((e) => e.text.toLowerCase().includes(needle) || (e.path ?? '').toLowerCase().includes(needle));
@@ -118,7 +126,7 @@ export function recall(session = 'default', query?: string): MemoryEntry[] {
 
 /** Mark an entry as used, so compaction keeps it. */
 export function touch(id: string, session = 'default'): void {
-  const hit = bucket(session).find((e) => e.id === id);
+  const hit = peek(session).find((e) => e.id === id);
   if (hit) hit.uses += 1;
 }
 
@@ -140,7 +148,7 @@ export function compact(options: CompactOptions = {}): CompactionReport {
   const now = options.now ?? Date.now();
   const ttl = options.ttlMs ?? ONE_SHOT_TTL_MS;
   const max = options.max ?? MAX_ENTRIES;
-  const list = bucket(session);
+  const list = peek(session);
   const removed: MemoryEntry[] = [];
   const kept: MemoryEntry[] = [];
   const byKey = new Map<string, MemoryEntry>();
@@ -185,7 +193,7 @@ export function compact(options: CompactOptions = {}): CompactionReport {
     }
   }
 
-  sessions.set(session, kept);
+  if (kept.length || list.length) sessions.set(session, kept);
   const oneShots = removed.filter((e) => e.oneShot).length;
   const dupes = removed.length - oneShots;
   const text = removed.length
@@ -196,12 +204,12 @@ export function compact(options: CompactOptions = {}): CompactionReport {
 
 /** Does this session hold enough to be worth a sweep? */
 export function shouldCompact(session = 'default', threshold = MAX_ENTRIES): boolean {
-  return bucket(session).length >= threshold;
+  return peek(session).length >= threshold;
 }
 
 /** Plain list, newest last, for a "what do you remember?" answer. */
 export function describeMemory(session = 'default', limit = 10): string {
-  const list = bucket(session);
+  const list = peek(session);
   if (!list.length) return 'Nothing remembered yet for this conversation.';
   const shown = list.slice(-limit);
   const lines = shown.map((e) => `- [${e.kind}] ${e.text}${e.path ? ` (${e.path})` : ''}`);
@@ -210,7 +218,7 @@ export function describeMemory(session = 'default', limit = 10): string {
 }
 
 export function memorySize(session = 'default'): number {
-  return bucket(session).length;
+  return peek(session).length;
 }
 
 /**
@@ -223,7 +231,7 @@ export function memorySize(session = 'default'): number {
  */
 export function rejectedPaths(session = 'default', limit = 8): string[] {
   const out: string[] = [];
-  for (const entry of [...bucket(session)].reverse()) {
+  for (const entry of [...peek(session)].reverse()) {
     if (entry.kind !== 'note' || !entry.key.startsWith('rejected:')) continue;
     const path = entry.key.slice('rejected:'.length);
     if (path && path !== 'unknown' && !out.includes(path)) out.push(path);

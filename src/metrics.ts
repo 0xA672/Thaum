@@ -58,9 +58,25 @@ interface HistogramCell {
 
 let seq = 0;
 let pending: MetricRow[] = [];
+let droppedPending = 0;
 const counters = new Map<string, CounterCell>();
 const histograms = new Map<string, HistogramCell>();
 let ring: MetricRow[] = [];
+let ringHead = 0;
+const MAX_COUNTED = 8192;
+
+function pushRing(row: MetricRow): void {
+  if (ring.length < RING_MAX) { ring.push(row); return; }
+  ring[ringHead] = row;
+  ringHead = (ringHead + 1) % RING_MAX;
+}
+
+function recentRing(n: number): MetricRow[] {
+  if (ring.length < RING_MAX) return ring.slice(-n);
+  const ordered: MetricRow[] = [];
+  for (let i = 0; i < ring.length; i += 1) ordered.push(ring[(ringHead + i) % RING_MAX]);
+  return ordered.slice(-n);
+}
 
 /**
  * The calls whose verdict has already been counted.
@@ -89,9 +105,45 @@ function sanitizeTags(tags: Record<string, unknown>): Record<string, string> {
 function pushRow(name: string, tags: Record<string, string>): void {
   const row: MetricRow = { seq: seq++, at: new Date().toISOString(), name, tags };
   pending.push(row);
-  if (pending.length > MAX_PENDING) pending.shift();
-  ring.push(row);
-  if (ring.length > RING_MAX) ring = ring.slice(-RING_MAX);
+  if (pending.length > MAX_PENDING) {
+    pending.shift();
+    droppedPending += 1;
+  }
+  pushRing(row);
+}
+
+/**
+ * Explicit state of the pending ledger buffer. `dropped` is the number of rows
+ * evicted before a flush could persist them; once non-zero, shouldFlush() is
+ * true and the next flush records the batch (the honest count of what survived).
+ */
+export interface LedgerState {
+  pending: number;
+  dropped: number;
+  ring: number;
+  counted: number;
+}
+
+export function ledgerState(): LedgerState {
+  return {
+    pending: pending.length,
+    dropped: droppedPending,
+    ring: ring.length,
+    counted: countedCalls.size,
+  };
+}
+
+/** True when the buffer is full or overflowed and should be flushed. */
+export function shouldFlush(): boolean {
+  return pending.length >= MAX_PENDING || droppedPending > 0;
+}
+
+/** Take every pending row for a flush, resetting the overflow counter. */
+export function takePending(): MetricRow[] {
+  const rows = pending;
+  pending = [];
+  droppedPending = 0;
+  return rows;
 }
 
 /** Count one event. Tags are quantized against the fixed vocabulary. */
@@ -128,8 +180,9 @@ export function snapshot() {
   return {
     counters: [...counters.values()].map((c) => ({ ...c })),
     histograms: [...histograms.values()].map((h) => ({ ...h, buckets: { ...h.buckets } })),
-    recent: ring.slice(-50),
+    recent: recentRing(50),
     pending: pending.length,
+    dropped: droppedPending,
     seq,
   };
 }
@@ -190,13 +243,17 @@ function lastHash(file: string): string {
 
 /** Append pending rows as a hash chain. Safe to call with an empty buffer. */
 export function flush(root: string, opts: Opts = {}): { written: number; file: string | null } {
-  if (!pending.length) return { written: 0, file: null };
+  if (!pending.length) {
+    droppedPending = 0;
+    return { written: 0, file: null };
+  }
   const dir = join(root, opts.journalDir || '.thaum');
   mkdirSync(dir, { recursive: true });
   const file = metricsPath(root, opts);
   let prev = lastHash(file);
   const lines: string[] = [];
-  for (const row of pending) {
+  const rows = takePending();
+  for (const row of rows) {
     const body = { seq: row.seq, at: row.at, name: row.name, tags: row.tags, prev };
     const hash = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
     lines.push(JSON.stringify({ ...body, hash }));
@@ -204,7 +261,6 @@ export function flush(root: string, opts: Opts = {}): { written: number; file: s
   }
   appendFileSync(file, `${lines.join('\n')}\n`);
   const written = lines.length;
-  pending = [];
   return { written, file };
 }
 
@@ -285,7 +341,7 @@ export function recordOutcome(result: Decision, extra: Record<string, any> = {})
   if (Number.isFinite(extra.ms)) observe('response_ms', extra.ms, { dialect: extra.dialect });
   if (Number.isFinite(meta.inTokens)) observe('in_tokens', meta.inTokens);
   if (Number.isFinite(meta.outTokens)) observe('out_tokens', meta.outTokens);
-  if (extra.root && pending.length >= MAX_PENDING) flush(extra.root, extra.cfg || {});
+  if (extra.root && shouldFlush()) flush(extra.root, extra.cfg || {});
 }
 
 /** Record explicit satisfaction and flush immediately (rare, valuable). */
@@ -310,9 +366,14 @@ export function recordVerdicts(
 ): void {
   if (!verdicts || !verdicts.length) return;
   for (const v of verdicts) {
-    const id = String(v?.id ?? '');
+    const rawId = String(v?.id ?? '');
+    const id = rawId.length > 128 ? createHash('sha1').update(rawId).digest('hex') : rawId;
     if (!id || countedCalls.has(id)) continue;
     countedCalls.add(id);
+    if (countedCalls.size > MAX_COUNTED) {
+      const oldest = countedCalls.values().next().value;
+      if (oldest !== undefined) countedCalls.delete(oldest);
+    }
     const verdict = v?.verdict === 'ok' ? 'ok' : v?.verdict === 'failed' ? 'failed' : 'unknown';
     const tags: Record<string, unknown> = { verdict, kind: String(v?.kind ?? '') };
     if (v?.reason) tags.reason = v.reason;
@@ -341,8 +402,10 @@ export function summary(root: string, opts: Opts = {}): {
 export function reset(): void {
   seq = 0;
   pending = [];
+  droppedPending = 0;
   counters.clear();
   histograms.clear();
   ring = [];
+  ringHead = 0;
   countedCalls.clear();
 }

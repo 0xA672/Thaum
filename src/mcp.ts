@@ -6,10 +6,12 @@
 // stdin closes, so `npx thaum-mcp` does not hang in a pipeline.
 
 import { pathToFileURL } from 'node:url';
+import { resolve, relative, isAbsolute } from 'node:path';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
 import { planCalls, canonicalPatch, DEFAULT_TOOLS } from './tool-adapter.js';
 import { reviewOps, reviewText } from './review.js';
+import { auditOps } from './safety.js';
 import { verifyOps, candidateTexts } from './anchors.js';
 import { reverseOps } from './reverse.js';
 
@@ -17,10 +19,10 @@ import { applyOpsToDisk } from './apply.js';
 import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
 } from './resolve.js';
-import { lastConfirmed } from './history.js';
+import { lastConfirmed, undoTargets } from './history.js';
 import { config } from './config.js';
 
-export const VERSION = '1.5.9';
+export const VERSION = '1.5.10';
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false };
@@ -113,6 +115,16 @@ function structured(value: unknown): { content: Array<{ type: 'text'; text: stri
   return { ...textContent(JSON.stringify(value, null, 2)), structuredContent: value };
 }
 
+/** A tool argument may choose a root inside the configured root, never widen it. */
+function containedRoot(requested: unknown): string {
+  const base = resolve(config.root || process.cwd());
+  if (requested == null || requested === '') return base;
+  const abs = resolve(base, String(requested));
+  const rel = relative(base, abs);
+  if (rel.startsWith('..') || isAbsolute(rel)) return base;
+  return abs;
+}
+
 function callTool(name: string, args: Record<string, any> = {}) {
   if (name === 'normalize_diff') {
     const norm = normalizeText(args.text || '', config);
@@ -140,7 +152,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
   if (name === 'undo') {
     const last = lastConfirmed();
     if (!last) return textContent('No confirmed patch in this process to undo.');
-    const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
+    const reversed = reverseOps(undoTargets(last).ops);
     if (!reversed.ops.length) return textContent(`The last patch cannot be reversed from its diff alone.\n${reversed.warnings.join('\n')}`);
     const payload: Record<string, any> = {
       ops: reversed.ops,
@@ -148,7 +160,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
       warnings: reversed.warnings,
     };
     if (args.apply) {
-      payload.applied = applyOpsToDisk(reversed.ops, { root: args.root || config.root || process.cwd(), force: true });
+      payload.applied = applyOpsToDisk(reversed.ops, { root: containedRoot(args.root), force: true });
     }
     return structured(payload);
   }
@@ -171,7 +183,7 @@ function callTool(name: string, args: Record<string, any> = {}) {
       normalizeText(args.text || '', { ...config, defaultPath: args.path || config.defaultPath }),
       config,
     );
-    const root = args.root || config.root || process.cwd();
+    const root = containedRoot(args.root);
     let ops = parsed.ops;
     const warnings = [...parsed.warnings];
     let questions = [];
@@ -219,12 +231,21 @@ function callTool(name: string, args: Record<string, any> = {}) {
     }
     if (args.write) {
       const report = reviewOps(ops, config);
+      const audit = auditOps(ops, config);
       payload.review = report;
+      if (audit.warnings.length) payload.audit = audit;
       if (!report.ok && args.force !== true) {
         return {
           isError: true,
           ...structured(payload),
           content: [{ type: 'text', text: `refusing to write: ${reviewText(report)}` }],
+        };
+      }
+      if (audit.blocking.length && args.force !== true) {
+        return {
+          isError: true,
+          ...structured(payload),
+          content: [{ type: 'text', text: `refusing to write: ${audit.blocking.join('; ')}` }],
         };
       }
       payload.applied = applyOpsToDisk(ops, {
@@ -252,15 +273,22 @@ function callTool(name: string, args: Record<string, any> = {}) {
 function handleMessage(msg: Record<string, any>): Record<string, any> | null {
   if (!msg || typeof msg !== 'object') return null;
   const { id, method, params } = msg;
-  if (!method) return null;
+  if (!method) {
+    if (id !== undefined) {
+      return { jsonrpc: '2.0', id, error: { code: -32600, message: 'invalid request: missing method' } };
+    }
+    return null;
+  }
   if (method.startsWith('notifications/')) return null;
 
   if (method === 'initialize') {
+    const asked = String(params?.protocolVersion || '');
+    const supported = ['2025-06-18', '2025-03-26', '2024-11-05'];
     return {
       jsonrpc: '2.0',
       id,
       result: {
-        protocolVersion: String(params?.protocolVersion || '2024-11-05'),
+        protocolVersion: supported.includes(asked) ? asked : '2024-11-05',
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'thaum', version: VERSION },
       },
@@ -280,9 +308,15 @@ function handleMessage(msg: Record<string, any>): Record<string, any> | null {
 
 export function startMcpServer(input = process.stdin, output = process.stdout) {
   let buffer = '';
+  const MAX_BUFFER = 8 * 1024 * 1024;
   input.setEncoding('utf8');
   input.on('data', (chunk) => {
     buffer += chunk;
+    if (buffer.length > MAX_BUFFER) {
+      buffer = '';
+      output.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'message too large' } })}\n`);
+      return;
+    }
     let idx;
     while ((idx = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, idx).trim();
@@ -302,8 +336,12 @@ export function startMcpServer(input = process.stdin, output = process.stdout) {
       }
     }
   });
-  // Closing stdin ends the session; do not keep the event loop alive.
-  input.on('end', () => process.exit(0));
+  // Closing stdin ends the session; flush the output before leaving the loop.
+  input.on('end', () => {
+    const w = output as any;
+    if (typeof w.write === 'function') w.write('', () => process.exit(0));
+    else process.exit(0);
+  });
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

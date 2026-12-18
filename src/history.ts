@@ -14,10 +14,20 @@ import { hashText } from './cache.js';
 import { config } from './config.js';
 import type { Op } from './types.js';
 
+export type PatchStatus = 'planned' | 'confirmed';
+
+/**
+ * What actually landed for a confirmed patch.
+ *   'all'     — every operation of the patch arrived (landed is undefined)
+ *   'partial' — only the operations listed in `landed` arrived
+ *   'unknown' — not confirmed, or a legacy record with no outcome recorded
+ */
+export type LandingOutcome = 'all' | 'partial' | 'unknown';
+
 export interface PatchRecord {
   key: string;
   ops: Op[];
-  status: 'planned' | 'confirmed';
+  status: PatchStatus;
   at: number;
   /**
    * The ops each emitted call carries, keyed by the call's id.
@@ -30,13 +40,16 @@ export interface PatchRecord {
    * match can recognise it as the change it came from.
    */
   landings?: Array<{ id: string; ops: Op[] }>;
+  /** Explicit landing outcome; absent on legacy persisted records. */
+  landedOutcome?: LandingOutcome;
   /**
    * The changes that actually landed.
    *
-   * `undefined` means the whole patch landed. A list means only those changes
-   * did — which is the case when a patch of three hunks had one of them
-   * rejected by the harness. Undo has to reverse exactly what arrived, so
-   * this is what keeps it from reversing a change that never happened.
+   * `undefined` with landedOutcome 'all' means the whole patch landed. A list
+   * means only those changes did — which is the case when a patch of three
+   * hunks had one of them rejected by the harness. Undo has to reverse exactly
+   * what arrived, so this is what keeps it from reversing a change that never
+   * happened.
    *
    * The list holds the changes themselves, not references to positions in
    * `ops`. A repair turn re-plans a narrowed list against the real file, so
@@ -44,6 +57,22 @@ export interface PatchRecord {
    * another in the turn that repaired it.
    */
   landed?: Op[];
+}
+
+/**
+ * The one place that answers "what may undo reverse for this record?".
+ *
+ * Every caller — chat intent, CLI, HTTP, MCP — reads the same rule:
+ *   - landedOutcome 'partial' → only the landed subset;
+ *   - landedOutcome 'all'     → the whole patch;
+ *   - legacy records          → `landed` when present, otherwise the whole patch.
+ */
+export function undoTargets(record: PatchRecord | null | undefined): { ops: Op[]; outcome: LandingOutcome } {
+  if (!record) return { ops: [], outcome: 'unknown' };
+  if (record.landedOutcome === 'partial') return { ops: record.landed ? record.landed : [], outcome: 'partial' };
+  if (record.landedOutcome === 'all') return { ops: record.ops || [], outcome: 'all' };
+  if (record.landed) return { ops: record.landed, outcome: 'partial' };
+  return { ops: record.ops || [], outcome: record.status === 'confirmed' ? 'all' : 'unknown' };
 }
 
 const MAX = 16;
@@ -197,6 +226,7 @@ export function confirmLanded(patchText: unknown, landed: readonly Op[] | null):
   const hit = entries.find((e) => e.key === key);
   if (!hit) return null;
   if (hit.status !== 'confirmed') hit.status = 'confirmed';
+  hit.landedOutcome = landed ? 'partial' : 'all';
   hit.landed = landed ? landed.map((o) => o) : undefined;
   save();
   return hit;

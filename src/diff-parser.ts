@@ -74,12 +74,56 @@ function pathFromHeader(line: string): string | null {
   return rest || null;
 }
 
+interface HunkTextCache {
+  changes: readonly Change[];
+  len: number;
+  old?: string;
+  new?: string;
+}
+
+const HUNK_TEXT_CACHE = new WeakMap<object, HunkTextCache>();
+
+function hunkCacheFor(hunk: Hunk): HunkTextCache {
+  const changes = hunk.changes || [];
+  let hit = HUNK_TEXT_CACHE.get(hunk as object);
+  // The parser grows `changes` while building a hunk; a length change (or a
+  // replaced array) invalidates the cached text, so a hunk that is still being
+  // assembled never returns a stale projection.
+  if (!hit || hit.changes !== changes || hit.len !== changes.length) {
+    hit = { changes, len: changes.length };
+    HUNK_TEXT_CACHE.set(hunk as object, hit);
+  }
+  return hit;
+}
+
 export function hunkOld(hunk: Hunk): string {
-  return hunk.changes.filter((c) => c.type !== 'add').map((c) => c.text).join('\n');
+  const cache = hunkCacheFor(hunk);
+  if (cache.old === undefined) {
+    let out = '';
+    let first = true;
+    for (const c of hunk.changes || []) {
+      if (c.type === 'add') continue;
+      out += first ? c.text : `\n${c.text}`;
+      first = false;
+    }
+    cache.old = out;
+  }
+  return cache.old;
 }
 
 export function hunkNew(hunk: Hunk): string {
-  return hunk.changes.filter((c) => c.type !== 'del').map((c) => c.text).join('\n');
+  const cache = hunkCacheFor(hunk);
+  if (cache.new === undefined) {
+    let out = '';
+    let first = true;
+    for (const c of hunk.changes || []) {
+      if (c.type === 'del') continue;
+      out += first ? c.text : `\n${c.text}`;
+      first = false;
+    }
+    cache.new = out;
+  }
+  return cache.new;
 }
 
 /** What one internal parser returns; `parseAny` adds the ambient fields. */
@@ -594,6 +638,7 @@ function parseSearchReplace(lines: readonly string[], warnings: string[], opts: 
       kind: 'update',
       path: path || opts.defaultPath || null,
       hunks: [{ changes, header: null, startOld: null, startNew: null }],
+      ...(path || opts.defaultPath ? {} : { unresolved: true }),
     });
   }
   return { ops, format: 'search-replace' };

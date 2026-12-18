@@ -163,10 +163,14 @@ export function probeStrength(needle: unknown): { chars: number; longest: number
   return { chars, longest, lines: strong.length, ok: chars >= DEFAULTS.minProbeChars && longest >= DEFAULTS.minProbeLine };
 }
 
-function readText(file: string, maxFileBytes: number): string | null {
+function readText(file: string, maxFileBytes: number, knownSize?: number): string | null {
   try {
-    const st = statSync(file);
-    if (!st.isFile() || st.size > maxFileBytes) return null;
+    if (knownSize === undefined) {
+      const st = statSync(file);
+      if (!st.isFile() || st.size > maxFileBytes) return null;
+    } else if (knownSize > maxFileBytes) {
+      return null;
+    }
     const text = readFileSync(file, 'utf8');
     if (text.includes('\0')) return null;
     return text;
@@ -245,7 +249,7 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
       }
       if (size > maxFileBytes || size === 0) continue;
       if (state.bytes + size > maxBytes) { state.truncated = true; return; }
-      const text = readText(join(dir, entry.name), maxFileBytes);
+      const text = readText(join(dir, entry.name), maxFileBytes, size);
       if (text === null) continue;
       state.files += 1;
       state.bytes += size;
@@ -281,7 +285,8 @@ function bestTier(list: readonly Candidate[] | null | undefined): {
   tier?: string;
 } {
   if (!list || !list.length) return { candidates: [], dropped: 0 };
-  const best = Math.min(...list.map((c) => c.rank));
+  let best = Infinity;
+  for (const c of list) if (c.rank < best) best = c.rank;
   const candidates = list.filter((c) => c.rank === best);
   return { candidates, dropped: list.length - candidates.length, tier: TIER[best] };
 }
@@ -616,10 +621,11 @@ function pickBareReading(
     if (perHunk.some((c) => !c.length)) continue;
     const common = perHunk.reduce((acc, list) => acc.filter((x) => list.some((y) => y.path === x.path)), perHunk[0]);
     if (!common.length) continue;
-    const worst = Math.max(...perHunk
-      .flat()
-      .filter((c) => common.some((p) => p.path === c.path))
-      .map((c) => c.rank));
+    let worst = -1;
+    for (const c of perHunk.flat()) {
+      if (!common.some((p) => p.path === c.path)) continue;
+      if (c.rank > worst) worst = c.rank;
+    }
     scored.push({ reading, common, worst });
   }
   if (!scored.length) return null;
@@ -917,13 +923,16 @@ export function applySelections(
     claimed.add(opIndex);
 
     if (q.kind === 'occurrence') {
+      // "all"/"All occurrences" selects every option including the trailing
+      // all-option; emitting the per-line picks as well would send N+1
+      // conflicting edits. The replace-all op alone is the whole answer.
+      if (picks.some((i) => q.options[i]?.value?.all)) {
+        out.push(resolvedOp({ ...base, replaceAll: true }, q.path as string, hunksOf(base).map((h: Hunk) => ({ ...h })), 'exact'));
+        return;
+      }
       for (const i of picks) {
         const value = q.options[i]?.value;
         if (!value) continue;
-        if (value.all) {
-          out.push(resolvedOp({ ...base, replaceAll: true }, q.path as string, hunksOf(base).map((h: Hunk) => ({ ...h })), 'exact'));
-          continue;
-        }
         out.push(resolvedOp(base, q.path as string, hunksOf(base).map((h: Hunk) => ({ ...h, startOld: value.line ?? null })), 'chosen'));
       }
       return;

@@ -22,10 +22,37 @@ const OPERATORS = [
   '&=', '|=', '^=', '<<', '>>', '**', '??', '?.', '::', '++', '--',
 ];
 
-const isSpace = (ch: string): boolean => /\s/.test(ch);
-const isIdentStart = (ch: string): boolean => /[A-Za-z_$]/.test(ch);
-const isIdentPart = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
-const isDigit = (ch: string): boolean => /[0-9]/.test(ch);
+const OPERATORS_BY_FIRST = new Map<string, string[]>();
+for (const op of OPERATORS) {
+  const first = op[0];
+  const list = OPERATORS_BY_FIRST.get(first);
+  if (list) list.push(op);
+  else OPERATORS_BY_FIRST.set(first, [op]);
+}
+
+// DNA of the lexer, fast path first: ASCII classes are plain char-code tests.
+// Whitespace keeps the regex fallback for the non-ASCII spaces `\s` includes.
+const isSpace = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12
+    || (c > 127 && /\s/.test(ch));
+};
+const isIdentStart = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+};
+const isIdentPart = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+};
+const isDigit = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return c >= 48 && c <= 57;
+};
+const isNumberPart = (ch: string): boolean => {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46;
+};
 
 /** The indent bindings captured from the file line a diff line replaces. */
 export interface IndentBindings {
@@ -70,15 +97,18 @@ export function tokenizeLine(line: unknown, profile?: LangProfile | null): strin
 
     if (isDigit(ch)) {
       let j = i + 1;
-      while (j < s.length && /[0-9A-Za-z_.]/.test(s[j])) j += 1;
+      while (j < s.length && isNumberPart(s[j])) j += 1;
       tokens.push(s.slice(i, j));
       i = j;
       continue;
     }
 
     let op: string | null = null;
-    for (const candidate of OPERATORS) {
-      if (s.startsWith(candidate, i)) { op = candidate; break; }
+    const candidates = OPERATORS_BY_FIRST.get(ch);
+    if (candidates) {
+      for (const candidate of candidates) {
+        if (s.startsWith(candidate, i)) { op = candidate; break; }
+      }
     }
     if (op) { tokens.push(op); i += op.length; continue; }
 
@@ -114,9 +144,17 @@ export function findTokenMatches(
 ): number[] {
   const out: number[] = [];
   const n = patternLines.length;
-  if (!n) return out;
-  for (let i = 0; i + n <= lines.length; i += 1) {
-    if (tokenMatches(patternLines, lines.slice(i, i + n), profile)) out.push(i);
+  if (!n || n > lines.length) return out;
+  // Key each line once (pattern and haystack), then compare strings. Re-lexing
+  // the target window at every offset was O(lines x pattern) line lexes.
+  const want = patternLines.map((l) => tokenKey(l, profile));
+  const hay = lines.map((l) => tokenKey(l, profile));
+  for (let i = 0; i + n <= hay.length; i += 1) {
+    let ok = true;
+    for (let j = 0; j < n; j += 1) {
+      if (hay[i + j] !== want[j]) { ok = false; break; }
+    }
+    if (ok) out.push(i);
   }
   return out;
 }

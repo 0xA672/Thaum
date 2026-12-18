@@ -36,12 +36,23 @@ function sameLines(a: readonly string[], b: readonly string[]): boolean {
   return true;
 }
 
+const ORDERED_RULE_CACHE = new WeakMap<object, RewriteRule[]>();
+
+function orderedRules(rules: readonly RewriteRule[] | null | undefined): RewriteRule[] {
+  if (!Array.isArray(rules)) return [];
+  const cached = ORDERED_RULE_CACHE.get(rules);
+  if (cached) return cached;
+  const ordered = [...rules].sort(compareRules);
+  ORDERED_RULE_CACHE.set(rules, ordered);
+  return ordered;
+}
+
 /**
  * Apply `rules` to `lines` until no rule fires (or `maxPasses` is reached).
  * Pure in (lines, rules, opts): every application is recorded in `steps`.
  */
 export function runRules(lines: readonly string[], rules: readonly RewriteRule[], opts: Opts = {}): RewriteResult {
-  const ordered = [...(rules || [])].sort(compareRules);
+  const ordered = orderedRules(rules);
   const maxPasses = Number.isFinite(opts.maxPasses) ? Number(opts.maxPasses) : 8;
   const state: Record<string, unknown> = opts.state || {};
   const steps: RewriteStep[] = [];

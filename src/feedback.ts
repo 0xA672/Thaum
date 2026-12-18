@@ -52,6 +52,8 @@ export interface FeedbackContext {
   replaceAll?: boolean;
   /** Is an ask tool (opencode `question`) available to put a choice to the user? */
   canAsk?: boolean;
+  /** Is a read tool available? A recovery that re-reads needs one. */
+  canRead?: boolean;
   /** Has the engine already retried this failure once and been rejected again? */
   attempted?: boolean;
 }
@@ -196,6 +198,20 @@ export function analyzeFailure(failure: FeedbackFailure, ctx: FeedbackContext = 
   }
 
   const reason = base.reason;
+
+  // Without a read tool the engine cannot re-read the file, so a recovery that
+  // depends on that must not be claimed; the report says why instead.
+  if (ctx.canRead === false && (action === 'reread' || action === 'ask' || action === 'replace-all' || action === 'fix-path')) {
+    return {
+      ...base,
+      reason,
+      action: 'none',
+      count,
+      suggestedPath,
+      tried: false,
+      rationale: 'there is no read tool exposed by the harness, so I cannot re-read the file to repair this; re-send the change with more context or read the file yourself.',
+    };
+  }
 
   // A retry that already ran and was rejected again is not repeated.
   if (ctx.attempted && action !== 'none' && action !== 'skip') {

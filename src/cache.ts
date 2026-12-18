@@ -22,8 +22,8 @@ export function configFingerprint(opts: Opts = {}): string {
     String(opts.root ?? ''),
     String(opts.defaultPath ?? ''),
     String(opts.lang ?? ''),
-    JSON.stringify(Array.isArray(opts.rules) ? opts.rules : []),
-    JSON.stringify(opts.languages && typeof opts.languages === 'object' ? opts.languages : {}),
+    Array.isArray(opts.rules) ? JSON.stringify(opts.rules) : '[]',
+    opts.languages && typeof opts.languages === 'object' ? JSON.stringify(opts.languages) : '{}',
   ];
   return hashText(parts.join('\u0000')).slice(0, 16);
 }
@@ -38,10 +38,10 @@ export function createLru<T = any>(max = 64): Lru<T> {
   const map = new Map<string, T>();
   return {
     get(key: string): T | undefined {
-      if (!map.has(key)) return undefined;
-      const value = map.get(key) as T;
+      const value = map.get(key);
+      if (value === undefined && !map.has(key)) return undefined;
       map.delete(key);
-      map.set(key, value);
+      map.set(key, value as T);
       return value;
     },
     set(key: string, value: T): T {

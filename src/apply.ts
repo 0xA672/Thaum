@@ -14,7 +14,7 @@
 
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
-  chmodSync, realpathSync, openSync, closeSync, unlinkSync,
+  chmodSync, realpathSync, unlinkSync, linkSync,
 } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -25,6 +25,7 @@ import { reviewOps } from './review.js';
 import { config } from './config.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
+let txnSeq = 0;
 
 /** sha1 of a file's bytes, or null when it does not exist. */
 export function fileHash(abs: string): string | null {
@@ -206,7 +207,7 @@ function backupBuffer(root: string, buf: Buffer): string {
   mkdirSync(dir, { recursive: true });
   const h = sha1(buf);
   const file = join(dir, h);
-  if (!existsSync(file)) writeFileSync(file, buf);
+  if (!existsSync(file)) writeFileSync(file, buf, { mode: 0o600 });
   return h;
 }
 
@@ -445,19 +446,36 @@ function withLock<T>(root: string, fn: () => T): T {
   mkdirSync(dir, { recursive: true });
   const lock = join(dir, 'lock');
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Create the lock atomically WITH its pid: write a private temp file, then
+    // hard-link it into place. A racing process either sees no lock or sees a
+    // complete one, so a half-written lock can no longer be stolen.
+    const tmp = `${lock}.${process.pid}.${Date.now().toString(36)}.tmp`;
     try {
-      const fd = openSync(lock, 'wx');
-      writeFileSync(fd, String(process.pid));
-      closeSync(fd);
+      writeFileSync(tmp, String(process.pid));
+      try {
+        linkSync(tmp, lock);
+      } finally {
+        try { unlinkSync(tmp); } catch { /* temp already gone */ }
+      }
     } catch (err) {
+      try { unlinkSync(tmp); } catch { /* temp already gone */ }
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       let pid = 0;
-      try { pid = Number(readFileSync(lock, 'utf8').trim()); } catch { pid = 0; }
+      let readable = false;
+      try {
+        const raw = readFileSync(lock, 'utf8').trim();
+        if (/^\d+$/.test(raw)) { pid = Number(raw); readable = true; }
+      } catch { readable = false; }
       let alive = false;
-      if (pid) {
-        try { process.kill(pid, 0); alive = true; } catch { alive = false; }
+      if (readable && pid > 0) {
+        try { process.kill(pid, 0); alive = true; } catch (e) {
+          alive = (e as NodeJS.ErrnoException).code === 'EPERM';
+        }
       }
-      if (alive) throw new Error(`another apply is running in ${root} (pid ${pid})`);
+      // An unreadable or empty lock is treated as held, never stolen.
+      if (!readable || alive) {
+        throw new Error(`another apply is running in ${root}${readable ? ` (pid ${pid})` : ''}`);
+      }
       try { unlinkSync(lock); } catch { /* stale lock already gone */ }
       continue;
     }
@@ -743,17 +761,20 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   // recognized as already applied at the transaction level, instead of writing a
   // duplicate transaction (and a duplicate backup) on every retry.
   const idem = sha1(JSON.stringify(ops || []));
-  const replay = replayOf(rootAbs, idem);
-  if (replay) {
-    return {
-      applied: 0, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
-    };
-  }
-
-  const txn = `${Date.now().toString(36)}-${process.pid}`;
+  const txn = `${Date.now().toString(36)}-${process.pid}-${(++txnSeq).toString(36)}`;
   let commitFailure: string | null = null;
+  let replayed: ApplyResult | null = null;
 
   withLock(rootAbs, () => {
+    // The replay check happens under the lock: two concurrent retries of the
+    // same patch must not both pass it before either journaled the transaction.
+    const replay = replayOf(rootAbs, idem);
+    if (replay) {
+      replayed = {
+        applied: 0, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
+      };
+      return;
+    }
     const existing = journalEntries(rootAbs);
     let prevHash = existing.length ? String(existing[existing.length - 1].hash || '') : '';
     // Non-deleted files first, deletions last, so a crash leaves extra files
@@ -874,6 +895,7 @@ interface PlanRow {
     }
   });
 
+  if (replayed) return replayed;
   if (conflicts.length) return blocked(conflicts);
   if (commitFailure) {
     return {

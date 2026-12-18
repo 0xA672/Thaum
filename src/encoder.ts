@@ -63,48 +63,44 @@ let instance: Cl100kEncoder | null = null;
 // constant, which is the same complexity as tiktoken's own encoder.
 function bpeMerge(ids: number[], rank: Map<string, number>): number {
   if (ids.length <= 1) return ids.length;
-  // token = { bytes: Buffer } — base tokens are single bytes.
-  let cur = ids.map((id) => ({ bytes: Buffer.from([id]) }));
+  // Each token is its raw byte sequence as a latin1 string (one char per byte).
+  // A pair key is a plain string concatenation — no Buffer allocation or base64
+  // encoding per adjacent pair per merge step — and the rebuild's equality
+  // check is one string comparison. Output is byte-for-byte the same merge
+  // order as before: lowest rank, leftmost tie-break, all equal pairs merged.
+  let cur: string[] = ids.map((id) => String.fromCharCode(id));
   let guard = 0;
   while (guard < 512) {
     guard += 1;
-    let bestKey: string | null = null;
+    let best: string | null = null;
     let bestRank = Infinity;
     let bestI = -1;
     for (let i = 0; i + 1 < cur.length; i += 1) {
-      const key = Buffer.concat([cur[i].bytes, cur[i + 1].bytes]).toString('base64');
-      const r = rank.get(key);
+      const pair = cur[i] + cur[i + 1];
+      const r = rank.get(pair);
       if (r !== undefined && r < bestRank) {
         bestRank = r;
-        bestKey = key;
+        best = pair;
         bestI = i;
       }
     }
-    if (bestKey === null) break;
-    const merged = Buffer.from(bestKey, 'base64');
-    const next = [];
+    if (best === null) break;
+    const merged = best;
+    const next: string[] = [];
     let shrank = false;
     for (let i = 0; i < cur.length; i += 1) {
       if (i === bestI) {
-        next.push({ bytes: merged });
+        next.push(merged);
         i += 1;
         shrank = true;
         continue;
       }
-      // A later identical pair: compare byte-sequences, not base64.
-      if (i + 1 < cur.length) {
-        const a = cur[i].bytes;
-        const b = cur[i + 1].bytes;
-        const same =
-          a.length + b.length === merged.length &&
-          Buffer.compare(a, merged.subarray(0, a.length)) === 0 &&
-          Buffer.compare(b, merged.subarray(a.length)) === 0;
-        if (same) {
-          next.push({ bytes: merged });
-          i += 1;
-          shrank = true;
-          continue;
-        }
+      // A later identical pair: compare the concatenated byte sequences.
+      if (i + 1 < cur.length && cur[i] + cur[i + 1] === merged) {
+        next.push(merged);
+        i += 1;
+        shrank = true;
+        continue;
       }
       next.push(cur[i]);
     }
@@ -115,16 +111,24 @@ function bpeMerge(ids: number[], rank: Map<string, number>): number {
 }
 
 class Cl100kEncoder {
-  b2i: Map<number, number>;
+  b2i: Int32Array;
   rank: Map<string, number>;
   pat: RegExp;
 
   constructor(data: Cl100kData) {
-    this.b2i = new Map(Object.entries(data.b2i).map(([k, v]) => [Number(k), Number(v)]));
-    // Rank table keyed by the base64 of the full merged byte sequence
-    // (A ++ B) — exactly the b64 field of the .tiktoken file. No folding
-    // to first/last byte, so all 100256 rules are preserved.
-    this.rank = new Map(Object.entries(data.rank).map(([k, v]) => [k, Number(v)]));
+    // Byte -> base token id as a flat 256-entry table; ids are 0..255.
+    this.b2i = new Int32Array(256).fill(-1);
+    for (const [k, v] of Object.entries(data.b2i)) {
+      const b = Number(k);
+      if (b >= 0 && b < 256) this.b2i[b] = Number(v);
+    }
+    // Rank table keyed by the raw byte sequence (latin1 string), decoded once
+    // from the vendored base64 keys. No first/last-byte folding, so all 100256
+    // rules are preserved.
+    this.rank = new Map();
+    for (const [k, v] of Object.entries(data.rank)) {
+      this.rank.set(Buffer.from(k, 'base64').toString('latin1'), Number(v));
+    }
     // The pre-tokenization regex, JS-adapted from the vendored pat.
     this.pat = new RegExp(data.pat, 'gu');
   }
@@ -146,9 +150,9 @@ class Cl100kEncoder {
   _chunkCount(chunk: string): number {
     const bytes = Buffer.from(chunk, 'utf8');
     const ids: number[] = [];
-    for (const b of bytes) {
-      const id = this.b2i.get(b);
-      if (id !== undefined) ids.push(id);
+    for (let i = 0; i < bytes.length; i += 1) {
+      const id = this.b2i[bytes[i]];
+      if (id >= 0) ids.push(id);
     }
     return bpeMerge(ids, this.rank);
   }

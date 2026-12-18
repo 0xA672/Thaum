@@ -90,122 +90,132 @@ function dedentRule(lines: string[]): string[] | null {
 }
 
 /** The built-in derivation: priority order mirrors the old pass order. */
-export function builtinRules(opts: Opts = {}): RewriteRule[] {
-  return [
-    {
-      name: 'unwrap-outer-fence',
-      priority: 10,
-      apply(lines, ctx) {
-        const fenceIdx = lines.map((l, i) => (FENCE.test(l) ? i : -1)).filter((i) => i >= 0);
-        const outer = fenceIdx.length >= 2
-          && fenceIdx[0] <= 5
-          && fenceIdx[fenceIdx.length - 1] >= lines.length - 6;
-        if (!outer) return null;
-        ctx.state.hadFences = true;
-        return lines.filter((_, i) => !fenceIdx.includes(i));
-      },
-      provenance: { kind: 'structure', note: 'markdown fence unwrapped' },
+const BUILTIN_RULES: RewriteRule[] = [
+  {
+    name: 'unwrap-outer-fence',
+    priority: 10,
+    apply(lines, ctx) {
+      const fenceIdx = lines.map((l, i) => (FENCE.test(l) ? i : -1)).filter((i) => i >= 0);
+      const outer = fenceIdx.length >= 2
+        && fenceIdx[0] <= 5
+        && fenceIdx[fenceIdx.length - 1] >= lines.length - 6;
+      if (!outer) return null;
+      ctx.state.hadFences = true;
+      return lines.filter((_, i) => !fenceIdx.includes(i));
     },
-    {
-      name: 'leading-whitespace',
-      priority: 20,
-      match: /^[\s\u00A0\u3000\u2007\u202F]+/,
-      rewrite(line) { return replaceLeadingExotic(line); },
-      provenance: { kind: 'bytes', note: 'NBSP / full-width leading spaces made ASCII' },
+    provenance: { kind: 'structure', note: 'markdown fence unwrapped' },
+  },
+  {
+    name: 'leading-whitespace',
+    priority: 20,
+    match: /^[\s\u00A0\u3000\u2007\u202F]+/,
+    rewrite(line) { return replaceLeadingExotic(line); },
+    provenance: { kind: 'bytes', note: 'NBSP / full-width leading spaces made ASCII' },
+  },
+  {
+    name: 'drop-wrapper',
+    priority: 30,
+    match: WRAPPER,
+    rewrite() { return null; },
+    provenance: { kind: 'structure', note: 'BEGIN/END PATCH or <diff> wrapper removed' },
+  },
+  {
+    name: 'strip-quote-gutter',
+    priority: 40,
+    apply(lines, ctx) {
+      const next = stripRule(lines, /^\s*>\s?/, (l) => l.replace(/^\s*>\s?/, ''));
+      if (next) ctx.state.strippedQuotes = true;
+      return next;
     },
-    {
-      name: 'drop-wrapper',
-      priority: 30,
-      match: WRAPPER,
-      rewrite() { return null; },
-      provenance: { kind: 'structure', note: 'BEGIN/END PATCH or <diff> wrapper removed' },
+    provenance: { kind: 'gutter', note: '"> " quote prefix removed' },
+  },
+  {
+    name: 'strip-pipe-gutter',
+    priority: 50,
+    apply(lines, ctx) {
+      const next = stripRule(lines, /^\s*[│|]\s?/, (l) => l.replace(/^\s*[│|]\s?/, ''));
+      if (next) ctx.state.strippedGutters = true;
+      return next;
     },
-    {
-      name: 'strip-quote-gutter',
-      priority: 40,
-      apply(lines, ctx) {
-        const next = stripRule(lines, /^\s*>\s?/, (l) => l.replace(/^\s*>\s?/, ''));
-        if (next) ctx.state.strippedQuotes = true;
-        return next;
-      },
-      provenance: { kind: 'gutter', note: '"> " quote prefix removed' },
+    provenance: { kind: 'gutter', note: '"│ " gutter removed' },
+  },
+  {
+    name: 'dedent-after-gutters',
+    priority: 60,
+    apply(lines, ctx) {
+      const next = dedentRule(lines);
+      if (next) ctx.state.dedented = true;
+      return next;
     },
-    {
-      name: 'strip-pipe-gutter',
-      priority: 50,
-      apply(lines, ctx) {
-        const next = stripRule(lines, /^\s*[│|]\s?/, (l) => l.replace(/^\s*[│|]\s?/, ''));
-        if (next) ctx.state.strippedGutters = true;
-        return next;
-      },
-      provenance: { kind: 'gutter', note: '"│ " gutter removed' },
+    provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
+  },
+  {
+    name: 'strip-line-number-gutter',
+    priority: 70,
+    precondition: (lines, ctx) => ctx.opts.gutter !== false,
+    apply(lines, ctx) {
+      const next = stripRule(lines, LINE_NUMBER_GUTTER, (l) => l.replace(LINE_NUMBER_GUTTER, ''));
+      if (next) ctx.state.strippedGutters = true;
+      return next;
     },
-    {
-      name: 'dedent-after-gutters',
-      priority: 60,
-      apply(lines, ctx) {
-        const next = dedentRule(lines);
-        if (next) ctx.state.dedented = true;
-        return next;
-      },
-      provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
+    provenance: { kind: 'gutter', note: '"12 | " line-number gutter removed' },
+  },
+  {
+    name: 'dedent-final',
+    priority: 80,
+    apply(lines, ctx) {
+      const next = dedentRule(lines);
+      if (next) ctx.state.dedented = true;
+      return next;
     },
-    {
-      name: 'strip-line-number-gutter',
-      priority: 70,
-      precondition: (lines, ctx) => ctx.opts.gutter !== false,
-      apply(lines, ctx) {
-        const next = stripRule(lines, LINE_NUMBER_GUTTER, (l) => l.replace(LINE_NUMBER_GUTTER, ''));
-        if (next) ctx.state.strippedGutters = true;
-        return next;
-      },
-      provenance: { kind: 'gutter', note: '"12 | " line-number gutter removed' },
+    provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
+  },
+  {
+    name: 'trim-structural-whitespace',
+    priority: 90,
+    match: STRUCTURAL,
+    rewrite(line) { return line.replace(/[ \t]+$/, ''); },
+    provenance: { kind: 'bytes', note: 'trailing whitespace on a header line' },
+  },
+  {
+    name: 'trim-body-whitespace',
+    priority: 100,
+    precondition: (lines, ctx) => ctx.opts.keepTrailingWs !== true,
+    match: /^[+\- ]/,
+    rewrite(line) { return line.replace(/[ \t]+$/, ''); },
+    provenance: { kind: 'bytes', note: 'trailing whitespace on a diff body line' },
+  },
+  {
+    name: 'trim-blank-edges',
+    priority: 110,
+    apply(lines) {
+      let start = 0;
+      let end = lines.length;
+      while (start < end && lines[start].trim() === '') start += 1;
+      while (end > start && lines[end - 1].trim() === '') end -= 1;
+      if (start === 0 && end === lines.length) return null;
+      return lines.slice(start, end);
     },
-    {
-      name: 'dedent-final',
-      priority: 80,
-      apply(lines, ctx) {
-        const next = dedentRule(lines);
-        if (next) ctx.state.dedented = true;
-        return next;
-      },
-      provenance: { kind: 'indent', note: 'uniform extra indentation removed' },
-    },
-    {
-      name: 'trim-structural-whitespace',
-      priority: 90,
-      match: STRUCTURAL,
-      rewrite(line) { return line.replace(/[ \t]+$/, ''); },
-      provenance: { kind: 'bytes', note: 'trailing whitespace on a header line' },
-    },
-    {
-      name: 'trim-body-whitespace',
-      priority: 100,
-      precondition: (lines, ctx) => ctx.opts.keepTrailingWs !== true,
-      match: /^[+\- ]/,
-      rewrite(line) { return line.replace(/[ \t]+$/, ''); },
-      provenance: { kind: 'bytes', note: 'trailing whitespace on a diff body line' },
-    },
-    {
-      name: 'trim-blank-edges',
-      priority: 110,
-      apply(lines) {
-        let start = 0;
-        let end = lines.length;
-        while (start < end && lines[start].trim() === '') start += 1;
-        while (end > start && lines[end - 1].trim() === '') end -= 1;
-        if (start === 0 && end === lines.length) return null;
-        return lines.slice(start, end);
-      },
-      provenance: { kind: 'structure', note: 'leading/trailing blank lines removed' },
-    },
-  ];
+    provenance: { kind: 'structure', note: 'leading/trailing blank lines removed' },
+  },
+];
+
+export function builtinRules(_opts: Opts = {}): RewriteRule[] {
+  // Rule objects are immutable and read `opts` through the pass context, so the
+  // table is built once; callers get a fresh array to sort or extend.
+  return BUILTIN_RULES.slice();
 }
+
+const CUSTOM_RULE_CACHE = new WeakMap<object, RewriteRule[]>();
+const COMBINED_RULE_CACHE = new WeakMap<object, RewriteRule[]>();
 
 /** Compile declarative `rules` from thaum.json into line rules. */
 export function customRules(rules: unknown = []): RewriteRule[] {
+  if (!Array.isArray(rules)) return [];
+  const cached = CUSTOM_RULE_CACHE.get(rules);
+  if (cached) return cached.slice();
   const out: RewriteRule[] = [];
-  const list = Array.isArray(rules) ? (rules as CustomRuleInput[]) : [];
+  const list = rules as CustomRuleInput[];
   list.forEach((r, i) => {
     if (!r || typeof r.match !== 'string' || typeof r.replace !== 'string') return;
     let re: RegExp;
@@ -223,7 +233,19 @@ export function customRules(rules: unknown = []): RewriteRule[] {
       provenance: { kind: 'custom', note: r.description || 'project rewrite rule' },
     });
   });
-  return out;
+  CUSTOM_RULE_CACHE.set(rules, out);
+  return out.slice();
+}
+
+/** Built-ins plus a project's custom rules, cached per rules-array identity. */
+function rulesFor(opts: Opts): readonly RewriteRule[] {
+  const input = opts.rules;
+  if (!Array.isArray(input) || !input.length) return BUILTIN_RULES;
+  const cached = COMBINED_RULE_CACHE.get(input);
+  if (cached) return cached;
+  const combined = [...BUILTIN_RULES, ...customRules(input)];
+  COMBINED_RULE_CACHE.set(input, combined);
+  return combined;
 }
 
 /**
@@ -253,7 +275,7 @@ export function normalizeText(input: unknown, opts: Opts = {}): NormalizeResult 
     });
   }
 
-  const rules = [...builtinRules(opts), ...customRules(opts.rules)];
+  const rules = rulesFor(opts);
   const result = runRules(inputLines, rules, opts);
   const lines = result.lines;
 

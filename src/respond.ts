@@ -13,7 +13,7 @@ import {
   resolveUnresolved, applySelections, selectFromAnswer, describeQuestions, needsOccurrenceCheck,
   occurrenceQuestion,
 } from './resolve.js';
-import { rememberPending, peekPending, recentPending } from './pending.js';
+import { rememberPending, peekPending, recentPending, settlePending } from './pending.js';
 import { gatesFor, normalizeVariant } from './variant.js';
 import { contextOf } from './context.js';
 import { remember, rejectedPaths } from './memory.js';
@@ -23,6 +23,7 @@ import {
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { buildCertificates, certificateDigest } from './certificate.js';
+import { CallIdPrefix, callIdKind, turnPhaseOf } from './turn-phase.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -48,8 +49,7 @@ import { preImages } from './apply.js';
 import { resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
-import { reverseOps } from './reverse.js';
-import { rememberApplied, confirmAllPending, confirmLanded, lastConfirmed, recordLandings, landingFor } from './history.js';
+import { rememberApplied, confirmAllPending, confirmLanded, recordLandings, landingFor } from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
 import { config as symbolicConfig } from './config.js';
 import { encodeCl100k } from './encoder.js';
@@ -61,16 +61,27 @@ import { encodeCl100k } from './encoder.js';
 //   "cl100k_base" (default) | "off" (use chars/4 estimate)
 const TOKENIZER = String(symbolicConfig.tokenizer || 'cl100k_base').toLowerCase();
 
+const TOKEN_CACHE = createLru<number>(256);
+
 // Count tokens with cl100k_base when enabled, else the chars/4 estimate.
+// Repeated texts (the same payload across turns, a cached reply, the thinking
+// block counted for usage and again elsewhere) are recognised by hash and looked
+// up instead of being re-encoded with BPE; a miss costs one sha1 plus the encode.
 export function countTokens(text: unknown): number {
   const s = String(text ?? '');
   if (TOKENIZER === 'off') return Math.ceil(s.length / 4);
+  const key = hashText(s);
+  const cached = TOKEN_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  let n: number;
   try {
-    return encodeCl100k(s);
+    n = encodeCl100k(s);
   } catch (err) {
     console.warn(`[symbolic] cl100k_base encoder failed (${(err as Error).message}); using chars/4 estimate`);
-    return Math.ceil(s.length / 4);
+    n = Math.ceil(s.length / 4);
   }
+  TOKEN_CACHE.set(key, n);
+  return n;
 }
 
 const PARSE_CACHE = createLru(Number(process.env.SYMBOLIC_CACHE_SIZE || 64));
@@ -167,10 +178,11 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
           const p = pathOf(args);
           if (p) readPaths.add(normalizePath(p));
         }
-        if (id.startsWith('sym_read_')) preflightIds.push(id);
-        if (id.startsWith('sym_verify_')) verifyIds.push(id);
-        if (id.startsWith('sym_repair_')) repairIds.push(id);
-        if (id.startsWith('sym_fix_')) fixIds.push(id);
+        const idKind = callIdKind(id);
+        if (idKind === 'preflightRead') preflightIds.push(id);
+        if (idKind === 'verifyRead') verifyIds.push(id);
+        if (idKind === 'repairRead' || idKind === 'repairEdit') repairIds.push(id);
+        if (idKind === 'verifyFix') fixIds.push(id);
         const call = { id, name, kind, args, index: i };
         if (mutatesCall(call) && i > lastUserIdx) {
           mutatingCallCount += 1;
@@ -233,8 +245,14 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   }
 
   const hasResults = (ids: readonly string[]): boolean => ids.length > 0 && ids.every((id) => resultsById.has(id));
-  const lastIndexOf = (ids: readonly string[]): number =>
-    Math.max(...ids.map((id) => callById.get(id)?.index ?? -1));
+  const lastIndexOf = (ids: readonly string[]): number => {
+    let last = -1;
+    for (const id of ids) {
+      const idx = callById.get(id)?.index ?? -1;
+      if (idx > last) last = idx;
+    }
+    return last;
+  };
   const mutatingAfter = (ids: readonly string[]): boolean => {
     if (!ids.length) return false;
     const last = lastIndexOf(ids);
@@ -250,7 +268,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyPending = hasResults(verifyIds) && !mutatingAfter(verifyIds);
   const repairPending = hasResults(repairIds) && !mutatingAfter(repairIds);
   const verifyDone = !!verifyIds.length && hasResults(verifyIds);
-  const repairAttempted = [...callById.values()].some((c) => c.id?.startsWith?.('sym_repair_') && mutatesCall(c));
+  const repairAttempted = [...callById.values()].some((c) => callIdKind(c.id) === 'repairEdit' && mutatesCall(c));
   const fixAttempted = fixIds.length > 0;
 
   const lastMutation = Math.max(-1, ...[...callById.values()]
@@ -411,7 +429,9 @@ function touchedSummary(hist: History): string {
   }
   const entries = [...counts.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
   if (!entries.length) return '';
-  const width = Math.min(40, Math.max(...entries.map(([p]) => p.length)));
+  let maxLen = 0;
+  for (const [p] of entries) if (p.length > maxLen) maxLen = p.length;
+  const width = Math.min(40, maxLen);
   const rows = entries.map(([p, n]) => `  ${p.padEnd(width)}  ${n} edit${n === 1 ? '' : 's'}`);
   return `\n${rows.join('\n')}`;
 }
@@ -574,11 +594,22 @@ function detectAskTurn(messages: readonly WireMessage[], hist: History): WireMes
   const call = asks[asks.length - 1];
   const movedOn = [...hist.callById.values()].some((c) => c.index > call.index && mutatesCall(c));
   if (movedOn) return null;
-  const answered = hist.resultsById.get(call.id);
+  // The answer must still be the latest event. A tool answer counts only while
+  // no newer user message has arrived; accepting any tool result found anywhere
+  // in the history let an answered question hijack every later turn.
+  let answerIdx = -1;
+  for (let i = messages.length - 1; i > call.index; i -= 1) {
+    const m = messages[i];
+    if (m?.role === 'tool' && String(m.tool_call_id ?? '') === call.id) { answerIdx = i; break; }
+  }
+  const answered = answerIdx > hist.lastUserIdx;
   const last = messages[messages.length - 1];
-  const prose = !answered && last?.role === 'user' ? textOf(last) : '';
+  const prose = !answered && !hist.resultsById.has(call.id) && last?.role === 'user' ? textOf(last) : '';
   if (!answered && !prose) return null;
-  return { id: call.id, answerText: answered || prose, where: answered ? 'tool' : 'message', index: call.index };
+  // A prose reply can only answer a question that is still open.
+  if (!answered && !peekPending(call.id)) return null;
+  const answerText = answered ? String(hist.resultsById.get(call.id) || '') : prose;
+  return { id: call.id, answerText, where: answered ? 'tool' : 'message', index: call.index };
 }
 
 /**
@@ -651,6 +682,7 @@ function handleAskAnswer({
   if (!chosen.size) {
     const dismissed = /dismiss|cancel|reject|unanswered|not answered/i.test(answer);
     const asked = describeQuestions(record.questions);
+    if (dismissed) settlePending(askTurn.id, 'dismissed');
     return {
       result: textResult(
         dismissed
@@ -665,12 +697,14 @@ function handleAskAnswer({
   warnings.push(...applied.warnings);
   const picked = applied.ops.filter((op) => !isPendingOp(op)).length;
   if (!picked) {
+    settlePending(askTurn.id, 'empty');
     return {
       result: textResult(`Nothing was applied: ${applied.warnings.join('; ') || 'the answer matched no option'}.`, {
         ...meta, format: 'ask-empty', ops: 0,
       }, inTokens),
     };
   }
+  settlePending(askTurn.id, 'applied');
   warnings.push(`resolved ${picked} operation(s) from your answer`);
   return { ops: applied.ops, texts: record.texts };
 }
@@ -697,11 +731,15 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   // its words once, up front, so every branch below acts on the same diagnosis
   // and the thinking block can say why.
   const hasAskTool = tools.some((t: any) => classifyToolName(t?.function?.name ?? t?.name ?? '') === 'ask');
+  const hasReadTool = tools.some((t: any) => classifyToolName(t?.function?.name ?? t?.name ?? '') === 'read');
+  const firstLine = String(norm.text || '').split('\n').find((l) => l.trim()) || '';
   const replaceAllAsked = (parsed.ops || []).some((o) => o.replaceAll === true)
-    || /\b(?:replace|substitute|swap|change)\s+(?:all|every|each)\b|\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?(?:occurrences?|instances?|matches?|copies?)\b/i.test(norm.text || '');
+    || (!(parsed.ops || []).length
+      && /\b(?:replace|substitute|swap|change)\s+(?:all|every|each)\b|\b(?:all|every|each)\s+(?:of\s+)?(?:the\s+)?(?:occurrences?|instances?|matches?|copies?)\b/i.test(firstLine));
   const feedback = analyzeFailures(hist.failures, {
     replaceAll: replaceAllAsked,
     canAsk: hasAskTool,
+    canRead: hasReadTool,
     attempted: !!hist.repairAttempted,
   });
   const inTokens = countTokens(JSON.stringify(messages));
@@ -745,12 +783,68 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     meta.intent = 'apply';
   }
 
+  // A reply to a text question asked from the repair branch is an answer, not a
+  // new edit: consume it here instead of re-asking the same question.
+  if (!askOps && hist.repairPending && !hist.repairAttempted) {
+    const pending = recentPending();
+    const answerMsg = messages[messages.length - 1];
+    if (pending && answerMsg?.role === 'user' && norm.text.trim().length <= 240) {
+      const chosen = selectFromAnswer(norm.text, pending.questions);
+      if (chosen.size) {
+        const applied = applySelections(pending.ops, pending.questions, chosen);
+        warnings.push(...applied.warnings);
+        settlePending(pending.id, 'applied');
+        askOps = applied.ops;
+        askTexts = pending.texts || null;
+        meta.format = 'ask-answer';
+        meta.intent = 'apply';
+      }
+    }
+  }
+
+  // Explicit phase of this turn (src/turn-phase.ts): the branches below are the
+  // transitions of one named state machine instead of unrelated ifs.
+  const waitingForToolPayload = source === 'tool' && !hist.editsAfterUser;
+  const lastMsg = messages[messages.length - 1];
+  const awaitingToolResults = !!lastMsg
+    && lastMsg.role === 'assistant'
+    && Array.isArray(lastMsg.tool_calls)
+    && lastMsg.tool_calls.length > 0
+    && hist.lastUserIdx < messages.length - 1;
+  const toolResultsAfterUser = messages.some((m, i) => i > hist.lastUserIdx && m?.role === 'tool');
+  const sequentialMore = body.parallel_tool_calls === false
+    && hist.mutatingCallCount < expectedCallCount(parsed.ops);
+  // `askOps` means this turn's tool result was the answer to our question: it
+  // brought back file choices, not a finished apply, so the loop must go on.
+  const stopForResults = (toolResultsAfterUser || awaitingToolResults)
+    && !hist.preflightPending
+    && !waitingForToolPayload
+    && !sequentialMore
+    && !askOps;
+  const phase = turnPhaseOf({
+    reviewModel: false,
+    askTurn: false,
+    verifyPending: !!hist.verifyPending,
+    fixAttempted: !!hist.fixAttempted,
+    repairPending: !!hist.repairPending,
+    repairAttempted: !!hist.repairAttempted,
+    answeringAsk: !!askOps,
+    settle: stopForResults,
+    emitText: body.tool_choice === 'none' || model.includes('echo') || tools.length === 0,
+    hasPendingOps: false,
+  });
+
   // --- verification turn: the read-backs we asked for have arrived -------------
-  if (hist.verifyPending && !hist.fixAttempted) {
+  if (phase === 'verify') {
     const checked = verifyOps(parsed.ops, hist.fileTexts, { ...opts, preTexts: hist.preTexts });
     if (!checked.problems.length) {
       confirmAllPending(checked.confirmed);
-      return textResult(`Verified ${checked.confirmed.length || parsed.ops.length} change(s).`, {
+      const checkedCount = checked.confirmed.length;
+      const skipped = Math.max(0, parsed.ops.length - checkedCount);
+      const verifiedText = checkedCount
+        ? `Verified ${checkedCount} change(s).${skipped > 0 ? ` ${skipped} operation(s) had no read-back to check.` : ''}`
+        : `Nothing could be verified: no read-back covered the ${parsed.ops.length} operation(s).`;
+      return textResult(verifiedText, {
         ...meta, format: 'verified', ops: parsed.ops.length,
       }, inTokens);
     }
@@ -763,7 +857,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         ...meta, format: 'truncated-read', ops: 0,
       }, inTokens);
     }
-    const fix = planCalls(anchored.ops, tools, { ...opts, prefer: 'edit', idPrefix: 'sym_fix' });
+    const fix = planCalls(anchored.ops, tools, { ...opts, prefer: 'edit', idPrefix: CallIdPrefix.verifyFix });
     warnings.push(...fix.notes);
     if (fix.calls.length) {
       rememberApplied(norm.text, anchored.ops);
@@ -789,7 +883,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   // --- repair turn: we asked for the file, now rebuild the failing edit --------
   // An answer to the repair question brings its own resolved ops, so the rebuild
   // must not run again on that same turn — it would only re-ask the question.
-  if (hist.repairPending && !hist.repairAttempted && !askOps) {
+  if (phase === 'repair') {
     // The harness may have named an alternative path ("did you mean ...").
     // Retarget the failing op to it before anchoring, so the rebuilt edit lands
     // where the harness said the file actually is.
@@ -866,7 +960,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     });
     if (asks.length) {
       const calls = buildAskCalls(asks, tools, warnings);
-      const askId = calls[0]?.id || `sym_ask_text_${hashText(norm.text).slice(0, 12)}`;
+      const askId = calls[0]?.id || `${CallIdPrefix.askText}_${hashText(norm.text).slice(0, 12)}`;
       const texts = new Map<string, string>();
       for (const op of anchored.ops) {
         if (op.kind !== 'update' || !op.path) continue;
@@ -901,7 +995,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     if (stalePaths.length) {
       warnings.push(`left ${stalePaths.length} stale hunk(s) out of the repair on ${[...new Set(stalePaths)].join(', ')}: the removed lines are still not in the freshly read file`);
     }
-    const plan = planCalls(usable, tools, { ...opts, idPrefix: 'sym_repair' });
+    const plan = planCalls(usable, tools, { ...opts, idPrefix: CallIdPrefix.repairEdit });
     warnings.push(...plan.notes);
     if (plan.calls.length) {
       rememberApplied(norm.text, usable);
@@ -924,26 +1018,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     );
   }
 
-  const waitingForToolPayload = source === 'tool' && !hist.editsAfterUser;
-  const lastMsg = messages[messages.length - 1];
-  const awaitingToolResults = !!lastMsg
-    && lastMsg.role === 'assistant'
-    && Array.isArray(lastMsg.tool_calls)
-    && lastMsg.tool_calls.length > 0
-    && hist.lastUserIdx < messages.length - 1;
-  const toolResultsAfterUser = messages.some((m, i) => i > hist.lastUserIdx && m?.role === 'tool');
-
-  const sequentialMore = body.parallel_tool_calls === false
-    && hist.mutatingCallCount < expectedCallCount(parsed.ops);
-  // `askOps` means this turn's tool result was the answer to our question: it
-  // brought back file choices, not a finished apply, so the loop must go on.
-  const stopForResults = (toolResultsAfterUser || awaitingToolResults)
-    && !hist.preflightPending
-    && !waitingForToolPayload
-    && !sequentialMore
-    && !askOps;
-
-  if (stopForResults) {
+  if (phase === 'settle') {
     // Failed edit + a recoverable cause + no repair yet -> ask for the file.
     // The harness's own words decide what counts as recoverable: a missing
     // match, an ambiguous match, a stale read, or a path it named as the one
@@ -956,7 +1031,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         ...feedback.map((ins) => ins.suggestedPath),
       ].filter((p): p is string => !!p))];
       if (targets.length) {
-        const reads = buildReadCalls(targets, tools, warnings, 'sym_repair_read');
+        const reads = buildReadCalls(targets, tools, warnings, CallIdPrefix.repairRead);
         if (reads.length) {
           return toolsResult(reads, {
             ...meta, format: 'repair-read', ops: parsed.ops.length, strategy: 'repair-read',
@@ -968,7 +1043,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     if (opts.verify && gates.verify && !hist.verifyDone && !hist.fixAttempted && (hist.successfulMutations ?? 0) > 0 && !hist.errored) {
       const targets = [...new Set(parsed.ops.map((o) => (o.kind === 'move' ? o.to : o.path)).filter((p): p is string => !!p))];
       if (targets.length) {
-        const reads = buildReadCalls(targets, tools, warnings, 'sym_verify_read');
+        const reads = buildReadCalls(targets, tools, warnings, CallIdPrefix.verifyRead);
         if (reads.length) {
           return toolsResult(reads, {
             ...meta, format: 'verify-read', ops: parsed.ops.length, strategy: 'verify-read',
@@ -987,11 +1062,17 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
       // hunk against the real file, so the same change is emitted with the
       // file's own indentation.
       const landed: Op[] = [];
+      let allKnown = true;
       for (const id of hist.okCalls || []) {
         const ops = landingFor(norm.text, id);
-        if (ops) landed.push(...ops);
+        if (!ops) { allKnown = false; continue; }
+        landed.push(...ops);
       }
-      confirmLanded(norm.text, landed.length ? landed : null);
+      // `null` means the whole patch landed. Only claim that when every
+      // acknowledged call had a recorded landing; if any call's mapping is
+      // unknown, confirm the landed subset (possibly empty) instead of marking
+      // rejected hunks as landed.
+      confirmLanded(norm.text, landed.length || !allKnown ? landed : null);
       // A one-off note: it explains the next few turns, then compaction drops it.
       if (gates.memory && opts.memory !== false) {
         const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
@@ -1023,7 +1104,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
 
   // No tools (title/summary calls, tool_choice:none, echo model): never emit
   // tool_calls. For diff payloads, return the canonical patch as plain text.
-  if (body.tool_choice === 'none' || model.includes('echo') || tools.length === 0) {
+  if (phase === 'emit-text') {
     let text;
     // A hunk with no path cannot be rendered into `*** Update File: …`; saying so
     // beats emitting a patch that names the file "null".
@@ -1052,44 +1133,47 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     intentResult = parseIntent(norm, runOpts);
     meta.intent = intentResult.intent;
     // A harness without an ask tool gets the question as text, so the reply is an
-    // ordinary user message ("2", "src/a.js", "all"). Only an *unrecognised*
-    // message can be such an answer: a real command always wins over a pending
-    // question, so a `replace all …` typed later is never mistaken for "all".
-    if (intentResult.intent === 'unknown') {
-      const pending = recentPending();
-      if (pending && norm.text.trim().length <= 240) {
-        const chosen = selectFromAnswer(norm.text, pending.questions);
-        if (chosen.size) {
-          const applied = applySelections(pending.ops, pending.questions, chosen);
-          warnings.push(...applied.warnings);
-          ops = applied.ops;
-          anchorTexts = mergeAnchorTexts(anchorTexts, pending.texts);
-          meta.format = 'ask-answer';
-          meta.intent = 'apply';
-        }
+    // ordinary user message ("2", "src/a.js", "all", "yes"). An unrecognised
+    // message or an acknowledgement can answer an open question; a real command
+    // always wins over a pending question, so `replace all …` is never "all".
+    const pending = recentPending();
+    const canAnswer = intentResult.intent === 'unknown' || intentResult.intent === 'ack';
+    if (canAnswer && pending && norm.text.trim().length <= 240) {
+      const chosen = selectFromAnswer(norm.text, pending.questions);
+      if (chosen.size) {
+        const applied = applySelections(pending.ops, pending.questions, chosen);
+        warnings.push(...applied.warnings);
+        settlePending(pending.id, 'applied');
+        ops = applied.ops;
+        anchorTexts = mergeAnchorTexts(anchorTexts, pending.texts);
+        meta.format = 'ask-answer';
+        meta.intent = 'apply';
       }
     }
   }
   if (!askOps && !ops.length) {
     if (intentResult && intentResult.intent === 'undo') {
-      const last = lastConfirmed();
-      if (!last) {
+      const undoOps = sanitizeOps(intentResult.ops ?? [], warnings, opts);
+      if (!undoOps.length) {
         return textResult(
           intentResult.reply || 'No confirmed patch to undo.',
           { ...meta, format: 'nl:undo', intent: 'undo' },
           inTokens,
         );
       }
-      const reversed = reverseOps(last.ops);
-      warnings.push(...reversed.warnings);
-      const plan = planCalls(reversed.ops, tools, { ...opts, idPrefix: 'sym_undo_' });
+      const plan = planCalls(undoOps, tools, { ...opts, idPrefix: CallIdPrefix.undo });
       warnings.push(...plan.notes);
       if (!plan.calls.length) {
         return textResult(intentResult.reply || 'Nothing to undo: the last patch is not reversible from its diff alone.', {
           ...meta, format: 'nl:undo', intent: 'undo',
         }, inTokens);
       }
-      attachCertificates(meta, reversed.ops);
+      // The undo is a patch of its own: once the harness confirms its calls it
+      // becomes the newest confirmed entry, so the next undo reverses this one
+      // (a redo) instead of resending the same reverse edit.
+      rememberApplied(norm.text, undoOps);
+      recordLandings(norm.text, plan.landings);
+      attachCertificates(meta, undoOps);
       return toolsResult(plan.calls, { ...meta, format: 'nl:undo', strategy: 'undo', intent: 'undo' }, inTokens);
     }
     ops = sanitizeOps(intentResult?.ops ?? [], warnings, opts);
@@ -1113,7 +1197,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     for (const miss of res.unresolved) warnings.push(`could not locate the change target: ${miss.reason}`);
     if (res.questions.length) {
       const calls = buildAskCalls(res.questions, tools, warnings);
-      const askId = calls[0]?.id || `sym_ask_text_${hashText(norm.text).slice(0, 12)}`;
+      const askId = calls[0]?.id || `${CallIdPrefix.askText}_${hashText(norm.text).slice(0, 12)}`;
       rememberPending({
         id: askId, ops, questions: res.questions, texts: res.texts, payload: norm.text,
       });

@@ -161,7 +161,11 @@ export function readVerdict(
 
   const said = messageOf(text);
   if (!said) return base;
-  if (FAILURE_RE.test(said)) {
+  // The verdict lives on the status line. A harness that echoes the new file
+  // or diff body after "Updated …" must not be read as a failure just because
+  // the echoed code contains a word like "invalid" or "identical".
+  const statusLine = messageOf(text.split('\n').find((l) => l.trim()) || '') || said;
+  if (FAILURE_RE.test(statusLine)) {
     return {
       ...base,
       verdict: 'failed',
@@ -170,7 +174,7 @@ export function readVerdict(
       reason: classifyFailure(said) ?? 'unknown',
     };
   }
-  if (SUCCESS_RE.test(said)) {
+  if (SUCCESS_RE.test(statusLine)) {
     return { ...base, verdict: 'ok', source: 'text', message: said };
   }
   // 3. Silence is not a verdict. A harness that says nothing has told us
@@ -255,7 +259,7 @@ export function shellEdit(command: unknown): ShellEdit | null {
   const rm = /^rm -f -- '(.+)'$/.exec(cmd.trim());
   if (rm) return { op: 'delete', path: rm[1] };
   const mv = /&& mv -- '(.+)' '(.+)'$/.exec(cmd.trim());
-  if (mv) return { op: 'move', path: mv[2], to: mv[2] };
+  if (mv) return { op: 'move', path: mv[1], to: mv[2] };
   return null;
 }
 
@@ -274,8 +278,8 @@ export function changeIdentity(op: Op): string {
   const flat = (text: string): string => text.split('\n').map((l) => l.trim()).join('\n');
   if (op.kind === 'update') {
     const hunks = (op.hunks || [])
-      .map((h) => `${flat(h.changes.filter((c) => c.type !== 'add').map((c) => c.text).join('\n'))} ${flat(h.changes.filter((c) => c.type !== 'del').map((c) => c.text).join('\n'))}`)
-      .join('');
+      .map((h) => `${flat(h.changes.filter((c) => c.type !== 'add').map((c) => c.text).join('\n'))}\u0000${flat(h.changes.filter((c) => c.type !== 'del').map((c) => c.text).join('\n'))}`)
+      .join('\u0001');
     return `update:${op.path ?? ''}:${hunks}`;
   }
   if (op.kind === 'move') return `move:${op.from}:${op.to}`;

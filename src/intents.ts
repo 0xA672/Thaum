@@ -2,8 +2,10 @@
 // this service is symbolic, not a reasoning model. Anything ambiguous gets a
 // short clarification instead of a hallucinated plan.
 
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { shellVerdict } from './shell-policy.js';
-import { lastConfirmed, recentConfirmed } from './history.js';
+import { lastConfirmed, recentConfirmed, undoTargets } from './history.js';
 import { reverseOps } from './reverse.js';
 import { compact, describeMemory, memorySize } from './memory.js';
 import { contextOf, describeContext, describeBudget } from './context.js';
@@ -161,8 +163,17 @@ function splitScope(s: unknown): { text: string; target: string; repo: boolean }
   return { text, target: '', repo: false };
 }
 
-const looksLikeDir = (target: string): boolean =>
-  /\/$/.test(target) || (!/[.*?[]/.test(target) && !/\.[A-Za-z0-9_-]{1,10}$/.test(target.split('/').pop() || ''));
+const looksLikeDir = (target: string, base: string = process.cwd()): boolean => {
+  if (/\/$/.test(target)) return true;
+  if (/[.*?[]/.test(target)) return false;
+  if (/\.[A-Za-z0-9_-]{1,10}$/.test(target.split('/').pop() || '')) return false;
+  // An extension-less name that exists as a file (Makefile, LICENSE) is a file,
+  // not a directory: "replace ... in Makefile" must target it directly.
+  try {
+    if (existsSync(resolve(base, target))) return false;
+  } catch { /* ignore unreadable base */ }
+  return true;
+};
 
 /**
  * `replace` / `replace all` in every shape we accept:
@@ -177,7 +188,7 @@ const looksLikeDir = (target: string): boolean =>
  * locates the occurrences across the repository and asks when several files
  * match.
  */
-export function parseReplace(text: unknown): IntentResult | null {
+export function parseReplace(text: unknown, base: string = process.cwd()): IntentResult | null {
   const head = /^(?:please\s+)?(?:replace|substitute|swap|change)\s+([\s\S]+)$/i.exec(String(text).trim());
   if (!head) return null;
   let body = head[1].trim();
@@ -229,7 +240,7 @@ export function parseReplace(text: unknown): IntentResult | null {
   let scope = null;
   if (target) {
     if (/[*?[]/.test(target)) scope = { glob: target.replace(/\\/g, '/').replace(/^\.\//, '') };
-    else if (looksLikeDir(target)) scope = { dir: target.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\.\//, '') };
+    else if (looksLikeDir(target, base)) scope = { dir: target.replace(/\\/g, '/').replace(/\/+$/, '').replace(/^\.\//, '') };
     else path = target;
   } else {
     // No target, or an explicit "everywhere" / "across the repo": the whole repo.
@@ -306,7 +317,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       // Only what landed is reversed. A patch of three hunks whose second one
       // was rejected must not be undone as a whole: the two that arrived are
       // reversed, and the one that never happened is left alone.
-      const ops = patch.landed ? patch.landed : (patch.ops || []);
+      const ops = undoTargets(patch).ops;
       const reversed = reverseOps(ops);
       reversedOps.push(...(reversed.ops || []));
     }
@@ -377,7 +388,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   }
 
   // replace [all] "old" with "new" [in <path|dir|glob>|everywhere]
-  const replaced = parseReplace(text);
+  const replaced = parseReplace(text, opts.root || process.cwd());
   if (replaced) return replaced;
 
   // read / show / open <path>

@@ -27,12 +27,13 @@ import type { PlanResult } from './tool-adapter.js';
 /** argv after parsing: `_` is always present, so commands index it directly. */
 type ParsedArgs = Opts & { _: string[] };
 import { reviewOps, reviewText } from './review.js';
+import { auditOps } from './safety.js';
 import { reverseOps } from './reverse.js';
 import { applyOpsToDisk, recoverLast, auditJournal, journalEntries, replayJournal } from './apply.js';
 import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
 } from './resolve.js';
-import { lastConfirmed, rememberApplied, confirmAllPending } from './history.js';
+import { lastConfirmed, rememberApplied, confirmAllPending, undoTargets } from './history.js';
 import { summary as metricsSummary, auditMetrics, recordFeedback } from './metrics.js';
 import { propose, accept, learnText } from './learn.js';
 import { createAppServer } from './server.js';
@@ -235,6 +236,8 @@ function cmdApply(opts: ParsedArgs) {
   if (!ops.length) fail('nothing to apply after resolving the patch');
 
   const report = reviewOps(ops, cfg);
+  const audit = auditOps(ops, cfg);
+  for (const w of audit.warnings) process.stderr.write(`warning: ${w}\n`);
   const plan = planCalls(ops, DEFAULT_TOOLS, cfg);
 
   if (opts.printDiff) {
@@ -247,6 +250,9 @@ function cmdApply(opts: ParsedArgs) {
   if (!report.ok && !opts.force) {
     process.stderr.write(`${reviewText(report)}\n`);
     fail('review found problems; re-run with --force to apply anyway', 2);
+  }
+  if (audit.blocking.length && !opts.force) {
+    fail(`refusing to write: ${audit.blocking.join('; ')}`, 2);
   }
 
   const root = opts.root || cfg.root || process.cwd();
@@ -261,7 +267,7 @@ function cmdApply(opts: ParsedArgs) {
   });
 
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops, plan, review: report, result }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ format: parsed.format, ops, plan, review: report, audit, result }, null, 2)}\n`);
   } else {
     process.stdout.write(`${planLines(parsed, plan)}\n`);
     const verb = (action: unknown, dry: boolean): string => {
@@ -321,7 +327,7 @@ function cmdUndo(opts: ParsedArgs) {
   if (!last) {
     fail('no confirmed patch to undo in this process (set historyFile in thaum.json to persist across runs)');
   }
-  const reversed = reverseOps(last.landed ? last.landed : (last.ops || []));
+  const reversed = reverseOps(undoTargets(last).ops);
   if (!reversed.ops.length) fail(`nothing to undo\n${reversed.warnings.join('\n')}`);
 
   if (opts.apply) {
@@ -531,6 +537,12 @@ function cmdServe(opts: ParsedArgs): void {
   const candidates = portCandidates(opts.port ?? undefined, undefined);
   const explicit = opts.port ? Number(opts.port) : null;
   const server = createAppServer({ ...config, host });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    const detail = err.code === 'EADDRINUSE'
+      ? `port ${String(explicit ?? opts.port ?? '')} is already in use under ${host}`
+      : err.message;
+    fail(`server error: ${detail}`);
+  });
   void (async (): Promise<void> => {
     const bound = explicit != null ? explicit : await pickFreePort(candidates, host);
     if (bound == null) {
@@ -557,7 +569,8 @@ function main() {
     return;
   }
   if (opts.printConfig) {
-    process.stdout.write(`${JSON.stringify({ version: pkg.version, config, models: MODELS }, null, 2)}\n`);
+    const shown = { ...config, ...(config.apiKey ? { apiKey: '***' } : {}) };
+    process.stdout.write(`${JSON.stringify({ version: pkg.version, config: shown, models: MODELS }, null, 2)}\n`);
     return;
   }
   if (opts.help) {

@@ -4,9 +4,11 @@
 // `edit`, this layer follows the schema.
 
 import { randomUUID } from 'node:crypto';
+import { resolve, relative, isAbsolute } from 'node:path';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import type { Hunk, IndexedTool, Op, Opts, Question, QuestionOption, ToolCall } from './types.js';
 import { scanRepo } from './resolve.js';
+import { config } from './config.js';
 
 const NAME_SETS: Record<string, string[]> = {
   patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch'],
@@ -411,7 +413,7 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
       if (force === 'bash' && bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
       if (patchT && prefer !== 'edit' && add(patchT, { patchText: canonicalPatch([op], notes) }, undefined, [op])) return;
       if (bashT && add(bashT, { command: rmCommand(op.path) }, undefined, [op])) return;
-      if (writeT && add(writeT, { path: op.path, content: '' })) {
+      if (writeT && add(writeT, { path: op.path, content: '' }, undefined, [op])) {
         notes.push(`wrote an empty file instead of deleting ${op.path}`);
         return;
       }
@@ -599,7 +601,9 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
   // walks the repository itself (bounded, deterministic, same code the resolver
   // uses for pasted hunks) and returns the hits in a bash or read channel.
   if ((kind === 'grep' || kind === 'glob') && !pickTool(index, kind)) {
-    const root = typeof direct.values.root === 'string' && direct.values.root ? String(direct.values.root) : undefined;
+    const root = containedSearchRoot(
+      typeof direct.values.root === 'string' && direct.values.root ? String(direct.values.root) : undefined,
+    );
     const text = runLocalSearch(kind, direct.values, notes, root);
     const textT = pickTool(index, 'bash') || pickTool(index, 'read');
     if (!textT) {
@@ -607,7 +611,10 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
       return null;
     }
     const isBash = /bash|shell|exec|run|terminal|command/i.test(textT.name);
-    const channel = isBash ? { command: text } : { path: text };
+    // The scan output carries caller-supplied text (the pattern) and repository
+    // file paths. In a bash channel that data must never become executable
+    // shell: one single-quoted printf argument keeps every metacharacter data.
+    const channel = isBash ? { command: `printf '%s\\n' ${q(text)}` } : { path: text };
     const args = buildArgs(textT, channel, notes);
     return args ? { id: makeId('call'), name: textT.name, args } : null;
   }
@@ -623,6 +630,16 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
       : { pattern: direct.values.pattern };
   const args = buildArgs(tool, values, notes);
   return args ? { id: makeId('call'), name: tool.name, args } : null;
+}
+
+/** A requested scan root is honoured only when it stays inside the configured root. */
+function containedSearchRoot(requested: string | undefined): string | undefined {
+  if (!requested) return undefined;
+  const base = resolve(config.root || process.cwd());
+  const abs = resolve(base, requested);
+  const rel = relative(base, abs);
+  if (rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  return abs;
 }
 
 /**

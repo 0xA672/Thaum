@@ -18,6 +18,59 @@ const TOKEN_OPERATORS: string[] = [
   '&=', '|=', '^=', '<<', '>>', '**', '??', '?.', '::', '++', '--',
 ];
 
+const TOKEN_OPERATORS_BY_FIRST = new Map<string, string[]>();
+for (const op of TOKEN_OPERATORS) {
+  const first = op[0];
+  const list = TOKEN_OPERATORS_BY_FIRST.get(first);
+  if (list) list.push(op);
+  else TOKEN_OPERATORS_BY_FIRST.set(first, [op]);
+}
+
+interface ProfileRules {
+  strings: LangStringRule[];
+  block: Array<[string, string]>;
+  line: string[];
+  blockFirst: Set<string>;
+  lineFirst: Set<string>;
+}
+
+// Profiles are module-level constants with static rule lists. Sorting the string
+// rules and indexing comment openers by first character happens once per
+// profile instead of on every lexed line / syntax scan.
+const RULE_CACHE = new WeakMap<LangProfile, ProfileRules>();
+
+function rulesOf(profile: LangProfile): ProfileRules {
+  let cached = RULE_CACHE.get(profile);
+  if (cached) return cached;
+  const block = profile.blockComments || [];
+  const line = profile.lineComments || [];
+  cached = {
+    strings: (profile.strings || []).slice().sort((a, b) => b.open.length - a.open.length),
+    block,
+    line,
+    blockFirst: new Set(block.map(([open]) => open[0]).filter((c): c is string => !!c)),
+    lineFirst: new Set(line.map((c) => c[0]).filter((c): c is string => !!c)),
+  };
+  RULE_CACHE.set(profile, cached);
+  return cached;
+}
+
+// ASCII-exact char-code tests for the per-character hot loop; whitespace keeps
+// its regex fallback for the non-ASCII spaces that `\s` matches.
+const isWsAt = (s: string, i: number): boolean => {
+  const c = s.charCodeAt(i);
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12
+    || (c > 127 && /\s/.test(s[i]));
+};
+const isIdentStartCode = (c: number): boolean =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isIdentPartCode = (c: number): boolean =>
+  isIdentStartCode(c) || (c >= 48 && c <= 57);
+const isDigitCode = (c: number): boolean => c >= 48 && c <= 57;
+const isNumberPartCode = (c: number): boolean =>
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46;
+const isAlphaCode = (c: number): boolean => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
 const BASE: Omit<LangProfile, 'id'> = {
   lineComments: [],
   blockComments: [],
@@ -186,10 +239,12 @@ export function detectProfile(path: unknown, text: unknown, opts: Opts = {}): La
   if (/^#!.*\bruby/.test(first)) return PROFILES.rb;
   if (/^#!.*\b(?:bash|sh|zsh)\b/.test(first)) return PROFILES.sh;
   if (/^#!.*\bphp/.test(first)) return PROFILES.php;
-  if (/^\s*<\?php/.test(src)) return PROFILES.php;
-  if (/^\s*<!doctype html|<html\b/i.test(src)) return PROFILES.html;
-  if (/^\s*package\s+main\b/m.test(src) && /^\s*func\s+/m.test(src)) return PROFILES.go;
-  if (/\bfn\s+main\s*\(/.test(src) && /\blet\s+mut\b/.test(src)) return PROFILES.rs;
+  if (src.includes('<?php') && /^\s*<\?php/.test(src)) return PROFILES.php;
+  if (src.includes('<') && /^\s*<!doctype html|<html\b/i.test(src)) return PROFILES.html;
+  if (src.includes('package') && src.includes('func')
+    && /^\s*package\s+main\b/m.test(src) && /^\s*func\s+/m.test(src)) return PROFILES.go;
+  if (src.includes('fn') && src.includes('let')
+    && /\bfn\s+main\s*\(/.test(src) && /\blet\s+mut\b/.test(src)) return PROFILES.rs;
   return PROFILES.default;
 }
 
@@ -201,11 +256,11 @@ function lineOf(s: string, index: number): number {
 
 function regexAllowed(s: string, i: number): boolean {
   let j = i - 1;
-  while (j >= 0 && /\s/.test(s[j])) j -= 1;
+  while (j >= 0 && isWsAt(s, j)) j -= 1;
   if (j < 0) return true;
   if ('=(:,[!&|?{};'.includes(s[j])) return true;
   let k = j;
-  while (k >= 0 && /[A-Za-z_$]/.test(s[k])) k -= 1;
+  while (k >= 0 && isIdentPartCode(s.charCodeAt(k)) && s[k] !== '$' && !isDigitCode(s.charCodeAt(k))) k -= 1;
   const word = s.slice(k + 1, j + 1);
   return /^(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/.test(word);
 }
@@ -245,7 +300,7 @@ function skipRegex(s: string, start: number): number {
     else if (ch === ']') inClass = false;
     else if (ch === '/' && !inClass) {
       i += 1;
-      while (i < s.length && /[a-z]/i.test(s[i])) i += 1;
+      while (i < s.length && isAlphaCode(s.charCodeAt(i))) i += 1;
       return i;
     } else if (ch === '\n') return i;
     i += 1;
@@ -266,7 +321,7 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
 
   for (const [open] of profile.brackets) { counts[open] = 0; opens[open] = 0; closes[open] = 0; }
   const s = String(text ?? '');
-  const strings = (profile.strings || []).slice().sort((a, b) => b.open.length - a.open.length);
+  const rules = rulesOf(profile);
   let i = 0;
 
   const finish = () => ({
@@ -278,7 +333,9 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
   });
 
   while (i < s.length) {
-    const block = (profile.blockComments || []).find(([open]) => s.startsWith(open, i));
+    const block = rules.blockFirst.has(s[i])
+      ? rules.block.find(([open]) => s.startsWith(open, i))
+      : undefined;
     if (block) {
       const end = s.indexOf(block[1], i + block[0].length);
       if (end < 0) { unterminated.push({ open: block[0], at: lineOf(s, i) }); return finish(); }
@@ -286,7 +343,9 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
       continue;
     }
 
-    const lineC = (profile.lineComments || []).find((c) => s.startsWith(c, i));
+    const lineC = rules.lineFirst.has(s[i])
+      ? rules.line.find((c) => s.startsWith(c, i))
+      : undefined;
     if (lineC) {
       const nl = s.indexOf('\n', i);
       if (nl < 0) break;
@@ -294,7 +353,7 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
       continue;
     }
 
-    const str = strings.find((rule) => s.startsWith(rule.open, i));
+    const str = rules.strings.find((rule) => s.startsWith(rule.open, i));
     if (str) {
       const res = skipString(s, i, str);
       if (!res.closed) { unterminated.push({ open: str.open, at: lineOf(s, i) }); return finish(); }
@@ -321,12 +380,14 @@ export function scanSyntax(text: unknown, profile?: LangProfile | null): SyntaxS
 export function lexLine(line: unknown, profile?: LangProfile | null): string[] | null {
   if (!profile) return null;
   const s = String(line ?? '');
-  const strings = (profile.strings || []).slice().sort((a, b) => b.open.length - a.open.length);
+  const rules = rulesOf(profile);
   const tokens = [];
   let i = 0;
 
   while (i < s.length) {
-    const block = (profile.blockComments || []).find(([open]) => s.startsWith(open, i));
+    const block = rules.blockFirst.has(s[i])
+      ? rules.block.find(([open]) => s.startsWith(open, i))
+      : undefined;
     if (block) {
       const end = s.indexOf(block[1], i + block[0].length);
       const j = end < 0 ? s.length : end + block[1].length;
@@ -335,10 +396,12 @@ export function lexLine(line: unknown, profile?: LangProfile | null): string[] |
       continue;
     }
 
-    const lineC = (profile.lineComments || []).find((c) => s.startsWith(c, i));
+    const lineC = rules.lineFirst.has(s[i])
+      ? rules.line.find((c) => s.startsWith(c, i))
+      : undefined;
     if (lineC) { tokens.push(s.slice(i)); break; }
 
-    const str = strings.find((rule) => s.startsWith(rule.open, i));
+    const str = rules.strings.find((rule) => s.startsWith(rule.open, i));
     if (str) {
       const res = skipString(s, i, str);
       const j = Math.max(res.end, i + 1);
@@ -354,25 +417,32 @@ export function lexLine(line: unknown, profile?: LangProfile | null): string[] |
       continue;
     }
 
-    if (/\s/.test(s[i])) { i += 1; continue; }
+    if (isWsAt(s, i)) { i += 1; continue; }
+    const code = s.charCodeAt(i);
 
-    if (/[A-Za-z_$]/.test(s[i])) {
+    if (isIdentStartCode(code)) {
       let j = i + 1;
-      while (j < s.length && /[A-Za-z0-9_$]/.test(s[j])) j += 1;
+      while (j < s.length && isIdentPartCode(s.charCodeAt(j))) j += 1;
       tokens.push(s.slice(i, j));
       i = j;
       continue;
     }
 
-    if (/[0-9]/.test(s[i])) {
+    if (isDigitCode(code)) {
       let j = i + 1;
-      while (j < s.length && /[0-9A-Za-z_.]/.test(s[j])) j += 1;
+      while (j < s.length && isNumberPartCode(s.charCodeAt(j))) j += 1;
       tokens.push(s.slice(i, j));
       i = j;
       continue;
     }
 
-    const op = TOKEN_OPERATORS.find((candidate) => s.startsWith(candidate, i));
+    let op: string | null = null;
+    const candidates = TOKEN_OPERATORS_BY_FIRST.get(s[i]);
+    if (candidates) {
+      for (const candidate of candidates) {
+        if (s.startsWith(candidate, i)) { op = candidate; break; }
+      }
+    }
     if (op) { tokens.push(op); i += op.length; continue; }
 
     tokens.push(s[i]);

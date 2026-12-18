@@ -23,7 +23,7 @@ import type { Opts } from './types.js';
 // normal agent behaviour. Anything else that is opaque is refused.
 const DEFAULT_OPAQUE = 'npm,pnpm,yarn,bun,node,nodejs,python,python3,pytest,make,cargo,go,tsc,vitest,jest';
 
-const INLINE_CODE = /(?:^|\s)(?:-e|-c|-p|--eval|--exec|--print)(?:\s|=|$)/;
+const INLINE_CODE = /(?:^|\s)(?:-e|-c|-p|-m|-r|-E|--eval|--exec|--print|--require|--import|--input-type)(?:\s|=|['"`]|$)/;
 
 function listOf(value: unknown, fallback = ''): string[] {
   return String(value || fallback || '')
