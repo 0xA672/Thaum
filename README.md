@@ -78,7 +78,7 @@ npm start           # build + serve on http://127.0.0.1:44088/v1
 # [symbolic] Thaum 1.5.0 listening on http://127.0.0.1:44088/v1
 
 curl http://127.0.0.1:44088/health
-npm test            # builds, then 261 node:test tests against dist/
+npm test            # builds, then 516 node:test tests against dist/
 npm run typecheck:strict   # the typed core, with `strict` on
 npm run demo        # offline parse + token accounting demo
 bash examples/requests.sh
@@ -253,6 +253,9 @@ works from Claude Desktop, opencode, or any other MCP client.
 | `GET` | `/health` | liveness + version |
 | `GET` | `/healthz`, `/readyz` | liveness / readiness probes |
 | `GET` | `/stats` | cumulative counters (persisted when `SYMBOLIC_STATS_FILE` is set) |
+| `GET` | `/state` (also `/v1/state`) | snapshot of every in-memory state machine (`?session=<id>`) |
+| `POST` | `/state` | the same snapshot with `{session_id}` in the body |
+| `GET` | `/ui` | self-contained local dashboard polling `/health`, `/stats`, `/state`, `/v1/models` |
 | `GET` | `/metrics` | Prometheus text exposition |
 | `GET` | `/` | service info |
 
@@ -327,7 +330,14 @@ Every response also carries the numbers a TUI draws in its footer:
 | `X-Symbolic-Max-Output` | the output budget |
 | `X-Symbolic-Variant` | which effort dial produced the answer |
 | `X-Symbolic-In-Tokens` / `-Out-Tokens` | measured tokens (cl100k_base when vendored, else chars/4) |
-| `X-Symbolic-Ops`, `-Format`, `-Strategy`, `-Cache`, `-Warnings`, `-Warning-Details`, `-Receipts` | what the engine did |
+| `X-Symbolic-Ops`, `-Format`, `-Phase`, `-Strategy`, `-Cache`, `-Warnings`, `-Warning-Details`, `-Receipts` | what the engine did; `-Phase` is the explicit lifecycle phase (`plan`, `ask`, `verify`, `repair`, `settle`, `intent`, `undo`, …) |
+
+The hidden state machines are visible too: `GET /state` returns one snapshot of
+the turned phase, folded dialogue state, pending questions with their lifecycle
+state (`open`/`answered`/`dismissed`/`expired`), session memory, the
+confirmed-patch ring (`planned`/`confirmed`), the Responses session cache and the
+metrics ledger. `thaum state [--session <id>] [--json]` prints the same snapshot
+from the CLI, and `GET /ui` serves a local dashboard that renders it live.
 
 Requests with `tool_choice: "none"`, no `tools`, or the `symbolic-echo` model
 never emit tool calls (that also covers opencode's title/summary side requests).
@@ -508,6 +518,10 @@ counts towards `Applied N change(s)`.
 | `change all "old" to "new" in src/parser/` | directory-scoped `replace all` |
 | `replace "old" -> "new" everywhere` | repo-scoped `replace` |
 | `read src/app.js` | `read` |
+| `read src/app.js lines 10-20` | `read` with `offset`/`limit` when the tool schema accepts them |
+| `append "tail();" to src/app.js` / `append to src/app.js with content: …` | `edit`/`patch` end-of-file append |
+| `grep for "timeout: 60" in src/` | `grep` with `path`; a glob target or `include *.ts` becomes `include` |
+| `help <topic>` | the matching help section instead of the whole panel |
 | `read it` / `read that file` / `读刚才那个` | resolves the last target from the dialogue state, then `read` |
 | `run npm test` | `bash` |
 | `git status` / `jj status` / `repo status` | VCS-aware reply for the detected Git or jj repository (never runs `git` blindly in a jj checkout) |
@@ -974,6 +988,7 @@ thaum review patch.diff [--json]
 thaum audit [--root .] [--json]
 thaum replay [--root .] [--json]
 thaum stats [--json]
+thaum state [--session <id>] [--json]
 thaum learn [--dry-run|--accept N]
 thaum feedback ok|bad
 thaum init
@@ -1304,13 +1319,17 @@ src/
   history.ts       confirmed-patch ring (optionally persisted)
   tool-adapter.ts  ops -> schema-adapted tool_calls, DEFAULT_TOOLS, toUnified
   respond.ts       turn decision, repair/verify, loop termination, token accounting
+  state.ts         unified snapshot of every in-memory state machine
+  ui.ts            self-contained local dashboard served at GET /ui
+  manifest.ts      project manifest questions and conversation-root detection
+  turn-phase.ts    explicit turn/request phase vocabulary and call-id prefixes
   interop.ts       /v1/responses + /v1/messages translation
   sessions.ts      Responses previous_response_id store
   apply.ts         transactional on-disk application, journal, lock, recover
   server.ts        HTTP + SSE + metrics + persistence
   cli.ts           thaum CLI
   mcp.ts           MCP stdio server
-test/              261 node:test tests (run against dist/)
+test/              516 node:test tests (run against dist/)
 examples/          opencode configs, sample diffs, curl smoke test
 scripts/demo.ts    offline parse + token demo
 dist/              the build output (what bin/ and npm start run)

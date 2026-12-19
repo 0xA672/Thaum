@@ -46,7 +46,9 @@ after(async () => {
 async function post(path: string, body: unknown, headers: Record<string, string> = {}): Promise<any> {
   return fetch(base + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    // The service never falls back to its own cwd: path-dependent requests
+    // state their project root, as a client in a project directory would.
+    headers: { 'content-type': 'application/json', 'x-symbolic-root': process.cwd(), ...headers },
     body: JSON.stringify(body),
   });
 }
@@ -101,6 +103,18 @@ test('non-streaming chat completion returns harness tool_calls', async () => {
   assert.equal(args.newString, 'const a = 1;\nconst b = 3;');
   // The response is tiny compared to the request context.
   assert.ok(Number(res.headers.get('x-symbolic-out-tokens')) < Number(res.headers.get('x-symbolic-in-tokens')));
+});
+
+test('a path-dependent turn without a project directory fails closed', async () => {
+  const body = await (await post('/v1/chat/completions', {
+    model: 'symbolic-edit',
+    messages: [{ role: 'user', content: DIFF }],
+    tools: TOOLS,
+  }, { 'x-symbolic-root': '' })).json();
+  const msg = body.choices[0].message;
+  assert.equal(body.choices[0].finish_reason, 'stop');
+  assert.match(msg.content, /can't determine the current project directory/);
+  assert.equal(msg.tool_calls, undefined);
 });
 
 test('streaming emits OpenAI SSE tool_call chunks and [DONE]', async () => {

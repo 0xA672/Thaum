@@ -4,7 +4,7 @@
 
 import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
-import { parseIntent, isGreeting, greetingStreak, repeatStreak } from './intents.js';
+import { parseIntent, isGreeting, greetingStreak, repeatStreak, NO_PROJECT_ROOT } from './intents.js';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
@@ -18,6 +18,7 @@ import { rememberPending, peekPending, recentPending, settlePending } from './pe
 import { gatesFor, normalizeVariant } from './variant.js';
 import { contextOf } from './context.js';
 import { compactionPromptKind, isCompactionPrompt, buildCompactionSummary } from './compaction.js';
+import { requestProjectRoot } from './manifest.js';
 import { remember, rejectedPaths } from './memory.js';
 import {
   readVerdict, mutationKind, classifyFailure as verdictClassifyFailure,
@@ -25,8 +26,8 @@ import {
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { buildCertificates, certificateDigest } from './certificate.js';
-import { CallIdPrefix, callIdKind, turnPhaseOf } from './turn-phase.js';
-import type { Question } from './types.js';
+import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-phase.js';
+import type { Op, Question } from './types.js';
 import { buildSemanticFrame, resolveCoreferenceText, type SemanticFrame } from './semantic.js';
 import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './dialogue.js';
 
@@ -51,7 +52,7 @@ interface History {
   [k: string]: any;
 }
 import { preImages } from './apply.js';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { auditOps } from './safety.js';
 import { reviewOps, reviewText } from './review.js';
 import { rememberApplied, confirmAllPending, confirmLanded, recordLandings, landingFor } from './history.js';
@@ -327,13 +328,32 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     }
     return last;
   };
+
+  // One pass over the calls classifies mutations and their indices. The old
+  // shape rescanned the whole call table for every id set and every failure,
+  // which is quadratic in long agentic conversations; these indices make the
+  // same questions O(1) or O(log n).
+  const callsByIndex = [...callById.values()].sort((a, b) => a.index - b.index);
+  const mutatingCalls = callsByIndex.filter((c) => mutatesCall(c));
+  let lastMutation = -1;
+  const lastMutationByPath = new Map<string, number>();
+  let lastPathlessMutation = -1;
+  for (const c of mutatingCalls) {
+    if (c.index > lastMutation) lastMutation = c.index;
+    const p = pathOf(c.args);
+    if (p) {
+      const key = normalizePath(p);
+      const prev = lastMutationByPath.get(key);
+      if (prev === undefined || c.index > prev) lastMutationByPath.set(key, c.index);
+    } else if (c.index > lastPathlessMutation) {
+      lastPathlessMutation = c.index;
+    }
+  }
+  // The last mutation after a set of calls: no need to scan the table, because
+  // "some mutating call after max(id set)" is exactly `lastMutation > last`.
   const mutatingAfter = (ids: readonly string[]): boolean => {
     if (!ids.length) return false;
-    const last = lastIndexOf(ids);
-    for (const c of callById.values()) {
-      if (c.index > last && mutatesCall(c)) return true;
-    }
-    return false;
+    return lastMutation > lastIndexOf(ids);
   };
 
   const preflightPending = !!preflightIds.length
@@ -342,29 +362,26 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyPending = hasResults(verifyIds) && !mutatingAfter(verifyIds);
   const repairPending = hasResults(repairIds) && !mutatingAfter(repairIds);
   const verifyDone = !!verifyIds.length && hasResults(verifyIds);
-  const repairAttempted = [...callById.values()].some((c) => callIdKind(c.id) === 'repairEdit' && mutatesCall(c));
+  const repairAttempted = mutatingCalls.some((c) => callIdKind(c.id) === 'repairEdit');
   const fixAttempted = fixIds.length > 0;
 
-  const lastMutation = Math.max(-1, ...[...callById.values()]
-    .filter((c) => mutatesCall(c))
-    .map((c) => c.index));
   const unresolved = failures.filter((f) => {
     const idx = callById.get(f.id ?? '')?.index ?? -1;
     if (idx >= lastMutation) return true;
-    return ![...callById.values()].some((c) => c.index > idx
-      && mutatesCall(c)
-      && (!f.path || !pathOf(c.args) || normalizePath(pathOf(c.args)) === f.path));
+    if (!f.path) return false;
+    // A path-specific failure is resolved by any later mutation that touched
+    // the same path, or by a pathless patch call.
+    const samePath = lastMutationByPath.get(f.path) ?? -1;
+    return Math.max(samePath, lastPathlessMutation) <= idx;
   });
 
   // Reads that happened before the first mutation are pre-apply snapshots; they
   // let the verify turn compare an exact expected-content hash instead of a
   // substring-presence check.
-  const firstMutation = Math.min(
-    Infinity,
-    ...[...callById.values()]
-      .filter((c) => mutatesCall(c) && c.index > lastUserIdx)
-      .map((c) => c.index),
-  );
+  let firstMutation = Infinity;
+  for (const c of mutatingCalls) {
+    if (c.index > lastUserIdx && c.index < firstMutation) firstMutation = c.index;
+  }
   const preTexts = new Map();
   for (const { id, text, index } of toolMsgs) {
     const call = callById.get(id);
@@ -580,6 +597,9 @@ function toolsResult(calls: ToolCall[], meta: DecisionMeta, inTokens: number): D
  */
 function preImageBases(opts: Opts): Map<string, string> | null {
   if (opts.repairStale === false) return null;
+  // Without a project root there is no journal to read, and the service's own
+  // cwd is not the user's project.
+  if (opts.rootUnavailable) return null;
   try {
     const map = preImages(opts.root ? resolve(opts.root) : process.cwd());
     return map.size ? map : null;
@@ -587,6 +607,13 @@ function preImageBases(opts: Opts): Map<string, string> | null {
     if (process.env.SYMBOLIC_LOG !== '0') console.warn(`[symbolic] pre-images unavailable: ${(err as Error).message}`);
     return null;
   }
+}
+
+/** Whether resolving this op needs a real project directory on disk. */
+function opNeedsProjectRoot(op: Op): boolean {
+  if (isPendingOp(op)) return true;
+  const paths = op.kind === 'move' ? [op.from, op.to] : [op.path];
+  return paths.some((p) => !!p && !isAbsolute(String(p)));
 }
 
 function parseCached(payload: unknown, opts: Opts): { norm: NormalizeResult; parsed: ParseResult; cached: boolean } {
@@ -801,6 +828,20 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const variant = normalizeVariant(opts.variant) ?? 'medium';
   const gates = gatesFor(variant);
   const runOpts: Opts = { ...opts, variant, bareReadings: gates.bareReadings };
+  // The service can run from an unrelated directory (it is a local endpoint
+  // for any project). Resolve the request's project root once: X-Symbolic-Root
+  // for this request, else the client's environment working directory. A
+  // static configured root is not a project directory and never decides which
+  // project is described; with neither source the turn fails closed.
+  const project = requestProjectRoot(opts, messages);
+  if (project.root) {
+    runOpts.root = project.root;
+    runOpts.projectRoot = project.root;
+    delete runOpts.rootUnavailable;
+  } else if (project.scoped) {
+    delete runOpts.root;
+    runOpts.rootUnavailable = true;
+  }
 
   // Opencode v2 compaction sends the whole conversation followed by a user
   // prompt that demands a structured template. Answer it directly so it never
@@ -1335,6 +1376,11 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   // A hunk with no path (a pasted `@@` fragment) or a repo-wide `replace` is
   // bound to real files here: exactly one match applies, several matches are a
   // question, none is reported instead of guessed.
+  // Relative paths and pathless hunks are resolved against the project root.
+  // With none, refuse instead of scanning the service's own directory.
+  if (runOpts.rootUnavailable && ops.some(opNeedsProjectRoot)) {
+    return textResult(NO_PROJECT_ROOT, { ...meta, format: 'no-project', ops: 0 }, inTokens);
+  }
   if (ops.some((o) => isPendingOp(o) || needsOccurrenceCheck(o))) {
     const res = resolveUnresolved(ops, { opts: runOpts });
     warnings.push(...res.warnings);
@@ -1478,7 +1524,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   warnings.push(...plan.notes);
   let calls = plan.calls;
   if (intentResult?.directTool) {
-    const direct = buildDirectToolCall(intentResult.directTool, tools, warnings);
+    const direct = buildDirectToolCall(intentResult.directTool, tools, warnings, runOpts);
     if (direct) calls = [...calls, direct];
   }
 
@@ -1562,7 +1608,8 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   const context = discourseContext(session);
   let coreBody = body;
   let resolvedText = originalText;
-  const diffLike = !!originalText.trim() && !compaction && isDiffLike(normalizeText(originalText));
+  const normalizedOriginal = originalText.trim() ? normalizeText(originalText) : null;
+  const diffLike = !!originalText.trim() && !compaction && isDiffLike(normalizedOriginal!);
   if (originalText.trim() && !diffLike && !compaction) {
     const coref = resolveCoreferenceText(originalText, context);
     if (coref.text !== originalText) {
@@ -1575,11 +1622,27 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
 
   const result = decideCore(coreBody, opts);
+  // The hidden branch labellings become one explicit lifecycle phase on the
+  // decision, so surfaces (headers, /state, dialogue) never re-derive it ad hoc.
+  result.meta.phase = requestPhaseOf(result.meta.format, result.mode);
 
   let frame: SemanticFrame | null = null;
   if (originalText.trim() && !diffLike && !compaction) {
     try {
-      const parsed = parseIntent(normalizeText(resolvedText), { ...opts, greetingStreak: 0 });
+      const project = requestProjectRoot(opts, messages);
+      const frameOpts: Opts = { ...opts, greetingStreak: 0 };
+      if (project.root) {
+        frameOpts.root = project.root;
+        frameOpts.projectRoot = project.root;
+        delete frameOpts.rootUnavailable;
+      } else if (project.scoped) {
+        delete frameOpts.root;
+        frameOpts.rootUnavailable = true;
+      }
+      const intentInput = resolvedText === originalText && normalizedOriginal
+        ? normalizedOriginal
+        : normalizeText(resolvedText);
+      const parsed = parseIntent(intentInput, frameOpts);
       frame = buildSemanticFrame(originalText, parsed, opts, context);
     } catch {
       frame = null;
@@ -1613,6 +1676,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
         ops: Number(result.meta.ops) || 0,
         targets: decisionTargets(result),
         outcome: decisionOutcome(result),
+        phase: String(result.meta.phase || 'unknown'),
         ...(question ? { question } : {}),
       },
     });

@@ -37,6 +37,8 @@ import {
 } from './metrics.js';
 
 import { packageVersion } from './paths.js';
+import { buildStateSnapshot } from './state.js';
+import { dashboardHtml } from './ui.js';
 
 const VERSION = packageVersion();
 
@@ -91,7 +93,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-API-Key, X-Symbolic-Prefer, X-Symbolic-Preflight, X-Symbolic-Verify, X-Symbolic-Root, X-Symbolic-Feedback, X-Request-Id',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Request-Id',
+  'Access-Control-Expose-Headers': 'X-Symbolic-In-Tokens, X-Symbolic-Out-Tokens, X-Symbolic-Ops, X-Symbolic-Format, X-Symbolic-Phase, X-Symbolic-Strategy, X-Symbolic-Warnings, X-Symbolic-Warning-Details, X-Symbolic-Duration-Ms, X-Symbolic-Receipts, X-Symbolic-Certificates, X-Symbolic-Certificate-Digest, X-Symbolic-Variant, X-Symbolic-Context-Used, X-Symbolic-Context-Limit, X-Symbolic-Context-Percent, X-Symbolic-Context-Remaining, X-Symbolic-Context-Source, X-Symbolic-Context-Accuracy, X-Symbolic-Max-Output, X-Request-Id',
 };
 
 // Used by the /parse debugging endpoint when no tool schema is supplied.
@@ -117,6 +119,18 @@ function sendJson(
     ...extra,
   });
   res.end(body);
+}
+
+function sendHtml(res: http.ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    ...CORS,
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+  });
+  res.end(html);
 }
 
 function sendError(
@@ -466,6 +480,7 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
     'X-Symbolic-Out-Tokens': String(result.meta.outTokens),
     'X-Symbolic-Ops': String(result.meta.ops || 0),
     'X-Symbolic-Format': String(result.meta.format || 'unknown'),
+    'X-Symbolic-Phase': String(result.meta.phase || 'unknown'),
     'X-Symbolic-Strategy': String(result.meta.strategy || '-'),
     'X-Symbolic-Warnings': String(result.meta.warnings?.length || 0),
     'X-Symbolic-Cache': String(result.meta.cache || '-'),
@@ -533,6 +548,9 @@ async function handle(
   }
 
   if (req.method === 'GET') {
+    if (path === '/ui' || path === '/ui/' || path === '/dashboard') {
+      return sendHtml(res, 200, dashboardHtml(VERSION, MODELS.map((m) => m.id)));
+    }
     if (path === '/health') {
       return sendJson(res, 200, { ok: true, service: 'Thaum', version: VERSION, uptime: process.uptime(), models: MODELS.map((m) => m.id) });
     }
@@ -552,6 +570,11 @@ async function handle(
       if (!found) return sendError(res, 404, `Unknown model ${id}`, 'not_found_error', 'model');
       return sendJson(res, 200, modelObject(found.id, found.name));
     }
+    if (path === '/state' || path === '/v1/state') {
+      const session = url.searchParams.get('session') || url.searchParams.get('session_id')
+        || sessionKey({ headers: req.headers });
+      return sendJson(res, 200, buildStateSnapshot({ ...cfg, sessionId: session }), { 'X-Request-Id': requestId });
+    }
     if (path === '/stats' || path === '/v1/stats') {
       return sendJson(res, 200, {
         ...stats,
@@ -570,11 +593,13 @@ async function handle(
         service: 'Thaum',
         version: VERSION,
         description: 'Deterministic diff -> harness tool_calls proxy. No model inference.',
+        ui: '/ui',
+        state: '/state',
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
           'POST /parse', 'POST /semantic', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
-          'GET /readyz', 'GET /stats', 'GET /metrics',
+          'GET /readyz', 'GET /stats', 'GET /state', 'GET /ui', 'GET /metrics',
         ],
         models: MODELS.map((m) => m.id),
       });
@@ -629,6 +654,14 @@ async function handle(
       warnings: [...parsed.warnings, ...plan.notes],
       ...(body.explain === true ? { decisions: parsed.decisions, stats: parsed.stats } : {}),
     }, headers);
+  }
+
+  if (path === '/state' || path === '/v1/state') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const session = String(body.session_id ?? body.sessionId ?? body.session ?? reqCfg.sessionId ?? 'default');
+    return sendJson(res, 200, buildStateSnapshot({ ...reqCfg, sessionId: session }), { 'X-Request-Id': requestId });
   }
 
   if (path === '/semantic' || path === '/v1/semantic') {

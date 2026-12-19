@@ -206,6 +206,8 @@ export interface DecisionMeta {
   outTokens: number;
   cache?: string;
   strategy?: string;
+  /** Explicit lifecycle phase of this turn (see src/turn-phase.ts). */
+  phase?: string;
   receipts?: ReceiptInfo[];
   questions?: QuestionBrief[];
   [k: string]: unknown;

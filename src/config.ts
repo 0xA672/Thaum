@@ -205,18 +205,26 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   const verify = headers['x-symbolic-verify'];
   if (verify !== undefined) out.verify = bool(verify, out.verify);
   const root = headers['x-symbolic-root'];
+  let requestRoot: string | null = null;
   if (root) {
     const requested = String(root);
     if (!base.root) {
       out.root = requested;
+      requestRoot = requested;
     } else {
       const baseRoot = resolve(String(base.root));
       const abs = resolve(baseRoot, requested);
       const rel = relative(baseRoot, abs);
       // A request may pick a root inside the configured one, never widen it.
-      if (!rel.startsWith('..') && !isAbsolute(rel)) out.root = abs;
+      if (!rel.startsWith('..') && !isAbsolute(rel)) {
+        out.root = abs;
+        requestRoot = abs;
+      }
     }
   }
+  // Server-scoped marker: even null means "no per-request root", so project
+  // resolution never falls back to the static configured root.
+  out.requestRoot = requestRoot;
   const lang = headers['x-symbolic-lang'];
   if (lang) out.lang = String(lang);
   const variant = headers['x-symbolic-variant'];

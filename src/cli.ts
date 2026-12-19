@@ -46,6 +46,7 @@ import { propose, accept, learnText } from './learn.js';
 import { createAppServer } from './server.js';
 import { pickFreePort, portCandidates } from './ports.js';
 import { recordRunning } from './daemon.js';
+import { buildStateSnapshot, describeState } from './state.js';
 
 const pkg = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
 
@@ -60,6 +61,7 @@ usage:
   thaum audit                             verify the journal and metrics hash chains
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
+  thaum state [--session <id>] [--json]   show in-memory state machines (pending, memory, history)
   thaum learn [--dry-run|--accept N]      propose config changes from the ledger
   thaum feedback ok|bad                   tag this install's last verdict
   thaum normalize <file|-> [--explain]    print the cleaned-up diff
@@ -114,6 +116,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--force') opts.force = true;
     else if (a === '--actor') opts.actor = argv[++i];
     else if (a === '--request') opts.request = argv[++i];
+    else if (a === '--session') opts.sessionId = argv[++i];
     else if (a === '--expect-hash') {
       opts.expect = opts.expect || [];
       opts.expect.push(argv[++i]);
@@ -457,6 +460,18 @@ function cmdStats(opts: ParsedArgs) {
   for (const row of summary.counts) process.stdout.write(`  ${row.count}\t${row.key}\n`);
 }
 
+function cmdState(opts: ParsedArgs) {
+  const snapshot = buildStateSnapshot({
+    ...config,
+    sessionId: typeof opts.sessionId === 'string' && opts.sessionId ? opts.sessionId : 'default',
+  });
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(snapshot, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`${describeState(snapshot)}\n`);
+}
+
 function cmdLearn(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
   const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
@@ -780,6 +795,7 @@ function main() {
     case 'audit': return cmdAudit(opts);
     case 'replay': return cmdReplay(opts);
     case 'stats': return cmdStats(opts);
+    case 'state': return cmdState(opts);
     case 'learn': return cmdLearn(opts);
     case 'feedback': return cmdFeedback(opts);
     case 'normalize': return cmdNormalize(opts);

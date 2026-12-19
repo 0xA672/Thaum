@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { resolve, relative, isAbsolute } from 'node:path';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import type { Hunk, IndexedTool, Op, Opts, Question, QuestionOption, ToolCall } from './types.js';
-import { scanRepo } from './resolve.js';
+import { grepRepo, globRepo, globToRegex } from './resolve.js';
 import { config } from './config.js';
 
 const NAME_SETS: Record<string, string[]> = {
@@ -44,6 +44,8 @@ const ALIASES: Record<string, string[]> = {
   format: ['format', 'type', 'as', 'mimeType', 'mime_type'],
   todos: ['todos', 'items', 'tasks', 'list'],
   edits: ['edits', 'replacements', 'changes'],
+  offset: ['offset', 'start', 'startLine', 'start_line', 'start_line_number', 'from', 'line'],
+  limit: ['limit', 'count', 'lineCount', 'line_count', 'maxLines', 'max_lines', 'endLine', 'end_line', 'lines'],
   // ask-shaped parameters
   askQuestions: ['questions', 'question', 'prompts'],
   askPrompt: ['question', 'prompt', 'message', 'text', 'body', 'content'],
@@ -58,8 +60,19 @@ const ALIASES: Record<string, string[]> = {
 const BLOCKED = /task|invalid|batch|parallel|think/i;
 const ASKISH = /^(?:ask|question|clarify|elicit|request_?user|requestuserinput)/i;
 
+// A turn calls indexTools() from planning, read-back, ask and direct-tool
+// helpers with the same `tools` array. Parsing the schemas for each call was
+// pure repetition, so the index is memoized by array identity (WeakMap keeps
+// no tools array alive).
+const TOOL_INDEX_CACHE = new WeakMap<object, IndexedTool[]>();
+
 export function indexTools(tools: unknown[] = []): IndexedTool[] {
-  return (Array.isArray(tools) ? tools : []).map((t, i) => {
+  const cacheable = Array.isArray(tools);
+  if (cacheable) {
+    const hit = TOOL_INDEX_CACHE.get(tools as unknown as object);
+    if (hit) return hit;
+  }
+  const indexed = (Array.isArray(tools) ? tools : []).map((t, i) => {
     const fn = t && typeof t === 'object' ? ((t as any).function || t) : {};
     const name = String(fn.name || (t as any)?.name || `tool_${i}`);
     const schema = fn.parameters || fn.input_schema || (t as any)?.parameters || (t as any)?.input_schema || {};
@@ -67,6 +80,8 @@ export function indexTools(tools: unknown[] = []): IndexedTool[] {
     const required = Array.isArray(schema.required) ? schema.required : [];
     return { name, props, required, schema, raw: t } as IndexedTool;
   }).filter((t) => t.name && (ASKISH.test(t.name) || !BLOCKED.test(t.name)));
+  if (cacheable) TOOL_INDEX_CACHE.set(tools as unknown as object, indexed);
+  return indexed;
 }
 
 export function pickTool(index: readonly IndexedTool[], kind: string | string[]): IndexedTool | null {
@@ -84,18 +99,31 @@ export function pickTool(index: readonly IndexedTool[], kind: string | string[])
   return null;
 }
 
-function findParam(tool: IndexedTool, logical: string): string | null {
+const PARAM_CACHE = new WeakMap<object, Map<string, string | null>>();
+
+export function findParam(tool: IndexedTool, logical: string): string | null {
+  let cache = PARAM_CACHE.get(tool as unknown as object);
+  if (!cache) {
+    cache = new Map();
+    PARAM_CACHE.set(tool as unknown as object, cache);
+  }
+  const cached = cache.get(logical);
+  if (cached !== undefined) return cached;
   const aliases = ALIASES[logical] || [logical];
   const lower: Array<[string, string]> = tool.props.map((p) => [p, p.toLowerCase()]);
+  let found: string | null = null;
   for (const a of aliases) {
     const exact = lower.find(([, l]) => l === a.toLowerCase());
-    if (exact) return exact[0];
+    if (exact) { found = exact[0]; break; }
   }
-  for (const a of aliases) {
-    const partial = lower.find(([, l]) => l.includes(a.toLowerCase()) || a.toLowerCase().includes(l));
-    if (partial) return partial[0];
+  if (!found) {
+    for (const a of aliases) {
+      const partial = lower.find(([, l]) => l.includes(a.toLowerCase()) || a.toLowerCase().includes(l));
+      if (partial) { found = partial[0]; break; }
+    }
   }
-  return null;
+  cache.set(logical, found);
+  return found;
 }
 
 export function buildArgs(
@@ -150,6 +178,7 @@ export function canonicalPatch(ops: readonly Op[], notes: string[] = []): string
         for (const c of h.changes) {
           out.push(`${c.type === 'add' ? '+' : c.type === 'del' ? '-' : ' '}${c.text}`);
         }
+        if (h.atEof) out.push('*** End of File');
       }
     } else if (op.kind === 'write') {
       notes.push(`whole-file write on ${op.path} cannot be expressed as a patch; use the write tool`);
@@ -665,17 +694,26 @@ export function buildReadCalls(paths: readonly string[], tools: unknown[] = [], 
   }).filter((call): call is ToolCall => call !== null);
 }
 
-export function buildDirectToolCall(direct: { kind: string; values: Record<string, unknown> }, tools: unknown[] = [], notes: string[] = []): ToolCall | null {
+export function buildDirectToolCall(
+  direct: { kind: string; values: Record<string, unknown> },
+  tools: unknown[] = [],
+  notes: string[] = [],
+  opts: Opts = {},
+): ToolCall | null {
   const index = indexTools(tools);
   const kind = direct.kind;
   // A search request whose tool is missing degrades to a local scan: Thaum
-  // walks the repository itself (bounded, deterministic, same code the resolver
-  // uses for pasted hunks) and returns the hits in a bash or read channel.
+  // walks the repository itself (bounded, deterministic) and returns the hits
+  // in a bash or read channel.
   if ((kind === 'grep' || kind === 'glob') && !pickTool(index, kind)) {
-    const root = containedSearchRoot(
+    const searchRoot = resolveSearchRoot(
       typeof direct.values.root === 'string' && direct.values.root ? String(direct.values.root) : undefined,
+      opts,
     );
-    const text = runLocalSearch(kind, direct.values, notes, root);
+    const text = searchRoot === null
+      ? `local ${kind === 'grep' ? 'scan' : 'glob scan'} unavailable: no project directory is known for this request; send X-Symbolic-Root or run the client from the project directory`
+      : runLocalSearch(kind, direct.values, notes, opts, searchRoot);
+    if (searchRoot === null) notes.push('local search needs a project directory (none is known for this request)');
     const textT = pickTool(index, 'bash') || pickTool(index, 'read');
     if (!textT) {
       notes.push(`no ${kind} tool and no text channel to report the local scan result`);
@@ -711,6 +749,8 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
       break;
     case 'read':
       values = { path: v.path };
+      if (v.offset != null) values.offset = v.offset;
+      if (v.limit != null) values.limit = v.limit;
       break;
     case 'list':
       values = v.path != null ? { path: v.path } : {};
@@ -738,45 +778,86 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
   return args ? { id: makeId('call'), name: tool.name, args } : null;
 }
 
-/** A requested scan root is honoured only when it stays inside the configured root. */
-function containedSearchRoot(requested: string | undefined): string | undefined {
-  if (!requested) return undefined;
-  const base = resolve(config.root || process.cwd());
+/**
+ * The directory a local scan may walk.
+ *
+ * Returns:
+ *   - a string: the contained root to scan;
+ *   - null: the request has no project directory (fail closed, never fall back
+ *     to the service's own cwd);
+ *   - undefined: a requested root escaped the configured root and is ignored,
+ *     leaving the configured root in charge.
+ */
+function resolveSearchRoot(requested: string | undefined, opts: Opts = {}): string | null | undefined {
+  if (opts.rootUnavailable) return null;
+  const base = resolve(String(opts.root || config.root || process.cwd()));
+  if (!requested) return base;
   const abs = resolve(base, requested);
   const rel = relative(base, abs);
-  if (rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  if (rel.startsWith('..') || isAbsolute(rel)) return base;
   return abs;
+}
+
+function scopeMatches(rel: string, scope: string, include: string): boolean {
+  if (scope) {
+    const p = scope.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (/[*?[]/.test(p)) {
+      let re: RegExp;
+      try { re = new RegExp(`^${globToRegex(p)}$`); } catch { re = null as unknown as RegExp; }
+      if (!re || !re.test(rel)) return false;
+    } else if (!(rel === p || rel.startsWith(`${p}/`))) return false;
+  }
+  if (include) {
+    const inc = include.replace(/\\/g, '/').replace(/^\.\//, '');
+    let re: RegExp;
+    try { re = new RegExp(`^${globToRegex(inc)}$`); } catch { return true; }
+    const base = rel.slice(rel.lastIndexOf('/') + 1);
+    if (!re.test(rel) && !(inc.indexOf('/') < 0 && re.test(base))) return false;
+  }
+  return true;
 }
 
 /**
  * Handwritten fallback for a missing grep/glob tool: the same bounded, sorted
- * repo walk the resolver uses (src/resolve.ts), run for one probe. No external
- * tool required — just the walk and its results, ready to be shown via a bash
- * or read channel.
- *
- * @param root Optional explicit root directory. When omitted, the ambient config
- *   root (or process.cwd()) is used, same as every other repo search in Thaum.
+ * repo walk the resolver uses (src/resolve.ts), run literally for grep or by
+ * filename glob, with optional path/include narrowing. No external tool
+ * required — just the walk and its results, ready to be shown via a bash or
+ * read channel.
  */
-function runLocalSearch(kind: string, values: Record<string, unknown>, notes: string[] = [], root?: string): string {
+function runLocalSearch(
+  kind: string,
+  values: Record<string, unknown>,
+  notes: string[] = [],
+  opts: Opts = {},
+  root?: string,
+): string {
   const pattern = String(values.pattern || '');
-  const scan = scanRepo([pattern], root ? { root } : {});
-  if (!scan.available) {
-    notes.push(`repo scan unavailable: no readable files under ${scan.root || '(unresolvable root)'}`);
-    return kind === 'grep'
-      ? `local scan unavailable (no readable files to search for "${pattern}")`
-      : `local scan unavailable (no readable files to list matching "${pattern}")`;
-  }
-  const hits = scan.hits.get(pattern) || [];
+  const scope = typeof values.path === 'string' ? values.path : '';
+  const include = typeof values.include === 'string' ? values.include : '';
+  const searchOpts = root ? { ...opts, root } : opts;
   const out: string[] = [];
   if (kind === 'grep') {
+    const scan = grepRepo(pattern, searchOpts);
+    if (!scan.available) {
+      notes.push(`repo scan unavailable: no readable files under ${scan.root || '(unresolvable root)'}`);
+      return `local scan unavailable (no readable files to search for "${pattern}")`;
+    }
+    const hits = scan.hits.filter((h) => scopeMatches(h.path, scope, include));
     out.push(`local scan for "${pattern}" — ${hits.length} file(s), ${scan.files} scanned`);
     for (const h of hits) out.push(`  ${h.path}:${h.lines.join(':')}  (${h.count} match(es))`);
     if (!hits.length) out.push('  (no matches in the scanned files)');
-  } else {
-    out.push(`local glob scan for "${pattern}" — ${hits.length} file(s), ${scan.files} scanned`);
-    for (const h of hits) out.push(`  ${h.path}`);
-    if (!hits.length) out.push('  (no files matched)');
+    if (scan.truncated) out.push('  (scan hit its file or byte budget; results may be incomplete)');
+    return out.join('\n');
   }
+  const scan = globRepo(pattern, searchOpts);
+  if (!scan.available) {
+    notes.push(`repo scan unavailable: no readable files under ${scan.root || '(unresolvable root)'}`);
+    return `local scan unavailable (no readable files to list matching "${pattern}")`;
+  }
+  const files = scan.files.filter((rel) => scopeMatches(rel, scope, include));
+  out.push(`local glob scan for "${pattern}" — ${files.length} file(s), ${scan.scanned} scanned`);
+  for (const rel of files) out.push(`  ${rel}`);
+  if (!files.length) out.push('  (no files matched)');
   if (scan.truncated) out.push('  (scan hit its file or byte budget; results may be incomplete)');
   return out.join('\n');
 }

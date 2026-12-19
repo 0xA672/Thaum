@@ -13,6 +13,7 @@ import { detectVcs, describeVcs } from './vcs.js';
 import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
 import { stripHarnessRef } from './normalize.js';
 import { compactionPromptKind, buildCompactionSummary } from './compaction.js';
+import { manifestQuestionKind, describeProjectManifests } from './manifest.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -264,12 +265,12 @@ export const HELP = [
   'Accepted: unified diff · git diff · *** Begin Patch · SEARCH/REPLACE · a bare hunk',
   '',
   'Files and search',
-  '  read <path> · list <glob> · ls [dir] · grep for <text>',
-  '  create file <path> · delete file <path> · rename <a> to <b>',
+  '  read <path> [lines A-B] · list <glob> · ls [dir] · grep for <text> [in <path|glob>]',
+  '  create file <path> · append to <path> with content: … · delete file <path> · rename <a> to <b>',
   '',
   'Web/planning/repo',
   '  fetch <url> [as markdown|text|html] · web search for <query>',
-  '  todo <item>; <item> · repo status · git status · jj status',
+  '  todo <item>; <item> · repo status · git status · jj status · tech stack',
   '',
   'Changing content',
   '  replace "old" with "new"                       (whole repo)',
@@ -296,6 +297,17 @@ const NON_REASONING = [
   'I translate diffs and short imperative commands into harness tool calls, and evaluate bounded arithmetic expressions exactly (BigInt rationals, no floats).',
   'Paste a patch or a `calc` expression, or say `help` for the supported commands.',
 ].join(' ');
+
+/** Full help, or just the sections whose text mentions the requested topic. */
+export function helpFor(input: unknown): string {
+  const raw = String(input ?? '');
+  const topic = raw.replace(/^(?:please\s+)?(?:help|usage|\?)\b/i, '').trim().toLowerCase();
+  if (!topic) return HELP;
+  const sections = HELP.split('\n\n');
+  const matched = sections.filter((section) => section.toLowerCase().includes(topic));
+  if (matched.length) return matched.join('\n\n');
+  return `No help section matches "${topic}".\n\n${HELP}`;
+}
 
 function unquote(s: unknown): string {
   const t = String(s || '').trim();
@@ -352,6 +364,152 @@ const looksLikeDir = (target: string, base: string = process.cwd()): boolean => 
   } catch { /* ignore unreadable base */ }
   return true;
 };
+
+/**
+ * `append "line" to src/a.js` or `append to src/a.js with content: ...`.
+ * The result is an update op whose hunk is an end-of-file append, so the same
+ * anchoring and planning path handles it as any other edit.
+ */
+function parseAppendIntent(_text: string, first: string, rest: string): IntentResult | null {
+  const head = /^(?:please\s+)?append\s+([\s\S]+)$/i.exec(first.trim());
+  if (!head) return null;
+  const body = head[1].trim();
+  let path: string | null = null;
+  let content = '';
+
+  const targetFrom = (tail: string): string | null => {
+    const m = /^to\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*$/i.exec(tail.trim());
+    return m ? (m[2] ?? null) : null;
+  };
+  const parsePathHead = (text: string): { path: string; tail: string } | null => {
+    const m = /^(?:to\s+|(?:the\s+)?file\s+)?([`"']?)([^\s`"']+)\1(?:\s+([\s\S]*))?$/i.exec(text);
+    if (!m) return null;
+    return { path: m[2] ?? '', tail: (m[3] || '').trim() };
+  };
+
+  // Form A: append <quoted text> to <path>
+  const quoted = takeQuoted(body);
+  if (quoted) {
+    const to = targetFrom(quoted.rest);
+    if (to) {
+      path = to;
+      content = quoted.value;
+    }
+  }
+  // Form B: append to <path> [with content: ...] (inline or following lines)
+  if (!path && (body.startsWith('to ') || !/\s+to\s+/i.test(body) || /^(?:the\s+)?file\s+/i.test(body))) {
+    const parsed = parsePathHead(body);
+    if (parsed && parsed.path) {
+      path = parsed.path;
+      const tail = parsed.tail.replace(
+        /^(?:with\s+(?:the\s+)?(?:following\s+)?(?:content|text|lines?)?|content|text|lines?)\s*:?\s*/i,
+        '',
+      );
+      content = tail || rest;
+    }
+  }
+  // Form A without quotes: append <text> to <path>
+  if (!path) {
+    const m = /^(?:.*?)\s+to\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*$/i.exec(body);
+    if (m) {
+      path = m[2] ?? null;
+      content = body.slice(0, m.index).trim();
+    }
+  }
+  if (!path || !content || !content.trim()) return null;
+  const bodyText = content.endsWith('\n') ? content.slice(0, -1) : content;
+  const changes: Change[] = bodyText.split('\n').map((t) => ({ type: 'add', text: t } as Change));
+  return {
+    ops: [{
+      kind: 'update',
+      path,
+      hunks: [{ changes, header: null, startOld: null, startNew: null, atEof: true }],
+    }],
+    directTool: null,
+    reply: null,
+    intent: 'append-file',
+  };
+}
+
+/** Parse `lines 10-20` / `line 10` / `from line 10` read suffixes. */
+function parseReadRange(rest: string): { offset?: number; limit?: number } | null {
+  const t = String(rest || '').trim();
+  if (!t) return null;
+  let m = /^(?:(?:lines?|from\s+line|starting\s+(?:at\s+)?line)\s*)?(\d+)\s*(?:-|\.\.|to|through)\s*(\d+)\b/i.exec(t);
+  if (m) {
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (start >= 1 && end >= start) return { offset: start, limit: end - start + 1 };
+    return null;
+  }
+  m = /^(?:from\s+)?(?:lines?|line)\s+(\d+)\b/i.exec(t) || /^from\s+(\d+)\b/i.exec(t);
+  if (m) {
+    const start = Number(m[1]);
+    if (start >= 1) return { offset: start };
+  }
+  return null;
+}
+
+const GLOB_CHARS = /[*?[]/;
+
+/** Split `grep for <pattern> [in <target>] [include <glob>]`. */
+function parseSearchIntent(first: string): IntentResult | null {
+  const grepMatch = /^(?:please\s+)?(?:grep\s+for|search\s+for|find\s+text)\s+([\s\S]+)$/i.exec(first.trim());
+  if (grepMatch) {
+    const body = grepMatch[1].trim();
+    let pattern = '';
+    let tail = '';
+    const quoted = takeQuoted(body);
+    if (quoted) {
+      pattern = quoted.value;
+      tail = quoted.rest.trim();
+    } else {
+      // Peel up to two trailing scope clauses ("in src/", "include *.ts"), in
+      // either order, leaving the pattern in front.
+      let rest = body;
+      const tails: string[] = [];
+      for (let n = 0; n < 2; n += 1) {
+        const marker = /\s+(in|include)\s+(?:the\s+)?(?:file|files|dir(?:ectory)?|folder|path)?\s*(?:matching\s+)?([`"']?)([^\s`"']+)\2\s*$/i.exec(rest);
+        if (!marker) break;
+        tails.unshift(rest.slice(marker.index).trim());
+        rest = rest.slice(0, marker.index).trim();
+      }
+      pattern = rest;
+      tail = tails.join(' ');
+    }
+    if (!pattern) return null;
+    const values: Record<string, unknown> = { pattern };
+    if (tail) {
+      const inM = /\bin\s+(?:the\s+)?(?:file|files|dir(?:ectory)?|folder|path)?\s*(?:matching\s+)?([`"']?)([^\s`"']+)\1/i.exec(tail);
+      const incM = /\binclude\s+(?:files?\s+)?(?:matching\s+)?([`"']?)([^\s`"']+)\1/i.exec(tail);
+      const target = inM ? unquote(inM[2]) : incM ? unquote(incM[2]) : '';
+      const include = incM ? unquote(incM[2]) : '';
+      if (target) {
+        if (GLOB_CHARS.test(target)) values.include = target;
+        else values.path = target;
+      }
+      if (include) values.include = include;
+    }
+    return {
+      ops: [],
+      directTool: { kind: 'grep', values },
+      reply: null,
+      intent: 'grep',
+    };
+  }
+  const listMatch = /^(?:please\s+)?(?:list|glob|find\s+files?)\s+([\s\S]+)$/i.exec(first.trim());
+  if (listMatch) {
+    const pattern = unquote(listMatch[1]);
+    if (!pattern) return null;
+    return {
+      ops: [],
+      directTool: { kind: 'glob', values: { pattern } },
+      reply: null,
+      intent: 'glob',
+    };
+  }
+  return null;
+}
 
 /**
  * `replace` / `replace all` in every shape we accept:
@@ -441,6 +599,28 @@ export function parseReplace(text: unknown, base: string = process.cwd()): Inten
   return { ops: [op], directTool: null, reply: null, intent: 'replace-text' };
 }
 
+/** The request names no project directory: say so instead of guessing. */
+export const NO_PROJECT_ROOT =
+  "I can't determine the current project directory: this request has no Working directory in its environment and no X-Symbolic-Root. Send X-Symbolic-Root or run the client from the project directory.";
+
+function noProjectRoot(): IntentResult {
+  return { ops: [], directTool: null, reply: NO_PROJECT_ROOT, intent: 'no-project' };
+}
+
+/**
+ * The directory repository-aware replies look at. An explicit root always
+ * wins; otherwise the client's project directory (derived from the
+ * conversation environment) is used. A request scoped to the server never
+ * falls back to the service's own cwd, so a question about the user's project
+ * is never answered with this package's manifests.
+ */
+function projectRootOf(opts: Opts): string | null {
+  if (opts.root) return String(opts.root);
+  if (opts.projectRoot) return String(opts.projectRoot);
+  if (opts.rootUnavailable) return null;
+  return process.cwd();
+}
+
 /**
  * @param {string|{text:string,lines:string[]}} input normalized payload
  * @returns {{ops:Array, directTool:?object, reply:?string, intent:string}}
@@ -488,7 +668,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     };
   }
   if (/^(?:help|usage|\?)\b/i.test(first)) {
-    return { ops: [], directTool: null, reply: withRepeat(HELP), intent: 'help' };
+    return { ops: [], directTool: null, reply: withRepeat(helpFor(first)), intent: 'help' };
   }
   if (/^(?:ok|okay|done|thanks|thank you|continue|go ahead|proceed|yes)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat('Ready for the next diff or command.'), intent: 'ack' };
@@ -561,7 +741,9 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (/^(?:repo(?:sitory)?|vcs|version control|git|jj)(?:\s+(?:status|info|state))?$/i.test(first)
     || /^(?:what|which)\s+(?:repo(?:sitory)?|vcs|version control)\b/i.test(first)
     || /^(?:仓库|版本控制|git|jj)(?:状态|信息)?$/u.test(first)) {
-    const vcs = detectVcs(opts.root ? String(opts.root) : process.cwd());
+    const vcsRoot = projectRootOf(opts);
+    if (!vcsRoot) return noProjectRoot();
+    const vcs = detectVcs(vcsRoot);
     let reply = describeVcs(vcs);
     if (/^git\b/i.test(first) && vcs.kind === 'jj') {
       reply += ' This workspace is managed by jj; use `jj status` for full details.';
@@ -575,12 +757,32 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (/^(?:context|status|budget|tokens?)\b/i.test(first)) {
     const contextOpts = { ...opts, contextAccuracy: 'estimated' as const };
     const info = contextOf(Number(opts.inTokens) || 0, contextOpts, String(opts.modelId || 'symbolic-edit'));
-    const vcs = detectVcs(opts.root ? String(opts.root) : process.cwd());
+    const vcsRoot = projectRootOf(opts);
+    const repoLine = vcsRoot
+      ? describeVcs(detectVcs(vcsRoot))
+      : 'Repository: cannot determine the current project directory.';
     return {
       ops: [],
       directTool: null,
       intent: 'context',
-      reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${describeVcs(vcs)}`),
+      reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${repoLine}`),
+    };
+  }
+
+  // Project questions answerable by reading the project's manifests verbatim
+  // (package.json, tsconfig.json, Cargo.toml, …), rather than by inference or a
+  // blanket non-reasoning refusal.
+  const manifestKind = manifestQuestionKind(text);
+  if (manifestKind) {
+    const manifestRoot = projectRootOf(opts);
+    if (!manifestRoot) return noProjectRoot();
+    return {
+      ops: [],
+      directTool: null,
+      intent: 'manifest',
+      // Always walk up: a cwd inside a crate/package still belongs to the
+      // nearest project (or workspace) root.
+      reply: withRepeat(describeProjectManifests(manifestRoot, manifestKind, { ancestors: true })),
     };
   }
 
@@ -598,6 +800,10 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     };
   }
 
+  // append "text" to <path>  /  append to <path> with content: ...
+  const appended = parseAppendIntent(text, first, rest);
+  if (appended) return appended;
+
   // delete file <path>
   m = /^(?:please\s+)?(?:delete|remove|rm|unlink)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\b/i.exec(first);
   if (m) {
@@ -611,7 +817,9 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   }
 
   // replace [all] "old" with "new" [in <path|dir|glob>|everywhere]
-  const replaced = parseReplace(text, opts.root || process.cwd());
+  const replaceRoot = projectRootOf(opts);
+  if (!replaceRoot) return noProjectRoot();
+  const replaced = parseReplace(text, replaceRoot);
   if (replaced) return replaced;
 
   // fetch URL / web search — emitted as the harness's own webfetch/websearch
@@ -650,10 +858,13 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     }
   }
 
-  // read / show / open <path>
-  m = /^(?:please\s+)?(?:read|show|open|cat|display|view)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\b/i.exec(first);
+  // read / show / open <path> [lines A-B]
+  m = /^(?:please\s+)?(?:read|show|open|cat|display|view)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1(?:\s+(.*))?$/i.exec(first.trim());
   if (m) {
-    return { ops: [], directTool: { kind: 'read', values: { path: m[2] } }, reply: null, intent: 'read-file' };
+    const values: Record<string, unknown> = { path: m[2] };
+    const range = parseReadRange(m[3] || '');
+    if (range) Object.assign(values, range);
+    return { ops: [], directTool: { kind: 'read', values }, reply: null, intent: 'read-file' };
   }
 
   // directory listing (ls / list directory) vs glob pattern (list <glob>)
@@ -668,21 +879,17 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   }
 
   // list / glob / grep (before bare commands, so "grep for X" is not a shell cmd)
-  m = /^(?:please\s+)?(?:list|glob|find files?|grep for|search for)\s+(.+)$/i.exec(first);
-  if (m) {
-    const isGrep = /^(?:grep for|search for)/i.test(first);
-    return {
-      ops: [],
-      directTool: { kind: isGrep ? 'grep' : 'glob', values: { pattern: unquote(m[1]) } },
-      reply: null,
-      intent: isGrep ? 'grep' : 'glob',
-    };
-  }
+  const searched = parseSearchIntent(first);
+  if (searched) return searched;
 
   // run / execute <command> — first line only, so a pasted diff is never executed.
   m = /^(?:please\s+)?(?:run|execute|exec|shell)\s+(.+)$/i.exec(first.trim());
-  if (m) return runCommand(m[1].trim());
+  if (m) {
+    if (!projectRootOf(opts)) return noProjectRoot();
+    return runCommand(m[1].trim());
+  }
   if (/^(?:npm|pnpm|yarn|bun|node|python3?|pytest|go|cargo|make|git|ls|cat|echo|rg|grep|tsc|vitest|jest|curl|docker)\b/i.test(first)) {
+    if (!projectRootOf(opts)) return noProjectRoot();
     return runCommand(text.trim().split('\n')[0].trim());
   }
 

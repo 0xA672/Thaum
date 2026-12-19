@@ -200,11 +200,52 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
   const hits = new Map<string, RepoHit[]>();
   for (const needle of unique) hits.set(needle, []);
   const strong = unique.filter((n) => probeStrength(n).ok);
+  const squashedNeedle = new Map<string, string>();
+  for (const needle of strong) squashedNeedle.set(needle, needle.replace(/\s+/g, ''));
   const state = {
     files: 0, bytes: 0, truncated: false, available: false, root, hits, texts: new Map<string, string>(),
   } as ScanResult;
   if (!unique.length) return state;
 
+  const budget = walkTextFiles(opts, root, (childRel, text) => {
+    if (!strong.length) return;
+    let kept = false;
+    // A loose/collapsed/fuzzy match implies the non-whitespace characters of
+    // the needle occur in order in the file. Computing that squashed string
+    // once per file lets every non-matching needle skip the two line-tier
+    // passes `locate` would otherwise run, which is the bulk of a scan.
+    const squashedText = text.replace(/\s+/g, '');
+    for (const needle of strong) {
+      if (!squashedNeedle.get(needle) || !squashedText.includes(squashedNeedle.get(needle)!)) continue;
+      const loc = locateIn(text, needle);
+      const rank = RANK[loc.kind];
+      if (!loc.count || rank === undefined) continue;
+      kept = true;
+      hits.get(needle)?.push({
+        path: childRel,
+        tier: loc.kind,
+        rank,
+        lines: [...new Set(loc.indices.map((i) => i + 1))].slice(0, 20),
+        count: loc.count,
+      });
+    }
+    if (kept) state.texts.set(childRel, text);
+  });
+  Object.assign(state, {
+    files: budget.files, bytes: budget.bytes, truncated: budget.truncated, available: budget.available, root: budget.root,
+  });
+  // Deterministic order regardless of directory layout.
+  for (const list of hits.values()) list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return state;
+}
+
+/** Bounded, sorted, gitignore-aware walk shared by the repo probes and grep/glob fallbacks. */
+function walkTextFiles(
+  opts: Opts,
+  root: string,
+  onFile: (relPath: string, text: string) => void,
+): { files: number; bytes: number; truncated: boolean; available: boolean; root: string } {
+  const budget = { files: 0, bytes: 0, truncated: false, available: false, root };
   const maxFiles = limit(opts, 'maxFiles');
   const maxBytes = limit(opts, 'maxBytes');
   const maxFileBytes = limit(opts, 'maxFileBytes');
@@ -218,17 +259,17 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
   if (ignoreText) rules = compileIgnore(ignoreText);
 
   const visit = (dir: string, rel: string, depth: number): void => {
-    if (state.truncated) return;
+    if (budget.truncated) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
-    state.available = true;
+    budget.available = true;
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
-      if (state.truncated) return;
+      if (budget.truncated) return;
       if (entry.isSymbolicLink()) continue;
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
@@ -241,7 +282,7 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
       if (!entry.isFile()) continue;
       if (BINARY_EXT.has(extOf(entry.name))) continue;
       if (rules.length && isIgnored(childRel, rules)) continue;
-      if (state.files >= maxFiles) { state.truncated = true; return; }
+      if (budget.files >= maxFiles) { budget.truncated = true; return; }
       let size;
       try {
         size = statSync(join(dir, entry.name)).size;
@@ -249,34 +290,83 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
         continue;
       }
       if (size > maxFileBytes || size === 0) continue;
-      if (state.bytes + size > maxBytes) { state.truncated = true; return; }
+      if (budget.bytes + size > maxBytes) { budget.truncated = true; return; }
       const text = readText(join(dir, entry.name), maxFileBytes, size);
       if (text === null) continue;
-      state.files += 1;
-      state.bytes += size;
-
-      let kept = false;
-      for (const needle of strong) {
-        const loc = locateIn(text, needle);
-        const rank = RANK[loc.kind];
-        if (!loc.count || rank === undefined) continue;
-        kept = true;
-        hits.get(needle)?.push({
-          path: childRel,
-          tier: loc.kind,
-          rank,
-          lines: [...new Set(loc.indices.map((i) => i + 1))].slice(0, 20),
-          count: loc.count,
-        });
-      }
-      if (kept) state.texts.set(childRel, text);
+      budget.files += 1;
+      budget.bytes += size;
+      onFile(childRel, text);
     }
   };
+  visit(root, '', 0);
+  return budget;
+}
 
-  if (strong.length) visit(root, '', 0);
-  // Deterministic order regardless of directory layout.
-  for (const list of hits.values()) list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return state;
+export interface GrepHit {
+  path: string;
+  lines: number[];
+  count: number;
+}
+
+/**
+ * Literal line-aware grep used only when the harness exposes no grep tool.
+ * Unlike a pathless hunk probe there is no minimum length: a four-letter search
+ * is a real search. Bounds are the same deterministic counts as scanRepo.
+ */
+export function grepRepo(pattern: string, opts: Opts = {}): {
+  hits: GrepHit[];
+  files: number;
+  bytes: number;
+  truncated: boolean;
+  available: boolean;
+  root: string;
+} {
+  const needle = String(pattern ?? '');
+  const hits: GrepHit[] = [];
+  const root = repoRoot(opts);
+  const budget = walkTextFiles(opts, root, (rel, text) => {
+    if (!needle) return;
+    const lines: number[] = [];
+    let count = 0;
+    const parts = text.split('\n');
+    for (let i = 0; i < parts.length; i += 1) {
+      if (!parts[i]!.includes(needle)) continue;
+      count += 1;
+      if (lines.length < 20) lines.push(i + 1);
+    }
+    if (count) hits.push({ path: rel, lines, count });
+  });
+  hits.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { hits, ...budget };
+}
+
+/**
+ * Bounded filename glob used when the harness exposes no glob tool. A pattern
+ * without a slash also matches the basename, so `*.ts` and `package.json` find
+ * files below nested directories while `src/**\/*.ts` keeps its anchoring.
+ */
+export function globRepo(pattern: string, opts: Opts = {}): {
+  files: string[];
+  scanned: number;
+  truncated: boolean;
+  available: boolean;
+  root: string;
+} {
+  const root = repoRoot(opts);
+  const raw = String(pattern ?? '').replace(/\\/g, '/').replace(/^\.\//, '');
+  let re: RegExp;
+  try {
+    re = new RegExp(`^${globToRegex(raw)}$`);
+  } catch {
+    re = new RegExp(`^${globToRegex(raw)}`);
+  }
+  const anchored = raw.includes('/');
+  const files: string[] = [];
+  const budget = walkTextFiles(opts, root, (rel) => {
+    const base = rel.slice(rel.lastIndexOf('/') + 1);
+    if (re.test(rel) || (!anchored && re.test(base))) files.push(rel);
+  });
+  return { files, scanned: budget.files, truncated: budget.truncated, available: budget.available, root };
 }
 
 /** Keep only the strongest tier: an exact match outranks a whitespace-drifted one. */

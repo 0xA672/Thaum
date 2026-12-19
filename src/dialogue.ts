@@ -14,6 +14,7 @@
 // produces the same state, and dropping old events simply forgets old turns.
 
 import type { SemanticFrame } from './semantic.js';
+import { requestPhaseOf } from './turn-phase.js';
 
 export type DialoguePhase = 'idle' | 'clarifying' | 'editing' | 'done' | 'blocked';
 
@@ -33,6 +34,8 @@ export interface DialogueEvent {
     ops: number;
     targets: string[];
     outcome: DialogueOutcome;
+    /** Request lifecycle phase (see requestPhaseOf); absent on older events. */
+    phase?: string;
     question?: { headers: string[]; options: string[] };
   };
 }
@@ -45,6 +48,8 @@ export interface DialogueState {
   lastIntent: string;
   lastFormat: string;
   lastOutcome: DialogueOutcome;
+  /** Last request phase (compaction/review/ask/verify/…/plan), or 'unknown'. */
+  lastPhase: string;
   lastTargets: string[];
   lastInput: string;
   lastFrame: SemanticFrame | null;
@@ -122,6 +127,7 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
       lastIntent: 'none',
       lastFormat: 'none',
       lastOutcome: 'unknown',
+      lastPhase: 'unknown',
       lastTargets: [],
       lastInput: '',
       lastFrame: null,
@@ -142,6 +148,7 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
     lastIntent: decision.intent,
     lastFormat: decision.format,
     lastOutcome: decision.outcome,
+    lastPhase: decision.phase ?? requestPhaseOf(decision.format, decision.mode),
     lastTargets: [...decision.targets],
     lastInput: last.input,
     lastFrame: last.frame,

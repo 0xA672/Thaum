@@ -285,6 +285,42 @@ export function historySize(): number {
   return entries.length;
 }
 
+/** Read-only summary of the patch ring for the diagnostic state API/UI. */
+export interface PatchSnapshot {
+  key: string;
+  status: PatchStatus;
+  at: number;
+  landedOutcome: LandingOutcome;
+  ops: number;
+  landings: number;
+  paths: string[];
+}
+
+export function historySnapshot(limit = MAX): PatchSnapshot[] {
+  load();
+  const shown = entries.slice(-Math.max(1, limit));
+  return shown.map((entry) => {
+    const paths: string[] = [];
+    for (const op of entry.ops || []) {
+      if (op.kind === 'move') {
+        if (op.from && !paths.includes(op.from)) paths.push(op.from);
+        if (op.to && !paths.includes(op.to)) paths.push(op.to);
+        continue;
+      }
+      if (op.path && !paths.includes(op.path)) paths.push(op.path);
+    }
+    return {
+      key: String(entry.key).slice(0, 12),
+      status: entry.status,
+      at: entry.at,
+      landedOutcome: entry.landedOutcome ?? (entry.landed ? 'partial' : entry.status === 'confirmed' ? 'all' : 'unknown'),
+      ops: (entry.ops || []).length,
+      landings: (entry.landings || []).length,
+      paths,
+    };
+  });
+}
+
 /** Test hook: forget the in-memory ring without touching the file. */
 export function resetHistory() {
   entries = [];
