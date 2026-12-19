@@ -10,6 +10,7 @@ import { reverseOps } from './reverse.js';
 import { pendingSize } from './pending.js';
 import { compact, describeMemory, memorySize } from './memory.js';
 import { detectVcs, describeVcs } from './vcs.js';
+import { calcExpression, evaluateArithmeticExpr } from './calc.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -156,12 +157,13 @@ export { shellVerdict };
 // Deterministic nearest-intent lookup: the unknown bucket should suggest, not shrug.
 const INTENT_WORDS = [
   'apply', 'run', 'read', 'list', 'grep', 'create', 'delete', 'rename',
-  'replace', 'undo', 'help', 'recover', 'audit', 'normalize', 'review', 'parse',
+  'replace', 'undo', 'help', 'calc', 'recover', 'audit', 'normalize', 'review', 'parse',
 ];
 
 const SUGGESTIONS: Record<string, string> = {
   apply: 'paste the diff itself (unified / git / *** Begin Patch / SEARCH-REPLACE) and I will turn it into edits',
   run: 'say `run <command>`; only the first line is executed',
+  calc: 'say `calc <expression>`, or just type a full expression like `2 + 3 * (4 - 1)` — exact, deterministic, no floats',
   read: 'say `read <path>`',
   list: 'say `list <glob>`',
   grep: 'say `grep for <text>`',
@@ -235,6 +237,11 @@ export const HELP = [
   '  replace all "old" with "new" [in <path|dir|glob>]',
   '  run <cmd>',
   '',
+  'Arithmetic (exact, deterministic — BigInt rationals, no floats)',
+  '  calc <expression>   or   just type the expression',
+  '  e.g.  calc 10 / 4   ·   2 + 3 * (4 - 1)   ·   1 / 3',
+  '  ints, decimals, + - * /, parentheses, unary +/-',
+  '',
   'Undo, memory, context',
   '  undo                                          (the last applied patch)',
   '  undo the last 3 edits · revert <path>',
@@ -246,8 +253,8 @@ export const HELP = [
 
 const NON_REASONING = [
   "I'm a symbolic endpoint, not a reasoning model: I don't explain, summarize or invent code.",
-  'I translate diffs and short imperative commands into harness tool calls.',
-  'Paste a patch, or say `help` for the supported commands.',
+  'I translate diffs and short imperative commands into harness tool calls, and evaluate bounded arithmetic expressions exactly (BigInt rationals, no floats).',
+  'Paste a patch or a `calc` expression, or say `help` for the supported commands.',
 ].join(' ');
 
 function unquote(s: unknown): string {
@@ -617,6 +624,19 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (m) return runCommand(m[1].trim());
   if (/^(?:npm|pnpm|yarn|bun|node|python3?|pytest|go|cargo|make|git|ls|cat|echo|rg|grep|tsc|vitest|jest|curl|docker)\b/i.test(first)) {
     return runCommand(text.trim().split('\n')[0].trim());
+  }
+
+  // Deterministic bounded arithmetic. Runs only after every diff/patch and
+  // command branch above has had its turn, and only when the *entire* input is
+  // a full expression (or `calc <expr>`). Anything that is not one — a date,
+  // a command, a diff, prose, a lone number — is left to fall through below.
+  const calcExpr = calcExpression(text);
+  if (calcExpr !== null) {
+    const res = evaluateArithmeticExpr(calcExpr);
+    if (res.ok) {
+      return { ops: [], directTool: null, reply: res.text, intent: 'calc' };
+    }
+    return { ops: [], directTool: null, reply: res.text, intent: 'calc-error' };
   }
 
   if (/^(?:what|why|how|explain|summarize|analyze|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
