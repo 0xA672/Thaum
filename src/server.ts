@@ -8,7 +8,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
-import { decide, countTokens } from './respond.js';
+import { decide, countTokens, countMessageTokens } from './respond.js';
 import { pickFreePort } from './ports.js';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
@@ -716,8 +716,14 @@ async function handle(
     applyRequestMeta(body);
     const transcript = typeof body.text === 'string'
       ? body.text
-      : JSON.stringify(body.messages || body.input || '');
-    const used = body.tokens !== undefined ? Number(body.tokens) : countTokens(transcript);
+      : (body.messages || body.input || '');
+    const used = body.tokens !== undefined
+      ? Number(body.tokens)
+      : typeof body.text === 'string'
+        ? countTokens(transcript)
+        : Array.isArray(transcript)
+          ? countMessageTokens(transcript)
+          : countTokens(JSON.stringify(transcript));
     // A number the caller supplies is the provider's own count. Otherwise we
     // counted with cl100k_base, which is exact for OpenAI-family tokenizers and
     // an estimate for any other provider — so it is reported as an estimate

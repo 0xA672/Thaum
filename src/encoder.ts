@@ -110,10 +110,23 @@ function bpeMerge(ids: number[], rank: Map<string, number>): number {
   return cur.length;
 }
 
+export interface Cl100kEncodeInfo {
+  tokens: number;
+  chunkCount: number;
+  firstChunk: string;
+  firstTokens: number;
+  lastChunk: string;
+  lastTokens: number;
+}
+
+const CHUNK_CACHE_LIMIT = 65_536;
+const CHUNK_CACHE_MAX_CHARS = 1024;
+
 class Cl100kEncoder {
   b2i: Int32Array;
   rank: Map<string, number>;
   pat: RegExp;
+  chunkCache: Map<string, number>;
 
   constructor(data: Cl100kData) {
     // Byte -> base token id as a flat 256-entry table; ids are 0..255.
@@ -131,6 +144,7 @@ class Cl100kEncoder {
     }
     // The pre-tokenization regex, JS-adapted from the vendored pat.
     this.pat = new RegExp(data.pat, 'gu');
+    this.chunkCache = new Map();
   }
 
   /** Count cl100k_base tokens in a string. Matches tiktoken exactly. */
@@ -141,10 +155,60 @@ class Cl100kEncoder {
     let total = 0;
     let m;
     while ((m = this.pat.exec(s))) {
-      total += this._chunkCount(m[0]);
+      total += this.chunkTokens(m[0]);
       if (m.index === this.pat.lastIndex) this.pat.lastIndex += 1; // zero-width guard
     }
     return total;
+  }
+
+  /** Encode and retain the first/last chunk counts for boundary adjustments. */
+  encodeInfo(text: unknown): Cl100kEncodeInfo {
+    const s = String(text ?? '');
+    if (!s.length) {
+      return { tokens: 0, chunkCount: 0, firstChunk: '', firstTokens: 0, lastChunk: '', lastTokens: 0 };
+    }
+    this.pat.lastIndex = 0;
+    let total = 0;
+    let chunkCount = 0;
+    let firstChunk = '';
+    let firstTokens = 0;
+    let lastChunk = '';
+    let lastTokens = 0;
+    let m;
+    while ((m = this.pat.exec(s))) {
+      const chunk = m[0];
+      const n = this.chunkTokens(chunk);
+      total += n;
+      chunkCount += 1;
+      if (chunkCount === 1) {
+        firstChunk = chunk;
+        firstTokens = n;
+      }
+      lastChunk = chunk;
+      lastTokens = n;
+      if (m.index === this.pat.lastIndex) this.pat.lastIndex += 1; // zero-width guard
+    }
+    return { tokens: total, chunkCount, firstChunk, firstTokens, lastChunk, lastTokens };
+  }
+
+  /**
+   * Count tokens for one pre-tokenized chunk, memoized across requests. BPE is
+   * pure per chunk (merges never cross the regex boundary), so repeated JSON
+   * syntax, common words and unchanged transcript messages are free after the
+   * first pass. Very long chunks are not cached to keep the map bounded.
+   */
+  chunkTokens(chunk: string): number {
+    const cached = this.chunkCache.get(chunk);
+    if (cached !== undefined) return cached;
+    const n = this._chunkCount(chunk);
+    if (chunk.length <= CHUNK_CACHE_MAX_CHARS) {
+      if (this.chunkCache.size >= CHUNK_CACHE_LIMIT) {
+        const oldest = this.chunkCache.keys().next();
+        if (!oldest.done) this.chunkCache.delete(oldest.value);
+      }
+      this.chunkCache.set(chunk, n);
+    }
+    return n;
   }
 
   _chunkCount(chunk: string): number {
@@ -183,6 +247,16 @@ function load(): Cl100kEncoder {
 /** Count cl100k_base tokens in a string. Synchronous (encoder cached). */
 export function encodeCl100k(text: unknown): number {
   return load().encode(text);
+}
+
+/** Count cl100k_base tokens for one pre-tokenized chunk. */
+export function encodeCl100kChunk(chunk: unknown): number {
+  return load().chunkTokens(String(chunk ?? ''));
+}
+
+/** Count tokens and return boundary chunk data used by message-level caches. */
+export function encodeCl100kInfo(text: unknown): Cl100kEncodeInfo {
+  return load().encodeInfo(text);
 }
 
 /** Warm the encoder at startup so the first request is not slow. */

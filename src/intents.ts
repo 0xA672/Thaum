@@ -12,6 +12,7 @@ import { compact, describeMemory, memorySize } from './memory.js';
 import { detectVcs, describeVcs } from './vcs.js';
 import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
 import { stripHarnessRef } from './normalize.js';
+import { compactionPromptKind, buildCompactionSummary } from './compaction.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -132,6 +133,44 @@ export function greetingStreak(messages: readonly Record<string, any>[]): number
     return 0;
   }
   return anchored ? count : 0;
+}
+
+/**
+ * How many consecutive prior user turns match the current user input,
+ * ignoring assistant/tool messages between them and opencode's `@N@` tail.
+ * Returns 0 on the first occurrence, 1 when the same input was sent once
+ * before, and so on. Pure history inspection; never stores a counter.
+ */
+export function repeatStreak(messages: readonly Record<string, any>[]): number {
+  if (!messages?.length) return 0;
+  let baseline: string | null = null;
+  let streak = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== 'user') continue;
+    const text = stripHarnessRef(textContent(m)).trim();
+    if (!text) continue;
+    if (baseline === null) {
+      baseline = text;
+    } else if (text === baseline) {
+      streak += 1;
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+
+/**
+ * A short, neutral, non-escalating note for a repeated side-effect-free
+ * request. It describes the turn only; it says nothing about the user.
+ */
+export function repeatInputNote(streak: unknown): string {
+  const n = Number(streak);
+  if (!Number.isFinite(n) || n < 1) return '';
+  if (n === 1) return 'Same input as the previous turn; same result.';
+  if (n === 2) return 'Same input again; same result.';
+  return 'Same input and result; send a different request when you are ready.';
 }
 
 function textContent(m: Record<string, any>): string {
@@ -422,6 +461,8 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   const firstIdx = Math.max(0, lines.findIndex((l) => l.trim()));
   const first = (lines[firstIdx] || '').trim();
   const rest = lines.slice(firstIdx + 1).join('\n');
+  const repeatNote = repeatInputNote(opts.repeatStreak);
+  const withRepeat = (reply: string): string => (repeatNote ? `${reply}\n\n${repeatNote}` : reply);
 
   let m;
 
@@ -437,11 +478,20 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     const dry = GREETING_LADDER[idx] || GREETING_LADDER[GREETING_CAP];
     return { ops: [], directTool: null, reply: dry, intent: 'ping' };
   }
+  const compactKind = compactionPromptKind(text);
+  if (compactKind) {
+    return {
+      ops: [],
+      directTool: null,
+      intent: 'compaction',
+      reply: buildCompactionSummary([], compactKind),
+    };
+  }
   if (/^(?:help|usage|\?)\b/i.test(first)) {
-    return { ops: [], directTool: null, reply: HELP, intent: 'help' };
+    return { ops: [], directTool: null, reply: withRepeat(HELP), intent: 'help' };
   }
   if (/^(?:ok|okay|done|thanks|thank you|continue|go ahead|proceed|yes)\b/i.test(first)) {
-    return { ops: [], directTool: null, reply: 'Ready for the next diff or command.', intent: 'ack' };
+    return { ops: [], directTool: null, reply: withRepeat('Ready for the next diff or command.'), intent: 'ack' };
   }
   if (/\b(?:undo|revert|roll ?back)\b/i.test(first)) {
     const session = opts.sessionId || 'default';
@@ -496,7 +546,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (/^(?:what do you remember|memory|memories)\b/i.test(first)) {
     return {
       ops: [], directTool: null, intent: 'memory',
-      reply: describeMemory(opts.sessionId || 'default'),
+      reply: withRepeat(describeMemory(opts.sessionId || 'default')),
     };
   }
 
@@ -518,7 +568,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     } else if (/^jj\b/i.test(first) && vcs.kind === 'git') {
       reply += ' This workspace is managed by git; use `git status` for full details.';
     }
-    return { ops: [], directTool: null, intent: 'vcs', reply };
+    return { ops: [], directTool: null, intent: 'vcs', reply: withRepeat(reply) };
   }
 
   // "context" / "how much context" / "token budget"
@@ -530,7 +580,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       ops: [],
       directTool: null,
       intent: 'context',
-      reply: `${describeContext(info)}\n${describeBudget(info)}\n${describeVcs(vcs)}`,
+      reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${describeVcs(vcs)}`),
     };
   }
 
@@ -647,20 +697,20 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (calcShape !== null) {
     const res = evaluateArithmeticExpr(calcShape);
     if (res.ok) {
-      return { ops: [], directTool: null, reply: res.text, intent: 'calc' };
+      return { ops: [], directTool: null, reply: withRepeat(res.text), intent: 'calc' };
     }
-    return { ops: [], directTool: null, reply: res.text, intent: 'calc-error' };
+    return { ops: [], directTool: null, reply: withRepeat(res.text), intent: 'calc-error' };
   }
   if (looksLikeCalc(text)) {
     return {
       ops: [], directTool: null, intent: 'calc-error',
-      reply: `Arithmetic parse error: "${String(text).slice(0, 80)}" is not a supported expression ` +
-        '(`calc <expression>`, or just type an expression, with an optional trailing ? / = / =? terminator). Or say `help`.',
+      reply: withRepeat(`Arithmetic parse error: "${String(text).slice(0, 80)}" is not a supported expression ` +
+        '(`calc <expression>`, or just type an expression, with an optional trailing ? / = / =? terminator). Or say `help`.'),
     };
   }
 
   if (/^(?:what|why|how|explain|summarize|analyze|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
-    return { ops: [], directTool: null, reply: NON_REASONING, intent: 'question' };
+    return { ops: [], directTool: null, reply: withRepeat(NON_REASONING), intent: 'question' };
   }
 
   const word = String(first).split(/\s+/)[0].replace(/[^a-z]/gi, '');
@@ -670,8 +720,8 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       ops: [],
       directTool: null,
       intent: 'unknown',
-      reply: `I didn't understand "${word}". Closest known command: ${near} — ${SUGGESTIONS[near]}. Or say \`help\`.`,
+      reply: withRepeat(`I didn't understand "${word}". Closest known command: ${near} — ${SUGGESTIONS[near]}. Or say \`help\`.`),
     };
   }
-  return { ops: [], directTool: null, reply: HELP, intent: 'unknown' };
+  return { ops: [], directTool: null, reply: withRepeat(HELP), intent: 'unknown' };
 }

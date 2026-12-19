@@ -4,7 +4,7 @@
 
 import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
-import { parseIntent, isGreeting, greetingStreak } from './intents.js';
+import { parseIntent, isGreeting, greetingStreak, repeatStreak } from './intents.js';
 import {
   planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
 } from './tool-adapter.js';
@@ -17,6 +17,7 @@ import {
 import { rememberPending, peekPending, recentPending, settlePending } from './pending.js';
 import { gatesFor, normalizeVariant } from './variant.js';
 import { contextOf } from './context.js';
+import { compactionPromptKind, isCompactionPrompt, buildCompactionSummary } from './compaction.js';
 import { remember, rejectedPaths } from './memory.js';
 import {
   readVerdict, mutationKind, classifyFailure as verdictClassifyFailure,
@@ -56,7 +57,7 @@ import { reviewOps, reviewText } from './review.js';
 import { rememberApplied, confirmAllPending, confirmLanded, recordLandings, landingFor } from './history.js';
 import { createLru, hashText, configFingerprint } from './cache.js';
 import { config as symbolicConfig } from './config.js';
-import { encodeCl100k } from './encoder.js';
+import { encodeCl100k, encodeCl100kChunk, encodeCl100kInfo, type Cl100kEncodeInfo } from './encoder.js';
 
 // Token accounting. The default is a real cl100k_base BPE pass (the same
 // tokenizer OpenAI uses for GPT-4); the encoder is loaded from
@@ -86,6 +87,75 @@ export function countTokens(text: unknown): number {
   }
   TOKEN_CACHE.set(key, n);
   return n;
+}
+
+interface CachedMessageTokens extends Cl100kEncodeInfo {
+  safeBoundary: boolean;
+}
+
+const MESSAGE_TOKEN_CACHE = createLru<CachedMessageTokens>(8192);
+
+function cachedMessageTokens(json: string): CachedMessageTokens {
+  const key = `${json.length}:${hashText(json)}`;
+  const cached = MESSAGE_TOKEN_CACHE.get(key);
+  if (cached) return cached;
+  const info = encodeCl100kInfo(json);
+  // Object serialization begins with `{"` and ends with `}` (possibly after a
+  // quote/space inside the last string). A boundary adjustment below is only
+  // valid when both boundary chunks are pure punctuation, so fall back to a
+  // full encode for anything else.
+  const safeBoundary = json.startsWith('{')
+    && json.endsWith('}')
+    && info.chunkCount >= 2
+    && /^[^\s\p{L}\p{N}]+$/u.test(info.firstChunk)
+    && /^ ?[^\s\p{L}\p{N}]+$/u.test(info.lastChunk);
+  const entry = { ...info, safeBoundary };
+  MESSAGE_TOKEN_CACHE.set(key, entry);
+  return entry;
+}
+
+/**
+ * Count prompt tokens for a message array without re-tokenizing its unchanged
+ * history on every turn. Each message's tokenization is memoized by JSON hash;
+ * only the small punctuation runs joining messages (`[`, `,`, `]`) need fresh
+ * counts. This is exactly `countTokens(JSON.stringify(messages))` for normal
+ * chat/Responses/Anthropic message objects, and falls back to the full encode
+ * for any unusual shape.
+ */
+export function countMessageTokens(messages: unknown): number {
+  if (TOKENIZER === 'off') return countTokens(JSON.stringify(messages ?? []));
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return countTokens(JSON.stringify(messages ?? []));
+  }
+  try {
+    const infos: CachedMessageTokens[] = [];
+    for (const message of messages) {
+      const json = JSON.stringify(message);
+      if (typeof json !== 'string') return countTokens(JSON.stringify(messages));
+      const info = cachedMessageTokens(json);
+      if (!info.safeBoundary) return countTokens(JSON.stringify(messages));
+      infos.push(info);
+    }
+    let total = 0;
+    for (let i = 0; i < infos.length; i += 1) {
+      const info = infos[i];
+      total += info.tokens;
+      if (i === 0) {
+        total += encodeCl100kChunk(`[${info.firstChunk}`) - info.firstTokens;
+      } else {
+        const prev = infos[i - 1];
+        total += encodeCl100kChunk(`${prev.lastChunk},${info.firstChunk}`)
+          - prev.lastTokens - info.firstTokens;
+      }
+    }
+    const last = infos[infos.length - 1];
+    total += encodeCl100kChunk(`${last.lastChunk}]`) - last.lastTokens;
+    return total;
+  } catch {
+    // Preserve countTokens()'s chars/4 fallback if the vendored encoder cannot
+    // load, and let countTokens emit the warning.
+    return countTokens(JSON.stringify(messages));
+  }
 }
 
 const PARSE_CACHE = createLru(Number(process.env.SYMBOLIC_CACHE_SIZE || 64));
@@ -732,7 +802,32 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const gates = gatesFor(variant);
   const runOpts: Opts = { ...opts, variant, bareReadings: gates.bareReadings };
 
+  // Opencode v2 compaction sends the whole conversation followed by a user
+  // prompt that demands a structured template. Answer it directly so it never
+  // falls through the normal command parser to the help text (or pollutes the
+  // dialogue log), and emit every heading the harness validates.
+  const lastUserMessage = [...messages].reverse().find((m) => m?.role === 'user');
+  const compactionKind = lastUserMessage ? compactionPromptKind(textOf(lastUserMessage)) : null;
+  if (compactionKind) {
+    const inTokens = countMessageTokens(messages);
+    return textResult(buildCompactionSummary(messages, compactionKind), {
+      model,
+      source: 'user',
+      format: 'compaction',
+      intent: 'compaction',
+      ops: 0,
+      warnings: [],
+      inTokens,
+      outTokens: 0,
+      cache: 'MISS',
+      variant,
+      context: contextOf(inTokens, opts, model),
+      verdicts: [],
+    }, inTokens);
+  }
+
   const hist = analyzeHistory(messages);
+  const inputRepeat = repeatStreak(messages);
   const { payload, source } = pickPayload(messages, hist);
   const { norm, parsed, cached } = parseCached(payload, runOpts);
   const warnings = [...(parsed.warnings || [])];
@@ -751,7 +846,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     canRead: hasReadTool,
     attempted: !!hist.repairAttempted,
   });
-  const inTokens = countTokens(JSON.stringify(messages));
+  const inTokens = countMessageTokens(messages);
   runOpts.inTokens = inTokens;
   runOpts.modelId = model;
   const meta: DecisionMeta = {
@@ -1127,7 +1222,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     } else if (model.includes('echo')) {
       text = shortEcho(norm.text);
     } else {
-      const ir = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages) });
+      const ir = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
       meta.intent = ir.intent;
       if (ir.intent === 'ping') {
         const sessionKey = opts.sessionId || 'default';
@@ -1148,7 +1243,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   let anchorTexts = askTexts ? mergeAnchorTexts(hist.fileTexts, askTexts) : hist.fileTexts;
   let intentResult = null;
   if (!askOps && !ops.length) {
-    intentResult = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages) });
+    intentResult = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
     meta.intent = intentResult.intent;
     // Repeated greeting in the main path: use the dry ladder entry from messages.
     if (intentResult.intent === 'ping') {
@@ -1463,11 +1558,12 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
     if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
   }
   const originalText = stripHarnessRef(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
+  const compaction = !!originalText.trim() && isCompactionPrompt(originalText);
   const context = discourseContext(session);
   let coreBody = body;
   let resolvedText = originalText;
-  const diffLike = !!originalText.trim() && isDiffLike(normalizeText(originalText));
-  if (originalText.trim() && !diffLike) {
+  const diffLike = !!originalText.trim() && !compaction && isDiffLike(normalizeText(originalText));
+  if (originalText.trim() && !diffLike && !compaction) {
     const coref = resolveCoreferenceText(originalText, context);
     if (coref.text !== originalText) {
       resolvedText = coref.text;
@@ -1481,7 +1577,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   const result = decideCore(coreBody, opts);
 
   let frame: SemanticFrame | null = null;
-  if (originalText.trim() && !diffLike) {
+  if (originalText.trim() && !diffLike && !compaction) {
     try {
       const parsed = parseIntent(normalizeText(resolvedText), { ...opts, greetingStreak: 0 });
       frame = buildSemanticFrame(originalText, parsed, opts, context);
@@ -1491,7 +1587,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   }
   if (frame) result.meta.semantic = frame;
 
-  if (originalText.trim()) {
+  if (originalText.trim() && !compaction) {
     const eventFrame = frame || minimalFrame(
       originalText,
       String(result.meta.intent || 'unknown'),
