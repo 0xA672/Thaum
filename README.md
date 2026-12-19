@@ -358,6 +358,8 @@ merged into a single `edit` call.
 Chat/email pastes are noisy. The normalizer removes:
 
 - CRLF, BOM, zero-width characters, NBSP/full-width spaces in leading indentation,
+- a trailing harness message reference (`@N@`, which opencode appends to every
+  user turn) so it never breaks whole-message checks like greetings or arithmetic,
 - Markdown fences (```diff, ~~~), `-----BEGIN PATCH-----` / `<diff>` wrappers,
 - `> ` quote prefixes, `│ ` gutters, `12 | ` line-number gutters,
 - uniform extra indentation (e.g. a whole diff indented inside a list),

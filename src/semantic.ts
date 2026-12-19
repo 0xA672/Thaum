@@ -19,6 +19,7 @@
 // unresolved instead of silently pointing at a guess.
 
 import { parseIntent, type IntentResult } from './intents.js';
+import { stripHarnessRef } from './normalize.js';
 import type { Op, Opts } from './types.js';
 
 export type EvidenceKind = 'explicit' | 'derived' | 'hypothesis';
@@ -355,6 +356,7 @@ export function resolveCoreferenceText(
   text: string,
   context: DiscourseContext = {},
 ): { text: string; references: Reference[] } {
+  text = stripHarnessRef(text);
   const references = resolveReferences(detectReferences(text), context);
   const targets = (context.lastTargets || []).filter(Boolean);
   const options = (context.lastQuestion?.options || []).filter(Boolean);
@@ -454,7 +456,7 @@ export function parseSemantic(
   opts: Opts = {},
   context: DiscourseContext = {},
 ): SemanticFrame {
-  const text = typeof input === 'string' ? input : String((input as any)?.text ?? '');
+  const text = stripHarnessRef(typeof input === 'string' ? input : String((input as any)?.text ?? ''));
   const result = parseIntent(text, opts);
   return buildSemanticFrame(text, result, opts, context);
 }

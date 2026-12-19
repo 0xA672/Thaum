@@ -19,6 +19,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hunkOld } from './diff-parser.js';
 import { locate } from './anchors.js';
+import { stripHarnessRef } from './normalize.js';
 import type {
   Candidate, Change, Hunk, Op, Opts, Question, QuestionOption, Run, ScanResult, Scope,
 } from './types.js';
@@ -811,7 +812,7 @@ const DISMISS = /\b(?:dismiss|dismissed|cancel(?:l)?ed|rejected|unanswered|no an
  */
 export function selectFromAnswer(answerText: unknown, questions: readonly Question[]): Map<number, number[]> {
   const chosen = new Map<number, number[]>();
-  const text = String(answerText ?? '');
+  const text = stripHarnessRef(answerText);
   if (!text.trim() || DISMISS.test(text)) return chosen;
 
   const pairs = [...text.matchAll(/"((?:[^"\\]|\\.)*)"\s*=\s*"([^"]*)"/g)].map((m) => m[2]);

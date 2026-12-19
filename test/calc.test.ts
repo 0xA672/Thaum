@@ -24,6 +24,17 @@ test('calc: full-string expression triggers', () => {
   assert.equal(calc('CALC 2+2'), '2 + 2 = 4');
 });
 
+test('calc: strips the opencode @N@ tail from expressions', () => {
+  assert.deepEqual(calcExpression('2 + 2\n\n@1@'), {
+    expr: '2 + 2',
+    rhs: null,
+    terminator: null,
+    equation: false,
+  });
+  assert.equal(calc('2 + 2\n\n@1@'), '2 + 2 = 4');
+  assert.equal(calc('2 + 2?\n\n@2@'), '2 + 2 = 4');
+});
+
 test('calc: operator normalisation × ÷ −', () => {
   assert.equal(calc('2 × 3'), '2 * 3 = 6');
   assert.equal(calc('8 ÷ 4'), '8 / 4 = 2');

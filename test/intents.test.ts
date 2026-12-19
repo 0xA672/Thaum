@@ -204,6 +204,59 @@ test('isGreeting: repeated letters', () => {
   assert.ok(isGreeting('heyyy'));
 });
 
+test('isGreeting: drops the @N@ message reference opencode appends', () => {
+  // opencode sends `hi` as `hi\n\n@1@`: @1@ names the message, not the user's words.
+  assert.ok(isGreeting('hi\n\n@1@'));
+  assert.ok(isGreeting('ping\n\n@2@'));
+  assert.ok(isGreeting('hhiii\n@3@'));
+  assert.ok(!isGreeting(''));
+  // Only the trailing reference is dropped; other words still disqualify.
+  assert.ok(!isGreeting('hi there\n\n@1@'));
+});
+
+test('greetingStreak counts opencode-shaped turns (hi + @N@ tail)', () => {
+  resetPending();
+  resetHistory();
+  const msgs: Record<string, any>[] = [
+    { role: 'system', content: 'ctx' },
+    { role: 'user', content: 'hi\n\n@1@' },
+    { role: 'assistant', content: canonicalPongReply() },
+    { role: 'user', content: 'hi\n\n@2@' },
+  ];
+  assert.equal(greetingStreak(msgs), 1);
+});
+
+test('parseIntent: strips the opencode @N@ tail from whole-message commands', () => {
+  resetPending();
+  resetHistory();
+  const greeting = parseIntent('hi\n\n@1@');
+  assert.equal(greeting.intent, 'ping');
+  assert.match(greeting.reply!, /^pong\./);
+
+  const calc = parseIntent('2 + 2\n\n@2@');
+  assert.equal(calc.intent, 'calc');
+  assert.equal(calc.reply, '2 + 2 = 4');
+
+  const question = parseIntent('why does this fail?\n\n@3@');
+  assert.equal(question.intent, 'question');
+
+  const rep = parseIntent('replace "a" with "b" in src/config.ts\n\n@4@');
+  assert.equal(rep.intent, 'replace-text');
+  assert.equal(rep.ops[0]!.path, 'src/config.ts');
+  assert.equal(hunkNew(hunksOf(rep.ops[0])[0]), 'b');
+
+  const created = run('create file src/oc.js with content:\nline one\n\n@5@');
+  assert.equal(created.intent, 'create-file');
+  assert.equal((created.ops[0] as { content?: string }).content, 'line one\n');
+
+  const byLines = parseIntent({
+    text: '2 + 2\n\n@6@',
+    lines: ['2 + 2', '', '@6@'],
+  });
+  assert.equal(byLines.intent, 'calc');
+  assert.equal(byLines.reply, '2 + 2 = 4');
+});
+
 test('isGreeting: rejects non-greetings', () => {
   assert.ok(!isGreeting('hi there'));
   assert.ok(!isGreeting('help me'));

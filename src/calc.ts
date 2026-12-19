@@ -19,6 +19,8 @@
 // treated as the left-hand side alone. Inputs that look like arithmetic but
 // fail to parse return an arithmetic-specific error, not generic help.
 
+import { stripHarnessRef } from './normalize.js';
+
 export interface CalcValue {
   num: bigint;
   den: bigint; // always > 0, reduced
@@ -118,7 +120,7 @@ function isCalcBody(s: string): boolean {
  * a word problem, a lone number — is left alone (fail closed).
  */
 export function calcExpression(input: unknown): CalcShape | null {
-  let s = String(input ?? '').trim();
+  let s = stripHarnessRef(String(input ?? '')).trim();
   if (!s) return null;
 
   // Optional `calc` prefix: "calc 2 + 2". A bare "calc" with no expression is not a trigger.
@@ -212,7 +214,7 @@ export function calcExpression(input: unknown): CalcShape | null {
  * Never true for a diff, a shell command, or a word problem.
  */
 export function looksLikeCalc(input: unknown): boolean {
-  const s = String(input ?? '').trim();
+  const s = stripHarnessRef(String(input ?? '')).trim();
   if (!s) return false;
   // A diff, a command, or a multi-line prose payload is not arithmetic-like:
   // leave those to their own branches.

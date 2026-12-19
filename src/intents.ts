@@ -11,6 +11,7 @@ import { pendingSize } from './pending.js';
 import { compact, describeMemory, memorySize } from './memory.js';
 import { detectVcs, describeVcs } from './vcs.js';
 import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
+import { stripHarnessRef } from './normalize.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -25,7 +26,7 @@ import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js
 const GREETING_RE = /^(?:ping|pong|hi|helo|hey|yo|你好|哈喽|在吗)[!.?。！？\s]*$/iu;
 
 export function isGreeting(input: unknown): boolean {
-  const raw = String(input ?? '').trim().toLowerCase();
+  const raw = stripHarnessRef(String(input ?? '')).trim().toLowerCase();
   if (!raw) return false;
   // Collapse runs of the same letter so "hhiii" → "hi", "heyyy" → "hey".
   const collapsed = raw
@@ -327,7 +328,7 @@ const looksLikeDir = (target: string, base: string = process.cwd()): boolean => 
  * match.
  */
 export function parseReplace(text: unknown, base: string = process.cwd()): IntentResult | null {
-  const head = /^(?:please\s+)?(?:replace|substitute|swap|change)\s+([\s\S]+)$/i.exec(String(text).trim());
+  const head = /^(?:please\s+)?(?:replace|substitute|swap|change)\s+([\s\S]+)$/i.exec(stripHarnessRef(text).trim());
   if (!head) return null;
   let body = head[1].trim();
 
@@ -406,16 +407,25 @@ export function parseReplace(text: unknown, base: string = process.cwd()): Inten
  * @returns {{ops:Array, directTool:?object, reply:?string, intent:string}}
  */
 export function parseIntent(input: string | { text?: string; lines?: string[] }, opts: Opts = {}): IntentResult {
-  const norm = typeof input === 'string' ? { text: input, lines: input.split('\n') } : input;
-  const lines: string[] = norm.lines || [];
+  const rawText = typeof input === 'string' ? input : (input?.text ?? '');
+  const text = stripHarnessRef(rawText);
+  let lines: string[];
+  if (typeof input === 'string') {
+    lines = text.split('\n');
+  } else if (Array.isArray(input?.lines)) {
+    const joined = input.lines.join('\n');
+    const clean = stripHarnessRef(joined);
+    lines = clean === joined ? input.lines.slice() : clean.split('\n');
+  } else {
+    lines = text.split('\n');
+  }
   const firstIdx = Math.max(0, lines.findIndex((l) => l.trim()));
   const first = (lines[firstIdx] || '').trim();
   const rest = lines.slice(firstIdx + 1).join('\n');
-  const text = norm.text || '';
 
   let m;
 
-  if (isGreeting(norm.text)) {
+  if (isGreeting(text)) {
     const streak: number = opts.greetingStreak ?? 0;
     // Index 0 = first greeting: canonical full reply with the state summary.
     // Index 1..: progressively drier plain-text ladder entries; no internal

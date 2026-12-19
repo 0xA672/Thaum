@@ -45,6 +45,17 @@ test('coreference resolves demonstratives against the dialogue context only when
   assert.ok(unresolved.references.every((r) => !r.resolvedTo));
 });
 
+test('semantic checks strip the opencode @N@ tail before whole-message matching', () => {
+  const context = { sessionId: 's', turn: 2, lastIntent: 'read-file', lastTargets: ['src/a.ts'] };
+  assert.equal(resolveCoreferenceText('读刚才那个\n\n@1@', context).text, 'read src/a.ts');
+  const frame = parseSemantic('读刚才那个\n\n@2@', {}, context);
+  assert.equal(frame.text, '读刚才那个');
+  assert.equal(frame.resolvedText, 'read src/a.ts');
+  const replaced = parseSemantic('replace "a" with "b" in src/a.ts\n\n@3@');
+  assert.equal(replaced.intent, 'replace-text');
+  assert.ok(replaced.entities.some((e) => e.kind === 'path' && e.value === 'src/a.ts'));
+});
+
 test('dialogue state is an event-sourced fold over immutable events', () => {
   resetDialogue();
   const session = 'dialogue-fold';

@@ -20,6 +20,18 @@ const STRUCTURAL = /^(?:--- |\+\+\+ |@@ |diff |index |\*\*\* |new file mode|dele
 const WRAPPER = /^(?:-----+\s*(?:BEGIN|END)\s*(?:PATCH|DIFF)\s*-----+|<\/?(?:diff|patch|changes)>\s*|\[\/?(?:diff|patch)\]\s*)$/i;
 const LINE_NUMBER_GUTTER = /^\s*\d+\s*[|│:]\s?/;
 
+// opencode stamps every user turn with its own message reference: a bare `hi`
+// arrives as `hi\n\n@1@`, where `@1@` names the message in the harness's
+// history, not the user's words. It is harness metadata, not content, so strip
+// it during input hygiene before any whole-message check (greetings,
+// arithmetic, `?` questions, commands) sees it. Only a reference occupying the
+// final line is dropped.
+const HARNESS_REF_RE = /(?:^|\r?\n)\s*@\d+@\s*$/;
+
+export function stripHarnessRef(input: unknown): string {
+  return String(input ?? '').replace(HARNESS_REF_RE, '');
+}
+
 // How "diff-like" a block of lines is. Used to decide whether dedenting or
 // stripping a quote gutter is safe rather than mangling a code snippet.
 export function diffScore(lines: readonly string[]): number {
@@ -255,6 +267,7 @@ export function normalizeText(input: unknown, opts: Opts = {}): NormalizeResult 
   let text = String(input ?? '');
   text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   text = text.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '');
+  text = stripHarnessRef(text);
 
   const warnings: string[] = [];
   const inputLines = text.split('\n');

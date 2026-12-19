@@ -41,7 +41,7 @@
     "shell-effects": "^0.1.0"
   },
   "devDependencies": {
-    "@types/node": "^24.10.1",
+    "@types/node": "^24.19.5",
     "tiktoken": "^1.0.22",
     "typescript": "^7.0.2"
   }

@@ -75,3 +75,11 @@ test('tool_choice:none yields a short deterministic text reply', () => {
   assert.equal(result.toolCalls.length, 0);
   assert.match(result.text, /pong/);
 });
+
+test('an opencode-shaped greeting (hi + @N@ tail) still gets a pong', () => {
+  const result = decide(req([{ role: 'user', content: 'hi\n\n@1@' }]), { defaultPath: '' });
+  assert.equal(result.mode, 'text');
+  assert.equal(result.toolCalls.length, 0);
+  assert.equal(result.meta.format, 'nl:ping');
+  assert.match(result.text, /^pong\./);
+});

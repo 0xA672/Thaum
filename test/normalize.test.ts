@@ -50,3 +50,15 @@ test('does not strip quote gutters from ordinary prose', () => {
   const { lines } = normalizeText('> just a note\n> another note');
   assert.equal(lines[0], '> just a note');
 });
+
+test('strips a trailing harness message reference (@N@)', () => {
+  assert.equal(normalizeText('hi\n\n@1@').text, 'hi');
+  assert.equal(normalizeText('hi\n\n@123@\n').text, 'hi');
+  assert.equal(normalizeText('ping\r\n\r\n@7@').text, 'ping');
+  // Only a reference on the final line is dropped.
+  assert.equal(normalizeText('hi\n\n@1@\nmore').text, 'hi\n\n@1@\nmore');
+  assert.equal(normalizeText('@1@').text, '');
+  // Idempotent.
+  const once = normalizeText('hi\n\n@1@').text;
+  assert.equal(normalizeText(once).text, once);
+});
