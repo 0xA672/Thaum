@@ -74,10 +74,10 @@ What it adds beyond a plain patch translator:
 cd Thaum
 npm install         # shell-effects (MIT) + typescript for the build
 npm run build       # tsc -> dist/
-npm start           # build + serve on http://127.0.0.1:8787/v1
-# [symbolic] Thaum 1.5.0 listening on http://127.0.0.1:8787/v1
+npm start           # build + serve on http://127.0.0.1:44088/v1
+# [symbolic] Thaum 1.5.0 listening on http://127.0.0.1:44088/v1
 
-curl http://127.0.0.1:8787/health
+curl http://127.0.0.1:44088/health
 npm test            # builds, then 261 node:test tests against dist/
 npm run typecheck:strict   # the typed core, with `strict` on
 npm run demo        # offline parse + token accounting demo
@@ -107,7 +107,7 @@ Copy [`examples/opencode.json`](examples/opencode.json) into
       "name": "Symbolic (local, no model)",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://127.0.0.1:8787/v1",
+        "baseURL": "http://127.0.0.1:44088/v1",
         "apiKey": "symbolic-local"
       },
       "models": {
@@ -142,7 +142,7 @@ in `models.json`:
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "symbolic": {
-      "baseUrl": "http://127.0.0.1:8787/v1",
+      "baseUrl": "http://127.0.0.1:44088/v1",
       "api": "openai-completions",
       "apiKey": "symbolic-local",
       "models": [

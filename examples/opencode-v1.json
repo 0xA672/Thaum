@@ -6,7 +6,7 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "Symbolic (local, no model)",
       "options": {
-        "baseURL": "http://127.0.0.1:8787/v1",
+        "baseURL": "http://127.0.0.1:44088/v1",
         "apiKey": "symbolic-local"
       },
       "models": {
