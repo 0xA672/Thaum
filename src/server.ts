@@ -12,6 +12,8 @@ import { decide, countTokens } from './respond.js';
 import { pickFreePort } from './ports.js';
 import { normalizeText } from './normalize.js';
 import { parseAny } from './diff-parser.js';
+import { parseSemantic } from './semantic.js';
+import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
 import { variantOf, gatesFor } from './variant.js';
@@ -570,7 +572,7 @@ async function handle(
         description: 'Deterministic diff -> harness tool_calls proxy. No model inference.',
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
-          'POST /parse', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
+          'POST /parse', 'POST /semantic', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
           'GET /readyz', 'GET /stats', 'GET /metrics',
         ],
@@ -627,6 +629,20 @@ async function handle(
       warnings: [...parsed.warnings, ...plan.notes],
       ...(body.explain === true ? { decisions: parsed.decisions, stats: parsed.stats } : {}),
     }, headers);
+  }
+
+  if (path === '/semantic' || path === '/v1/semantic') {
+    const raw = await readBody(req, cfg.maxBody);
+    let body: Record<string, any>;
+    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const session = String(body.session_id ?? body.sessionId ?? reqCfg.sessionId ?? 'default');
+    reqCfg.sessionId = session;
+    const text = typeof body.text === 'string' ? body.text : '';
+    const frame = parseSemantic(text, reqCfg, discourseContext(session));
+    return sendJson(res, 200, {
+      frame,
+      dialogue: dialogueState(session),
+    });
   }
 
   if (path === '/feedback' || path === '/v1/feedback') {

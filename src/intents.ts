@@ -9,6 +9,7 @@ import { lastApplied, lastConfirmed, recentConfirmed, undoTargets } from './hist
 import { reverseOps } from './reverse.js';
 import { pendingSize } from './pending.js';
 import { compact, describeMemory, memorySize } from './memory.js';
+import { detectVcs, describeVcs } from './vcs.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -35,10 +36,9 @@ export function isGreeting(input: unknown): boolean {
 // Deterministic, count-indexed reply ladder. Index 0 is reserved for the
 // canonical full reply produced by canonicalPongReply when streak === 0.
 // Indices 1..GREETING_CAP are repeats: progressively drier and shorter, capping
-// at the last entry. Each repeat reply embeds the state fingerprint so that a
-// changed snapshot (patch history moved, pending queue changed) breaks the
-// streak on the next greeting turn — the streak is always re-derived from
-// messages.
+// at the last entry. Repeat replies are plain user-visible text: the streak is
+// always re-derived from the message history and the canonical reply's state
+// summary, never from a marker injected into the reply.
 export const GREETING_LADDER: string[] = [
   '', // slot 0: unused; canonicalPongReply is the canonical first reply
   'pong. again. nothing has moved.',
@@ -49,23 +49,10 @@ export const GREETING_LADDER: string[] = [
 export const GREETING_CAP = GREETING_LADDER.length - 1;
 
 /**
- * State fingerprint covering the two dimensions the pong reply actually reads:
- * patch history status (0 = empty, 1 = confirmed, 2 = planned) and pending
- * question count. Two pong replies with the same fingerprint are considered
- * the same state; a change resets the streak.
- */
-export function pongFingerprint(): string {
-  const last = lastApplied();
-  const open = pendingSize();
-  const histBit = !last ? '0' : last.status === 'confirmed' ? '1' : '2';
-  return `h${histBit}p${open}`;
-}
-
-/**
  * The canonical first-greeting reply, byte-for-byte stable for a given state.
- * It carries no [fp:] marker: instead it states the current state summary in
- * prose, so greetingStreak can compare a canonical reply from history against
- * the canonical reply for the current state to detect a state change.
+ * It states the current state summary in prose, so greetingStreak can compare
+ * a canonical reply from history against the canonical reply for the current
+ * state to detect a state change.
  */
 export function canonicalPongReply(): string {
   // Build the status line from the real patch history and the pending queue,
@@ -91,15 +78,16 @@ export function canonicalPongReply(): string {
  * message that isGreeting(). The streak resets when:
  *   - the assistant reply is not a pong reply,
  *   - the user message is not a greeting,
- *   - a repeat reply's [fp:] differs from the current fingerprint, or a
- *     canonical reply's text differs from the canonical reply for the current
- *     state (state changed → reset to 0).
+ *   - the canonical reply's state summary differs from the current canonical
+ *     reply (state changed → reset to 0),
+ *   - the conversation has no canonical anchor for the current state (for
+ *     example after history truncation) — proof of continuity is missing.
  *
- * A canonical first-greeting reply has no [fp:], but its prose states the
- * current state summary. Comparing it against canonicalPongReply() lets it
- * count as one prior greeting in the same state, so the second consecutive
- * greeting in a real conversation reaches the ladder. If its text differs,
- * the state moved and the streak resets.
+ * Repeat replies are plain ladder text with no hidden marker. The canonical
+ * first-greeting reply states the current state summary, so it acts as the
+ * state anchor: walking backward through ladder replies, the streak is only
+ * trusted if it reaches a canonical reply matching the current state. Older
+ * pairs beyond that anchor belong to a previous state epoch.
  *
  * This is derived purely from the message list and current state, so undo,
  * truncation, and repair replay all see the same count without a separate
@@ -107,15 +95,15 @@ export function canonicalPongReply(): string {
  */
 export function greetingStreak(messages: readonly Record<string, any>[]): number {
   if (!messages?.length) return 0;
-  const curFp = pongFingerprint();
-  const canonical = canonicalPongReply();
+  const canonical = canonicalPongReply().trim();
   let count = 0;
+  let anchored = false;
   // Walk backward: the last message is the current user greeting.
   // Consecutive pattern: user(greet) ← assistant(pong) ← user(greet) ← assistant(pong) ← …
   // Starting at the last user message, walk backward two at a time:
   //   the user message must be a greeting,
   //   the assistant message before it must be a pong reply,
-  //   and the pong reply must belong to the current state.
+  //   and a canonical reply in the current state must anchor the chain.
   let i = messages.length - 1;
   while (i >= 1) {
     const userMsg = messages[i];
@@ -123,21 +111,25 @@ export function greetingStreak(messages: readonly Record<string, any>[]): number
     if (!userMsg || !assistantMsg) break;
     if (userMsg.role !== 'user' || assistantMsg.role !== 'assistant') break;
     if (!isGreeting(textContent(userMsg))) break;
-    const pongText = textContent(assistantMsg);
+    const pongText = textContent(assistantMsg).trim();
     if (!pongText.startsWith('pong.')) break;
-    const m = /\[fp:(\w+)\]/.exec(pongText);
-    if (m) {
-      if (m[1] !== curFp) break; // state changed → reset
+    if (pongText === canonical) {
+      // Canonical reply for the current state anchors the streak. Older pairs
+      // beyond it belong to a previous epoch, so stop here.
       count += 1;
-    } else {
-      // Canonical first-greeting reply: no fingerprint, but its text encodes
-      // the state summary. Same text → same state; different → reset.
-      if (pongText.trim() !== canonical) break;
-      count += 1;
+      anchored = true;
+      break;
     }
-    i -= 2;
+    if (GREETING_LADDER.indexOf(pongText) >= 1) {
+      count += 1;
+      i -= 2;
+      continue;
+    }
+    // A stale canonical reply (state moved) or an unrecognised pong reply:
+    // the current streak cannot be proven, so reset.
+    return 0;
   }
-  return count;
+  return anchored ? count : 0;
 }
 
 function textContent(m: Record<string, any>): string {
@@ -230,12 +222,12 @@ export const HELP = [
   'Accepted: unified diff · git diff · *** Begin Patch · SEARCH/REPLACE · a bare hunk',
   '',
   'Files and search',
-  '  read <path>',
-  '  list <glob>',
-  '  grep for <text>',
-  '  create file <path>',
-  '  delete file <path>',
-  '  rename <a> to <b>',
+  '  read <path> · list <glob> · ls [dir] · grep for <text>',
+  '  create file <path> · delete file <path> · rename <a> to <b>',
+  '',
+  'Web/planning/repo',
+  '  fetch <url> [as markdown|text|html] · web search for <query>',
+  '  todo <item>; <item> · repo status · git status · jj status',
   '',
   'Changing content',
   '  replace "old" with "new"                       (whole repo)',
@@ -417,17 +409,16 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   let m;
 
   if (isGreeting(norm.text)) {
-    const fp = pongFingerprint();
     const streak: number = opts.greetingStreak ?? 0;
-    // Index 0 = first greeting: canonical full reply, no fingerprint marker.
-    // Index 1..: progressively drier ladder entries, each tagged with [fp:…]
-    // so the next call can verify state has not moved.
+    // Index 0 = first greeting: canonical full reply with the state summary.
+    // Index 1..: progressively drier plain-text ladder entries; no internal
+    // state marker is exposed to the user.
     if (streak === 0) {
       return { ops: [], directTool: null, reply: canonicalPongReply(), intent: 'ping' };
     }
     const idx = Math.min(streak, GREETING_CAP);
     const dry = GREETING_LADDER[idx] || GREETING_LADDER[GREETING_CAP];
-    return { ops: [], directTool: null, reply: `${dry} [fp:${fp}]`, intent: 'ping' };
+    return { ops: [], directTool: null, reply: dry, intent: 'ping' };
   }
   if (/^(?:help|usage|\?)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: HELP, intent: 'help' };
@@ -498,15 +489,31 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     return { ops: [], directTool: null, intent: 'compact', reply: report.text };
   }
 
+  // repository / VCS status (git or jj): reply from detection instead of
+  // blindly running `git` in a jj-managed checkout.
+  if (/^(?:repo(?:sitory)?|vcs|version control|git|jj)(?:\s+(?:status|info|state))?$/i.test(first)
+    || /^(?:what|which)\s+(?:repo(?:sitory)?|vcs|version control)\b/i.test(first)
+    || /^(?:仓库|版本控制|git|jj)(?:状态|信息)?$/u.test(first)) {
+    const vcs = detectVcs(opts.root ? String(opts.root) : process.cwd());
+    let reply = describeVcs(vcs);
+    if (/^git\b/i.test(first) && vcs.kind === 'jj') {
+      reply += ' This workspace is managed by jj; use `jj status` for full details.';
+    } else if (/^jj\b/i.test(first) && vcs.kind === 'git') {
+      reply += ' This workspace is managed by git; use `git status` for full details.';
+    }
+    return { ops: [], directTool: null, intent: 'vcs', reply };
+  }
+
   // "context" / "how much context" / "token budget"
   if (/^(?:context|status|budget|tokens?)\b/i.test(first)) {
     const contextOpts = { ...opts, contextAccuracy: 'estimated' as const };
     const info = contextOf(Number(opts.inTokens) || 0, contextOpts, String(opts.modelId || 'symbolic-edit'));
+    const vcs = detectVcs(opts.root ? String(opts.root) : process.cwd());
     return {
       ops: [],
       directTool: null,
       intent: 'context',
-      reply: `${describeContext(info)}\n${describeBudget(info)}`,
+      reply: `${describeContext(info)}\n${describeBudget(info)}\n${describeVcs(vcs)}`,
     };
   }
 
@@ -540,10 +547,57 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   const replaced = parseReplace(text, opts.root || process.cwd());
   if (replaced) return replaced;
 
+  // fetch URL / web search — emitted as the harness's own webfetch/websearch
+  // tool when it provides one.
+  m = /^(?:please\s+)?(?:fetch|open|get|download)\s+(?:the\s+)?(?:url\s+)?(https?:\/\/\S+?)(?:\s+as\s+(markdown|text|html))?[.!?]?$/i.exec(first);
+  if (m) {
+    return {
+      ops: [],
+      directTool: { kind: 'webfetch', values: { url: m[1], ...(m[2] ? { format: m[2] } : {}) } },
+      reply: null,
+      intent: 'webfetch',
+    };
+  }
+  m = /^(?:please\s+)?(?:web\s*search|search\s+(?:the\s+)?web|google)\s+(?:for\s+)?(.+)$/i.exec(first);
+  if (m) {
+    return { ops: [], directTool: { kind: 'websearch', values: { query: unquote(m[1]) } }, reply: null, intent: 'websearch' };
+  }
+
+  // todo / plan: a harness todowrite call for multi-step tracking.
+  m = /^(?:please\s+)?(?:todo|todos|plan|tasks?)\s*[:\-]?\s*([\s\S]+)$/i.exec(first);
+  if (m) {
+    const items = m[1]
+      .split(/\r?\n|[;,]\s*/)
+      .map((s) => s.replace(/^\s*(?:[-*]|\d+[.)])\s*/, '').trim())
+      .filter(Boolean);
+    if (items.length) {
+      return {
+        ops: [],
+        directTool: {
+          kind: 'todo',
+          values: { todos: items.map((content) => ({ content, status: 'pending', priority: 'medium' })) },
+        },
+        reply: null,
+        intent: 'todo',
+      };
+    }
+  }
+
   // read / show / open <path>
   m = /^(?:please\s+)?(?:read|show|open|cat|display|view)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\b/i.exec(first);
   if (m) {
     return { ops: [], directTool: { kind: 'read', values: { path: m[2] } }, reply: null, intent: 'read-file' };
+  }
+
+  // directory listing (ls / list directory) vs glob pattern (list <glob>)
+  m = /^(?:please\s+)?(?:ls|list\s+dir(?:ectory)?|list\s+directory)\b(?:\s+([`"']?)([^\s`"']+)\1)?\s*$/i.exec(first);
+  if (m) {
+    return {
+      ops: [],
+      directTool: { kind: 'list', values: { path: m[2] || '.' } },
+      reply: null,
+      intent: 'list',
+    };
   }
 
   // list / glob / grep (before bare commands, so "grep for X" is not a shell cmd)

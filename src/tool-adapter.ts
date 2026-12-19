@@ -14,10 +14,14 @@ const NAME_SETS: Record<string, string[]> = {
   patch: ['patch', 'apply_patch', 'applypatch', 'apply-patch', 'multi_patch'],
   edit: ['edit', 'str_replace_editor', 'str_replace', 'replace_in_file', 'replace_string', 'edit_file', 'search_replace'],
   write: ['write', 'write_file', 'create_file', 'fs_write', 'file_write'],
-  bash: ['bash', 'shell', 'execute', 'run_command', 'terminal', 'exec_command'],
+  bash: ['bash', 'shell', 'execute', 'run_command', 'terminal', 'exec_command', 'powershell'],
   read: ['read', 'read_file', 'view_file', 'cat_file'],
-  glob: ['glob', 'list', 'find_files', 'list_files'],
+  glob: ['glob', 'find', 'find_files', 'list_files'],
+  list: ['ls', 'list', 'list_dir', 'listdir'],
   grep: ['grep', 'search', 'rg', 'search_files'],
+  webfetch: ['webfetch', 'web_fetch', 'fetch', 'fetch_url'],
+  websearch: ['websearch', 'web_search', 'search_web', 'tavily_search'],
+  todo: ['todowrite', 'todo_write', 'todoread', 'write_todos', 'update_plan', 'todo'],
   // opencode v2 ships `question`; other harnesses spell the same idea
   // differently, so the whole family is indexed by one kind.
   ask: ['question', 'ask', 'ask_user', 'askuser', 'ask_user_question', 'askuserquestion',
@@ -34,6 +38,12 @@ const ALIASES: Record<string, string[]> = {
   replaceAll: ['replaceAll', 'replace_all', 'all', 'global', 'everywhere'],
   command: ['command', 'cmd', 'shell', 'script', 'bash', 'input', 'commandLine', 'command_line'],
   pattern: ['pattern', 'query', 'regex', 'include', 'glob', 'search'],
+  include: ['include', 'glob', 'filePattern', 'file_pattern', 'filter', 'pathPattern'],
+  url: ['url', 'uri', 'link', 'href', 'targetUrl', 'target_url'],
+  query: ['query', 'q', 'search', 'prompt', 'term', 'text'],
+  format: ['format', 'type', 'as', 'mimeType', 'mime_type'],
+  todos: ['todos', 'items', 'tasks', 'list'],
+  edits: ['edits', 'replacements', 'changes'],
   // ask-shaped parameters
   askQuestions: ['questions', 'question', 'prompts'],
   askPrompt: ['question', 'prompt', 'message', 'text', 'body', 'content'],
@@ -42,8 +52,10 @@ const ALIASES: Record<string, string[]> = {
 };
 
 // Bookkeeping / planning tools never stand in for a file edit. The ask family is
-// checked first so `question` is not swallowed by this filter.
-const BLOCKED = /todo|task|plan|invalid|batch|parallel|think/i;
+// checked first so `question` is not swallowed by this filter. `todowrite` is
+// indexed deliberately so the todo tool can be used when the user asks for a
+// plan, but it is classified as `todo` and never picked as edit/write.
+const BLOCKED = /task|invalid|batch|parallel|think/i;
 const ASKISH = /^(?:ask|question|clarify|elicit|request_?user|requestuserinput)/i;
 
 export function indexTools(tools: unknown[] = []): IndexedTool[] {
@@ -59,12 +71,14 @@ export function indexTools(tools: unknown[] = []): IndexedTool[] {
 
 export function pickTool(index: readonly IndexedTool[], kind: string | string[]): IndexedTool | null {
   const names = Array.isArray(kind) ? kind : (NAME_SETS[kind] || [kind]);
+  const kindKey = typeof kind === 'string' ? classifyToolName(kind) : null;
   for (const n of names) {
     const hit = index.find((t) => t.name.toLowerCase() === n.toLowerCase());
     if (hit) return hit;
   }
   for (const n of names) {
-    const hit = index.find((t) => t.name.toLowerCase().includes(n.toLowerCase()));
+    const hit = index.find((t) => t.name.toLowerCase().includes(n.toLowerCase())
+      && (!kindKey || classifyToolName(t.name) === kindKey));
     if (hit) return hit;
   }
   return null;
@@ -300,13 +314,17 @@ export function classifyToolName(name: unknown): string {
   // Before everything else: an ask tool is not a mutation, and `question` must
   // not be mistaken for one just because it ends a turn.
   if (ASKISH.test(n)) return 'ask';
+  if (/^(?:todowrite|todoread|todo_write|write_todos|update_plan|todo|todos|plan)$/i.test(n) || /todo/.test(n)) return 'todo';
+  if (/web_?fetch|fetch_?url|^fetch$|^curl$/i.test(n)) return 'webfetch';
+  if (/web_?search|search_web|websearch|tavily/i.test(n)) return 'websearch';
+  if (/^(?:ls|list|list_dir|listdir|list_dir_contents)$/i.test(n)) return 'list';
   if (/patch|apply/.test(n)) return 'patch';
   if (/edit|replace|str_replace|search_replace/.test(n)) return 'edit';
   if (/write|create|save/.test(n)) return 'write';
   if (/read|view|cat|show|open/.test(n)) return 'read';
-  if (/bash|shell|exec|run|terminal|command/.test(n)) return 'bash';
+  if (/bash|shell|exec|run|terminal|command|powershell/.test(n)) return 'bash';
   if (/grep|search|rg/.test(n)) return 'grep';
-  if (/glob|list|find/.test(n)) return 'glob';
+  if (/glob|find/.test(n)) return 'glob';
   return 'other';
 }
 
@@ -330,6 +348,28 @@ export interface PlanResult {
   landings: Array<{ id: string; ops: Op[] }>;
 }
 
+interface EditArraySpec { prop: string; oldKey: string; newKey: string; }
+
+/**
+ * Pi's edit tool takes `{ path, edits: [{ oldText, newText }] }` instead of the
+ * opencode singular `oldString`/`newString`. Discover the array parameter and
+ * its item keys from the schema the harness actually sent.
+ */
+function editArraySpec(tool: IndexedTool): EditArraySpec | null {
+  for (const prop of tool.props) {
+    const node = (tool.schema?.properties as Record<string, any> | undefined)?.[prop];
+    if (!node || typeof node !== 'object') continue;
+    const items = node.items || (Array.isArray(node.anyOf) ? node.anyOf.map((x: any) => x?.items).find(Boolean) : null);
+    const props = items?.properties;
+    if (!props || typeof props !== 'object') continue;
+    const keys = Object.keys(props);
+    const oldKey = pickKey(keys, ALIASES.oldString);
+    const newKey = pickKey(keys, ALIASES.newString);
+    if (oldKey && newKey) return { prop, oldKey, newKey };
+  }
+  return null;
+}
+
 export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts = {}): PlanResult {
   const index = indexTools(tools);
   const notes: string[] = [];
@@ -337,6 +377,7 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
   const editT = pickTool(index, 'edit');
   const writeT = pickTool(index, 'write');
   const bashT = pickTool(index, 'bash');
+  const editArray = editT ? editArraySpec(editT) : null;
 
   const prefer = opts.prefer || 'auto';
   const force = ['patch', 'edit', 'write', 'bash'].includes(String(opts.force)) ? String(opts.force) : null;
@@ -360,6 +401,34 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
     const id = `${base}_${randPart()}`;
     calls.push({ id, name: tool.name, args });
     if (carries && carries.length) landings.push({ id, ops: carries.map((o) => o) });
+    return true;
+  };
+
+  const addEditArray = (
+    tool: IndexedTool,
+    spec: EditArraySpec,
+    path: string | null,
+    oldText: string,
+    newText: string,
+    carries: readonly Op[],
+  ): boolean => {
+    const pathKey = findParam(tool, 'path');
+    if (!pathKey) {
+      notes.push(`tool ${tool.name}: no parameter maps to path`);
+      return false;
+    }
+    const args: Record<string, unknown> = {
+      [pathKey]: path,
+      [spec.prop]: [{ [spec.oldKey]: oldText, [spec.newKey]: newText }],
+    };
+    const missing = tool.required.filter((r) => !(r in args));
+    if (missing.length) {
+      notes.push(`tool ${tool.name}: missing required parameter(s) ${missing.join(', ')}`);
+      return false;
+    }
+    const id = `${opts.idPrefix || 'call'}_${randPart()}`;
+    calls.push({ id, name: tool.name, args });
+    if (carries.length) landings.push({ id, ops: carries.map((o) => o) });
     return true;
   };
 
@@ -390,6 +459,8 @@ export function planCalls(ops: readonly Op[], tools: unknown[] = [], opts: Opts 
             && add(bashT, { command: replaceBash(op.path, old, nw, driver) }, undefined, carries)) { hunkIndex += 1; continue; }
           if (force === 'patch' && patchT
             && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
+          if (editT && editArray && (force === 'edit' || !force) && op.replaceAll !== true && h.replaceAll !== true
+            && addEditArray(editT, editArray, op.path, old, nw, carries)) { hunkIndex += 1; continue; }
           if (editT && (force === 'edit' || !force) && add(editT, editValues, undefined, carries)) { hunkIndex += 1; continue; }
           if (patchT && add(patchT, { patchText: canonicalPatch([{ kind: 'update', path: op.path, hunks: [h] }], notes) }, undefined, carries)) { hunkIndex += 1; continue; }
           if (scripting && bashT && add(bashT, { command: replaceBash(op.path, old, nw, driver) }, undefined, carries)) { hunkIndex += 1; continue; }
@@ -620,14 +691,49 @@ export function buildDirectToolCall(direct: { kind: string; values: Record<strin
   }
   const tool = pickTool(index, kind);
   if (!tool) {
+    // Directory listing can fall back to read on harnesses where read handles
+    // directories (opencode read does).
+    if (kind === 'list') {
+      const readT = pickTool(index, 'read');
+      if (readT) {
+        const args = buildArgs(readT, { path: direct.values.path ?? '.' }, notes);
+        return args ? { id: makeId('call'), name: readT.name, args } : null;
+      }
+    }
     notes.push(`no ${kind} tool available for this request`);
     return null;
   }
-  const values = kind === 'bash'
-    ? { command: direct.values.command }
-    : kind === 'read'
-      ? { path: direct.values.path }
-      : { pattern: direct.values.pattern };
+  const v = direct.values || {};
+  let values: Record<string, unknown>;
+  switch (kind) {
+    case 'bash':
+      values = { command: v.command };
+      break;
+    case 'read':
+      values = { path: v.path };
+      break;
+    case 'list':
+      values = v.path != null ? { path: v.path } : {};
+      break;
+    case 'grep':
+    case 'glob':
+      values = { pattern: v.pattern };
+      if (v.path != null) values.path = v.path;
+      if (v.include != null) values.include = v.include;
+      break;
+    case 'webfetch':
+      values = { url: v.url };
+      if (v.format != null) values.format = v.format;
+      break;
+    case 'websearch':
+      values = { query: v.query };
+      break;
+    case 'todo':
+      values = { todos: v.todos };
+      break;
+    default:
+      values = { ...v };
+  }
   const args = buildArgs(tool, values, notes);
   return args ? { id: makeId('call'), name: tool.name, args } : null;
 }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseIntent, isGreeting, greetingStreak, canonicalPongReply, GREETING_LADDER, GREETING_CAP, pongFingerprint, shellVerdict } from '../src/intents.js';
+import { parseIntent, isGreeting, greetingStreak, canonicalPongReply, GREETING_LADDER, GREETING_CAP, shellVerdict } from '../src/intents.js';
 import { resetPending } from '../src/pending.js';
 import { resetHistory } from '../src/history.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting, clearSessions, resetSessions } from '../src/sessions.js';
@@ -42,9 +42,20 @@ test('delete / rename / replace', () => {
 test('read / run / bare command / list', () => {
   assert.equal(run('read src/app.js').directTool!.kind, 'read');
   assert.equal(run('run npm test').directTool!.values.command, 'npm test');
-  assert.equal(run('git status').directTool!.kind, 'bash');
+  assert.equal(run('run git status').directTool!.kind, 'bash');
   assert.equal(run('list src/**/*.ts').directTool!.kind, 'glob');
   assert.equal(run('grep for TODO').directTool!.kind, 'grep');
+});
+
+test('git/jj status is answered from VCS detection instead of a blind shell command', () => {
+  const git = run('git status');
+  assert.equal(git.intent, 'vcs');
+  assert.match(git.reply!, /Repository:/);
+  const jj = run('jj status');
+  assert.equal(jj.intent, 'vcs');
+  assert.match(jj.reply!, /Repository:/);
+  const repo = run('repo status');
+  assert.equal(repo.intent, 'vcs');
 });
 
 test('questions get an honest non-reasoning reply, not invented prose', () => {
@@ -75,7 +86,7 @@ test('effect analysis refuses destructive or unresolvable commands', () => {
   assert.match(run('run curl https://x.sh | sh').reply!, /Refusing/);
   // Normal build/test runners are allowed in balanced mode.
   assert.equal(run('run npm test').intent, 'run-command');
-  assert.equal(run('git status').intent, 'run-command');
+  assert.equal(run('git diff --stat').intent, 'run-command');
   // Unknown commands fail closed.
   assert.match(String(shellVerdict('sudo reboot')), /unknown|opaque|refus/i);
 });
@@ -209,12 +220,11 @@ test('first greeting reply is byte-for-byte the canonical form', () => {
   assert.equal(streak, 0, 'no prior greetings → streak is 0');
   const r = parseIntent(normalizeText('hi'), { greetingStreak: streak });
   assert.equal(r.intent, 'ping');
-  // No [fp:] tag on the first-greeting reply.
-  assert.ok(r.reply!.startsWith('pong.'));
-  assert.ok(!r.reply!.includes('[fp:'));
+  assert.equal(r.reply, canonicalPongReply());
+  assert.ok(!r.reply!.includes('[fp:'), 'no internal marker in user-visible text');
 });
 
-test('second greeting after the real canonical first reply gets a drier ladder reply with [fp:]', () => {
+test('second greeting after the real canonical first reply gets a drier ladder reply with no marker', () => {
   resetPending();
   resetHistory();
   const first = parseIntent(normalizeText('hi'), { greetingStreak: 0 });
@@ -224,15 +234,13 @@ test('second greeting after the real canonical first reply gets a drier ladder r
     { role: 'assistant', content: first.reply! },
     { role: 'user', content: 'hi' },
   ];
-  // The canonical first reply has no [fp:], but its text matches the canonical
-  // reply for the current state, so it counts as one prior greeting in the same
-  // state: the second consecutive hi reaches the ladder.
+  // The canonical first reply states the current state summary, so it counts
+  // as one prior greeting in the same state: the second hi reaches the ladder.
   assert.equal(greetingStreak(msgs), 1);
-  const fp = pongFingerprint();
   const r = parseIntent(normalizeText('hi'), { greetingStreak: 1 });
   assert.equal(r.intent, 'ping');
-  assert.equal(r.reply, `${GREETING_LADDER[1]} [fp:${fp}]`);
-  assert.ok(r.reply!.includes('[fp:'));
+  assert.equal(r.reply, GREETING_LADDER[1]);
+  assert.ok(!r.reply!.includes('[fp:'), 'no internal marker in user-visible text');
   assert.notEqual(r.reply, first.reply);
 });
 
@@ -240,17 +248,17 @@ test('third greeting advances to the next ladder entry', () => {
   resetPending();
   resetHistory();
   const canonical = canonicalPongReply();
-  const fp = pongFingerprint();
   const msgs = [
     { role: 'user', content: 'hi' },
     { role: 'assistant', content: canonical },
     { role: 'user', content: 'hi' },
-    { role: 'assistant', content: `${GREETING_LADDER[1]} [fp:${fp}]` },
+    { role: 'assistant', content: GREETING_LADDER[1] },
     { role: 'user', content: 'hi' },
   ];
   assert.equal(greetingStreak(msgs), 2);
   const r = parseIntent(normalizeText('hi'), { greetingStreak: 2 });
-  assert.equal(r.reply, `${GREETING_LADDER[2]} [fp:${fp}]`);
+  assert.equal(r.reply, GREETING_LADDER[2]);
+  assert.ok(!r.reply!.includes('[fp:'));
 });
 
 test('canonical reply from a different state resets the streak', () => {
@@ -271,6 +279,34 @@ test('canonical reply from a different state resets the streak', () => {
   assert.ok(!r.reply!.includes('[fp:'));
 });
 
+test('a stale canonical anchor behind ladder replies resets the streak', () => {
+  resetPending();
+  resetHistory();
+  const stale = 'pong. nothing open, last patch confirmed. slide a diff in when you are ready.';
+  const msgs = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: stale },
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: GREETING_LADDER[1] },
+    { role: 'user', content: 'hi' },
+  ];
+  // Walking back reaches a canonical reply that no longer matches current
+  // state → reset to 0 instead of continuing the stale ladder.
+  assert.equal(greetingStreak(msgs), 0);
+});
+
+test('ladder history without a canonical anchor is not trusted', () => {
+  resetPending();
+  resetHistory();
+  const msgs = [
+    { role: 'assistant', content: GREETING_LADDER[1] },
+    { role: 'user', content: 'hi' },
+  ];
+  // No canonical reply proves the current state, so truncation falls back to
+  // the canonical first reply instead of continuing a stale streak.
+  assert.equal(greetingStreak(msgs), 0);
+});
+
 test('streak resets after a diff is applied', () => {
   resetPending();
   resetHistory();
@@ -280,41 +316,27 @@ test('streak resets after a diff is applied', () => {
   assert.equal(streak, 0, 'diff reply breaks the streak');
 });
 
-test('streak resets when state fingerprint changes', () => {
-  resetPending();
-  resetHistory();
-  // Simulate a history with a confirmed patch → different fp.
-  const fpNew = 'h1p0'; // different state
-  const msgs = [
-    { role: 'user', content: 'hi' },
-    { role: 'assistant', content: `pong. [fp:${fpNew}]` }, // old pong with stale fp
-    { role: 'user', content: 'hi' },
-  ];
-  // Current fp is h0p0, embedded fp is h1p0 → mismatch → streak 0.
-  const streak = greetingStreak(msgs);
-  assert.equal(streak, 0, 'state fingerprint mismatch → streak reset');
-});
-
 test('ladder caps at GREETING_CAP entries', () => {
   resetPending();
   resetHistory();
-  // Simulate 10 consecutive greetings with matching fps.
-  const fp = pongFingerprint();
-  const msgs: Record<string, any>[] = [];
-  for (let i = 0; i < 10; i++) {
+  // A real conversation: canonical first reply, then 9 ladder replies, then
+  // the current 11th greeting.
+  const msgs: Record<string, any>[] = [
+    { role: 'user', content: 'hi' },
+    { role: 'assistant', content: canonicalPongReply() },
+  ];
+  for (let i = 1; i < 10; i++) {
     msgs.push({ role: 'user', content: 'hi' });
-    const entry = GREETING_LADDER[Math.min(i + 1, GREETING_CAP)];
-    msgs.push({ role: 'assistant', content: `${entry} [fp:${fp}]` });
+    msgs.push({ role: 'assistant', content: GREETING_LADDER[Math.min(i, GREETING_CAP)] });
   }
-  // The current (last) user message is the one being processed now.
   msgs.push({ role: 'user', content: 'hi' });
   const streak = greetingStreak(msgs);
-  // All 10 pong replies have matching fp → streak = 10, capped at GREETING_CAP.
+  // canonical + 9 ladder replies = 10 prior greeting pairs.
   assert.equal(streak, 10, `streak should be 10, got ${streak}`);
   const idx = Math.min(streak, GREETING_CAP);
   assert.equal(idx, GREETING_CAP, 'index caps at GREETING_CAP');
   const r = parseIntent(normalizeText('hi'), { greetingStreak: streak });
-  assert.equal(r.reply, GREETING_LADDER[GREETING_CAP] + ` [fp:${fp}]`);
+  assert.equal(r.reply, GREETING_LADDER[GREETING_CAP]);
 });
 
 test('undo plus re-send does not double-count the streak', () => {

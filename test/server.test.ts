@@ -56,6 +56,18 @@ async function get(path: string): Promise<any> {
   return (await fetch(base + path)).json();
 }
 
+test('POST /semantic returns a semantic frame and dialogue state', async () => {
+  const body = await (await post('/semantic', {
+    text: 'replace all "foo" with "bar"',
+    session_id: 'http-semantic',
+  })).json();
+  assert.equal(body.frame.version, 1);
+  assert.equal(body.frame.intent, 'replace-text');
+  assert.ok(body.frame.constraints.some((c: any) => c.kind === 'replaceAll'));
+  assert.equal(body.dialogue.session, 'http-semantic');
+  assert.equal(typeof body.dialogue.turn, 'number');
+});
+
 test('GET /health and /v1/models', async () => {
   const health = await get('/health');
   assert.equal(health.ok, true);
@@ -465,15 +477,15 @@ test('sequential greetings over HTTP with growing history climb the ladder', asy
     replies.push(content);
     messages.push({ role: 'assistant', content });
   }
-  // First greeting stays byte-for-byte canonical and carries no fingerprint.
+  // First greeting stays byte-for-byte canonical and carries no marker.
   assert.equal(replies[0], canonicalPongReply());
   assert.equal(replies[0], 'pong. nothing open, no patches in history. slide a diff in when you are ready.');
-  assert.ok(!replies[0]!.includes('[fp:'));
-  // Second greeting ladders, third and fourth advance, each tagged with the
-  // state fingerprint so the next turn can verify the state did not move.
-  assert.equal(replies[1], `${GREETING_LADDER[1]} [fp:h0p0]`);
-  assert.equal(replies[2], `${GREETING_LADDER[2]} [fp:h0p0]`);
-  assert.equal(replies[3], `${GREETING_LADDER[3]} [fp:h0p0]`);
+  // Second greeting ladders, third and fourth advance; all replies are plain
+  // user-visible text with no internal state marker.
+  assert.equal(replies[1], GREETING_LADDER[1]);
+  assert.equal(replies[2], GREETING_LADDER[2]);
+  assert.equal(replies[3], GREETING_LADDER[3]);
+  for (const reply of replies) assert.ok(!reply.includes('[fp:'), `marker leaked: ${reply}`);
   assert.equal(messages.length, 8);
 });
 

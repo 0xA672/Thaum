@@ -243,6 +243,7 @@ works from Claude Desktop, opencode, or any other MCP client.
 | `POST` | `/v1/responses` (also `/responses`) | OpenAI Responses API dialect |
 | `POST` | `/v1/messages` (also `/messages`) | Anthropic Messages dialect |
 | `POST` | `/parse` (also `/v1/parse`) | debug: `{text, tools?, explain?}` → normalized text, ops, planned calls, warnings, decisions |
+| `POST` | `/semantic` (also `/v1/semantic`) | debug: `{text, session_id?}` → unified `SemanticFrame` plus the session's folded dialogue state |
 | `POST` | `/reverse` (also `/v1/reverse`) | compute the reverse patch for `{text}` or `{ops}` |
 | `POST` | `/review` (also `/v1/review`) | deterministic lint of `{text}` or `{ops}` |
 | `POST` | `/undo` (also `/v1/undo`) | reverse of the last confirmed patch |
@@ -505,20 +506,56 @@ counts towards `Applied N change(s)`.
 | `change all "old" to "new" in src/parser/` | directory-scoped `replace all` |
 | `replace "old" -> "new" everywhere` | repo-scoped `replace` |
 | `read src/app.js` | `read` |
-| `run npm test` / `git status` | `bash` |
+| `read it` / `read that file` / `读刚才那个` | resolves the last target from the dialogue state, then `read` |
+| `run npm test` | `bash` |
+| `git status` / `jj status` / `repo status` | VCS-aware reply for the detected Git or jj repository (never runs `git` blindly in a jj checkout) |
 | `list src/**/*.ts` / `grep for TODO` | `glob` / `grep` |
+| `ls src` / `list directory src` | `ls` (or `read` when the harness has no ls tool) |
+| `fetch https://example.com as markdown` | `webfetch` when exposed by the harness |
+| `web search for symbolic diff` | `websearch` when exposed by the harness |
+| `todo write tests; update docs` | `todowrite` with a pending todo list |
+| `delete file src/x.js` / `rename src/a.js to src/b.js` | asks for confirmation through `question` when available, then delete/move |
 | `ping`, `help` | short text reply |
 | `undo` | inverse of the last confirmed patch (persisted when `historyFile` is set); a patch that only partly landed is undone only where it landed |
 | `undo the last 3 edits` / `undo 3` | inverse of the last N confirmed patches, newest first (N ≤ 10) |
 | `revert src/app.js` | inverse of the most recent confirmed patch that touched that path |
 | `memory` / `what do you remember` | what this conversation's memory holds |
 | `compact memory` | prune expired one-off notes and superseded entries, and report what went |
-| `context` / `status` | this conversation's token budget: used, limit, percent, remaining |
+| `context` / `status` | this conversation's token budget plus the detected repository state (Git/jj branch, dirty count) |
 | `explain this code`, `why …?` | honest "I'm not a reasoning model" text |
 | `read /tmp/p.diff and apply the patch from the output` | waits for the tool result, then applies the diff it contains |
 | `apply` / `go ahead` with the diff in an earlier turn | finds it (user message or assistant fenced block) and applies it |
 
 Anything ambiguous gets a compact clarification — never invented code.
+
+### Semantic IR, dialogue state and repository awareness
+
+Every turn is also mapped into a typed `SemanticFrame` (`src/semantic.ts`):
+`intent`, `entities` (paths, scopes, commands, URLs, patterns, text),
+`constraints` (replace-all, scope, exclusions such as "do not touch tests"),
+`references` (demonstratives, "刚才那个", ordinals), `discourse`, and
+`confidence` evidence marked `explicit`, `derived` or `hypothesis`. The frame
+travels in `decision.meta.semantic` and can be inspected with `POST /semantic`.
+
+Dialogue state (`src/dialogue.ts`) is event-sourced: each turn appends an
+immutable event to a bounded per-session log, and the state is a pure fold over
+that log — no mutable counter to desync. Simple anaphoric commands (`read it`,
+`read that file`, `读刚才那个`, `replace ... in it`) resolve against the last
+target in that state; ambiguous references stay unresolved instead of guessing.
+The state also tracks the last intent, outcome, touched targets and the open
+question's options.
+
+Repository awareness (`src/vcs.ts`) detects Git or jj from `.git`/`.jj` markers
+(preferring jj in a colocated checkout), reads the current branch/bookmark and
+reports changed-file counts from the available CLI, with filesystem fallbacks.
+`git status`, `jj status`, `repo status` and `context` reply with that state
+instead of assuming Git.
+
+Harness tools are used when the request exposes them: opencode's `question`
+ambiguity/confirmation flow, `webfetch`, `websearch`, `todowrite`, `glob`/`find`,
+`ls`/`list`, `read` directory fallback, Pi's `edit` array schema
+(`{path, edits:[{oldText,newText}]}`), background `bash`/`powershell`, and
+destructive delete/move confirmation via `question`.
 
 ---
 
@@ -1173,7 +1210,13 @@ input/output ratio, not to bill anything.
 
 ## Limitations
 
-- No semantic understanding, no code generation, no conflict resolution.
+- Semantic understanding is a deterministic structured layer (`SemanticFrame`,
+  references, constraints, evidence), not a learned parser or AMR graph; it does
+  not generate code or resolve merge conflicts. Hypothesised intents such as
+  `reuse-previous-edit` are labelled as such and do not silently edit files.
+- Dialogue state is in-memory and bounded per session; it is not a durable
+  cross-restart conversation store. VCS status uses the `git`/`jj` CLIs when
+  runnable and degrades to filesystem facts (marker, branch from HEAD) otherwise.
 - Binary diffs are rejected with a warning.
 - All paths must be relative to the harness working directory unless
   `SYMBOLIC_ROOT` lets an absolute path be contained.
@@ -1242,6 +1285,9 @@ src/
   unify.ts         token lexer + token-level unification matcher
   lang-profile.ts  per-language lexical facts + syntax scanner
   intents.ts       simple NL commands
+  semantic.ts      unified SemanticFrame parser, constraints and coreference
+  dialogue.ts      event-sourced typed dialogue state (bounded per session)
+  vcs.ts           Git/jj detection and repository-aware status summaries
   resolve.ts       locate a pathless hunk by content; ask which file/occurrence
   pending.ts       the question we asked, keyed by ask-call id, with a TTL
   variant.ts       effort dial (low/medium/high): resolution + capability gates

@@ -25,6 +25,9 @@ import {
 import { analyzeFailures, type FailureInsight } from './feedback.js';
 import { buildCertificates, certificateDigest } from './certificate.js';
 import { CallIdPrefix, callIdKind, turnPhaseOf } from './turn-phase.js';
+import type { Question } from './types.js';
+import { buildSemanticFrame, resolveCoreferenceText, type SemanticFrame } from './semantic.js';
+import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './dialogue.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -718,7 +721,7 @@ function handleAskAnswer({
  * @param {object} body OpenAI chat-completions request
  * @param {object} opts runtime config
  */
-export function decide(body: WireMessage, opts: Opts = {}): Decision {
+function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const messages: WireMessage[] = Array.isArray(body.messages) ? body.messages : [];
   const tools = Array.isArray(body.tools) ? body.tools : [];
   const model = String(body.model || opts.modelId || 'symbolic-edit');
@@ -1298,6 +1301,50 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   meta.ops = ops.length;
   meta.receipts = receiptsOf(ops);
   attachCertificates(meta, ops);
+
+  // Destructive file operations (delete / move) ask for confirmation through
+  // the harness's own question tool when one is present. Answering applies the
+  // original ops unchanged; cancelling leaves the workspace untouched.
+  if (!askOps && hasAskTool) {
+    const destructiveIndexes = ops
+      .map((op, index) => (op.kind === 'delete' || op.kind === 'move' ? index : -1))
+      .filter((index) => index >= 0);
+    if (destructiveIndexes.length) {
+      const listed = destructiveIndexes.map((index) => {
+        const op = ops[index]!;
+        if (op.kind === 'delete') return `delete ${op.path}`;
+        if (op.kind === 'move') return `move ${op.from} -> ${op.to}`;
+        return '';
+      });
+      const confirmQuestion: Question = {
+        kind: 'confirm',
+        header: 'Confirm change',
+        question: `Apply ${listed.length} destructive file operation(s): ${listed.join(', ')}?`,
+        options: [
+          { label: 'Apply', description: 'apply the delete/move', value: { apply: true } },
+          { label: 'Cancel', description: 'leave files unchanged', value: { apply: false } },
+        ],
+        multiple: false,
+        opIndexes: destructiveIndexes,
+      };
+      const confirmCalls = buildAskCalls([confirmQuestion], tools, warnings);
+      if (confirmCalls.length) {
+        const confirmId = confirmCalls[0]!.id;
+        rememberPending({ id: confirmId, ops, questions: [confirmQuestion], payload: norm.text });
+        return toolsResult(confirmCalls, {
+          ...meta,
+          ops: 0,
+          questions: [{
+            header: confirmQuestion.header,
+            question: confirmQuestion.question,
+            options: confirmQuestion.options.map((o) => o.label),
+          }],
+          format: 'confirm',
+          strategy: 'confirm',
+        }, inTokens);
+      }
+    }
+  }
   if (ops.length) rememberApplied(norm.text, ops);
 
   // Optional two-turn preflight: some opencode builds require a read first.
@@ -1358,4 +1405,120 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   // arrives later, keyed by the call's id, and that is what joins the two.
   recordLandings(norm.text, plan.landings);
   return toolsResult(calls, { ...meta, strategy: plan.strategy }, inTokens);
+}
+
+function decisionTargets(result: Decision): string[] {
+  const found: string[] = [];
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const path = value.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (path && !found.includes(path)) found.push(path);
+  };
+  for (const call of result.toolCalls || []) {
+    const args = (call.args || {}) as Record<string, unknown>;
+    add(args.path ?? args.filePath ?? args.file_path ?? args.file);
+  }
+  for (const receipt of (result.meta.receipts as any[]) || []) add(receipt?.path);
+  return found;
+}
+
+function decisionOutcome(result: Decision): DialogueOutcome {
+  const format = String(result.meta.format || '');
+  if (format === 'ask-clarify') return 'ask';
+  if (format === 'ask' || format === 'ask-text' || format === 'repair-ask') return 'ask';
+  if (format === 'blocked' || format === 'truncated-read' || format === 'unresolved' || format === 'repair-stale') return 'blocked';
+  if (format === 'ask-empty' || format === 'ask-expired' || format === 'repair-failed' || format === 'verify-failed') return 'error';
+  if (format === 'unknown' && result.mode === 'text') return 'unknown';
+  return 'ok';
+}
+
+function minimalFrame(text: string, intent: string, context: SemanticFrame['discourse'], detail: string): SemanticFrame {
+  return {
+    version: 1,
+    text,
+    intent,
+    entities: [],
+    constraints: [],
+    references: [],
+    discourse: { ...context },
+    confidence: [{ source: 'decision', kind: 'explicit', detail }],
+  };
+}
+
+/**
+ * The exported turn decision: resolves simple anaphoric references against the
+ * dialogue state, runs the deterministic core, attaches the unified
+ * SemanticFrame to the result meta, and appends an immutable event to the
+ * session's dialogue log.
+ *
+ * The dialogue log is event-sourced: the state is always a fold over events,
+ * never a mutable counter, so replaying or truncating history is deterministic.
+ */
+export function decide(body: WireMessage, opts: Opts = {}): Decision {
+  const session = opts.sessionId || 'default';
+  const messages: WireMessage[] = Array.isArray(body.messages) ? body.messages : [];
+  let lastUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
+  }
+  const originalText = lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '';
+  const context = discourseContext(session);
+  let coreBody = body;
+  let resolvedText = originalText;
+  const diffLike = !!originalText.trim() && isDiffLike(normalizeText(originalText));
+  if (originalText.trim() && !diffLike) {
+    const coref = resolveCoreferenceText(originalText, context);
+    if (coref.text !== originalText) {
+      resolvedText = coref.text;
+      coreBody = {
+        ...body,
+        messages: messages.map((m, i) => (i === lastUserIdx ? { ...m, content: coref.text } : m)),
+      };
+    }
+  }
+
+  const result = decideCore(coreBody, opts);
+
+  let frame: SemanticFrame | null = null;
+  if (originalText.trim() && !diffLike) {
+    try {
+      const parsed = parseIntent(normalizeText(resolvedText), { ...opts, greetingStreak: 0 });
+      frame = buildSemanticFrame(originalText, parsed, opts, context);
+    } catch {
+      frame = null;
+    }
+  }
+  if (frame) result.meta.semantic = frame;
+
+  if (originalText.trim()) {
+    const eventFrame = frame || minimalFrame(
+      originalText,
+      String(result.meta.intent || 'unknown'),
+      context,
+      String(result.meta.format || 'unknown'),
+    );
+    const questions = Array.isArray(result.meta.questions)
+      ? result.meta.questions as Array<{ header?: string; options?: unknown[] }>
+      : [];
+    const question = questions.length
+      ? {
+        headers: questions.map((q) => String(q.header || '')),
+        options: questions.flatMap((q) => (Array.isArray(q.options) ? q.options.map((o) => String(o)) : [])),
+      }
+      : undefined;
+    appendDialogueEvent(session, {
+      input: originalText,
+      frame: eventFrame,
+      decision: {
+        mode: result.mode,
+        format: String(result.meta.format || 'unknown'),
+        intent: String(result.meta.intent || 'unknown'),
+        ops: Number(result.meta.ops) || 0,
+        targets: decisionTargets(result),
+        outcome: decisionOutcome(result),
+        ...(question ? { question } : {}),
+      },
+    });
+  }
+  return result;
 }

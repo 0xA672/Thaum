@@ -898,14 +898,27 @@ export function applySelections(
       // fire the very fan-out the user just cancelled).
       const opIndexes = q.opIndexes ?? (q.opIndex != null ? [q.opIndex] : []);
       for (const opIndex of opIndexes) claimed.add(opIndex);
+      const paths = q.options[0]?.value?.paths || [];
       const yes = picks.some((i) => q.options[i]?.value?.apply === true);
-      if (!yes) { warnings.push('replace all cancelled: nothing was written'); return; }
+      if (!yes) {
+        warnings.push(paths.length ? 'replace all cancelled: nothing was written' : 'change cancelled: nothing was written');
+        return;
+      }
+      // A confirm question for delete/move carries no replace-all path list:
+      // answered yes, the original ops are passed through unchanged.
+      if (!paths.length) {
+        for (const opIndex of opIndexes) {
+          const base = ops[opIndex];
+          if (base) out.push(base);
+        }
+        return;
+      }
       for (const opIndex of opIndexes) {
         const base = ops[opIndex];
         if (!base) continue;
         const h = hunksOf(base)[0];
         if (!h) continue;
-        for (const path of q.options[0]?.value?.paths || []) {
+        for (const path of paths) {
           out.push(resolvedOp({ ...base, replaceAll: true }, path, [{ ...h }], 'exact'));
         }
       }
