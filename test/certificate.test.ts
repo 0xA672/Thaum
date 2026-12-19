@@ -136,7 +136,7 @@ test('decide attaches verifiable certificates and the thinking block narrates th
 
   const thinking = buildThinking(turn, { variant: 'medium' });
   assert.ok(thinking);
-  assert.match(thinking, /Each planned edit carries a certificate \(1 replace\)/);
+  assert.match(thinking, /Each planned edit carries a certificate \(replace ×1\)/);
   assert.match(thinking, /plan digest is [0-9a-f]{12}/);
 });
 

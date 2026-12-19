@@ -220,10 +220,24 @@ test('greetingStreak counts opencode-shaped turns (hi + @N@ tail)', () => {
   const msgs: Record<string, any>[] = [
     { role: 'system', content: 'ctx' },
     { role: 'user', content: 'hi\n\n@1@' },
-    { role: 'assistant', content: canonicalPongReply() },
+    // opencode stamps assistant turns too, so the stored pong ends with @3@.
+    { role: 'assistant', content: `${canonicalPongReply()}\n\n@3@` },
     { role: 'user', content: 'hi\n\n@2@' },
   ];
   assert.equal(greetingStreak(msgs), 1);
+});
+
+test('greetingStreak recognises ladder replies with an opencode @N@ tail', () => {
+  resetPending();
+  resetHistory();
+  const msgs: Record<string, any>[] = [
+    { role: 'user', content: 'hi\n\n@1@' },
+    { role: 'assistant', content: `${canonicalPongReply()}\n\n@2@` },
+    { role: 'user', content: 'hi\n\n@3@' },
+    { role: 'assistant', content: `${GREETING_LADDER[1]}\n\n@4@` },
+    { role: 'user', content: 'hi\n\n@5@' },
+  ];
+  assert.equal(greetingStreak(msgs), 2);
 });
 
 test('parseIntent: strips the opencode @N@ tail from whole-message commands', () => {

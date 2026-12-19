@@ -421,16 +421,17 @@ export function buildSemanticFrame(
   _opts: Opts = {},
   context: DiscourseContext = {},
 ): SemanticFrame {
+  const cleanText = stripHarnessRef(text);
   const entities: EntityRef[] = [];
   const constraints: Constraint[] = [];
   collectOps(result.ops || [], entities, constraints);
   if (result.directTool) collectDirectTool(result.directTool, entities, constraints);
-  detectConstraints(text, constraints);
+  detectConstraints(cleanText, constraints);
 
-  const { text: resolvedText, references } = resolveCoreferenceText(text, context);
-  const rawReferences = detectReferences(text);
+  const { text: resolvedText, references } = resolveCoreferenceText(cleanText, context);
+  const rawReferences = detectReferences(cleanText);
   const resolvedRefs = references;
-  const proposed = result.intent === 'unknown' ? inferProposedIntent(text, resolvedRefs, constraints) : null;
+  const proposed = result.intent === 'unknown' ? inferProposedIntent(cleanText, resolvedRefs, constraints) : null;
 
   const confidence: Evidence[] = [
     ev('parseIntent', 'explicit', `intent ${result.intent}`),
@@ -439,14 +440,14 @@ export function buildSemanticFrame(
 
   return {
     version: 1,
-    text,
+    text: cleanText,
     intent: proposed || result.intent,
     entities,
     constraints,
     references: resolvedRefs.length ? resolvedRefs : rawReferences,
     discourse: { ...context },
     confidence,
-    ...(resolvedText !== text ? { resolvedText } : {}),
+    ...(resolvedText !== cleanText ? { resolvedText } : {}),
   };
 }
 

@@ -163,3 +163,32 @@ test('buildSemanticFrame works from an already-parsed intent result', () => {
   assert.equal(frame.intent, 'delete-file');
   assert.ok(frame.entities.some((e) => e.kind === 'path' && e.value === 'src/x.ts'));
 });
+
+test('buildSemanticFrame and decide strip the opencode @N@ tail', () => {
+  const intent = parseIntent(normalizeText('delete file src/x.ts\n\n@4@'));
+  const frame = buildSemanticFrame('delete file src/x.ts\n\n@4@', intent);
+  assert.equal(frame.text, 'delete file src/x.ts');
+  assert.equal(frame.intent, 'delete-file');
+  assert.ok(frame.entities.some((e) => e.kind === 'path' && e.value === 'src/x.ts'));
+
+  resetDialogue();
+  const TOOLS = [{
+    type: 'function',
+    function: {
+      name: 'read',
+      parameters: { type: 'object', properties: { path: {} }, required: ['path'] },
+    },
+  }];
+  const sessionId = 'respond-tail';
+  const result = decide({
+    model: 'symbolic-edit',
+    tools: TOOLS,
+    messages: [{ role: 'user', content: 'read src/a.ts\n\n@5@' }],
+  }, { sessionId });
+  assert.equal(result.mode, 'tools');
+  const decided = result.meta.semantic as any;
+  assert.equal(decided.text, 'read src/a.ts');
+  assert.equal(decided.intent, 'read-file');
+  assert.equal(dialogueState(sessionId).lastInput, 'read src/a.ts');
+  resetDialogue();
+});

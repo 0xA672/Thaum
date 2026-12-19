@@ -2,7 +2,7 @@
 // short terminal text reply. Keeps the agentic loop finite, and turns a failed
 // edit into a repair turn instead of a dead end.
 
-import { normalizeText, isDiffLike, firstFencedDiff } from './normalize.js';
+import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './normalize.js';
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent, isGreeting, greetingStreak } from './intents.js';
 import {
@@ -355,9 +355,9 @@ function findEarlierDiff(messages: readonly WireMessage[], lastUserIdx: number):
 
 function pickPayload(messages: readonly WireMessage[], hist: History): { payload: string; source: string } {
   const lastUserIdx = hist.lastUserIdx;
-  const lastUserText = lastUserIdx >= 0
+  const lastUserText = stripHarnessRef(lastUserIdx >= 0
     ? textOf(messages[lastUserIdx])
-    : (messages.length ? textOf(messages[messages.length - 1]) : '');
+    : (messages.length ? textOf(messages[messages.length - 1]) : ''));
 
   const toolAfterUser = messages.slice(lastUserIdx + 1).filter((m) => m?.role === 'tool');
   const trimmed = lastUserText.trim();
@@ -520,10 +520,11 @@ function preImageBases(opts: Opts): Map<string, string> | null {
 }
 
 function parseCached(payload: unknown, opts: Opts): { norm: NormalizeResult; parsed: ParseResult; cached: boolean } {
-  const key = `${configFingerprint(opts)}:${hashText(payload)}`;
+  const source = typeof payload === 'string' ? stripHarnessRef(payload) : payload;
+  const key = `${configFingerprint(opts)}:${hashText(source)}`;
   const hit = PARSE_CACHE.get(key);
   if (hit) return { ...hit, cached: true };
-  const norm = normalizeText(payload, opts);
+  const norm = normalizeText(source, opts);
   const parsed = parseAny(norm, opts);
   const value = { norm, parsed };
   PARSE_CACHE.set(key, value);
@@ -685,7 +686,7 @@ function handleAskAnswer({
       ),
     };
   }
-  const answer = String(askTurn.answerText || '').trim();
+  const answer = stripHarnessRef(String(askTurn.answerText || '')).trim();
   const chosen = selectFromAnswer(answer, record.questions);
   if (!chosen.size) {
     const dismissed = /dismiss|cancel|reject|unanswered|not answered/i.test(answer);
@@ -1461,7 +1462,7 @@ export function decide(body: WireMessage, opts: Opts = {}): Decision {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i]?.role === 'user') { lastUserIdx = i; break; }
   }
-  const originalText = lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '';
+  const originalText = stripHarnessRef(lastUserIdx >= 0 ? textOf(messages[lastUserIdx]) : '');
   const context = discourseContext(session);
   let coreBody = body;
   let resolvedText = originalText;

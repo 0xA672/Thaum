@@ -429,6 +429,26 @@ test('a dismissed question applies nothing', () => {
   assert.match(result.text, /nothing was applied/i);
 });
 
+test('an ask clarification echoes the answer without the opencode @N@ tail', () => {
+  resetPending();
+  const root = repo({
+    'src/a.js': 'const alpha = 1;\nconst shared = 2;\nconst omega = 3;\n',
+    'src/b.js': 'const alpha = 1;\nconst shared = 2;\nconst omega = 3;\n',
+  });
+  const runtime = opts(root);
+  const asked = askTurn([{ role: 'user', content: PATHLESS }], [OPENCODE_QUESTION, EDIT_TOOL], runtime);
+  const call = asked.toolCalls[0];
+  const result = askTurn([
+    { role: 'user', content: PATHLESS },
+    callMessage(call),
+    { role: 'user', content: 'no idea\n\n@9@' },
+  ], [OPENCODE_QUESTION, EDIT_TOOL], runtime);
+  assert.equal(result.mode, 'text');
+  assert.equal(result.meta.format, 'ask-clarify');
+  assert.match(result.text, /I could not read a choice out of "no idea"/);
+  assert.doesNotMatch(result.text, /@\d+@/);
+});
+
 test('an ask tool result never counts as a landed change', () => {
   resetPending();
   // Two identical files, so turn 1 really does ask rather than edit.

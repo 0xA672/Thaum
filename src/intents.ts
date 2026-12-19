@@ -113,7 +113,7 @@ export function greetingStreak(messages: readonly Record<string, any>[]): number
     if (!userMsg || !assistantMsg) break;
     if (userMsg.role !== 'user' || assistantMsg.role !== 'assistant') break;
     if (!isGreeting(textContent(userMsg))) break;
-    const pongText = textContent(assistantMsg).trim();
+    const pongText = stripHarnessRef(textContent(assistantMsg)).trim();
     if (!pongText.startsWith('pong.')) break;
     if (pongText === canonical) {
       // Canonical reply for the current state anchors the streak. Older pairs
