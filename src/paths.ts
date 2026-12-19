@@ -5,8 +5,8 @@
 // nearest package.json is the one rule that holds for a test in `test/`, a
 // compiled test in `dist/test/` and an installed CLI.
 
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let cached: string | null = null;
