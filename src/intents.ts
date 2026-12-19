@@ -10,7 +10,7 @@ import { reverseOps } from './reverse.js';
 import { pendingSize } from './pending.js';
 import { compact, describeMemory, memorySize } from './memory.js';
 import { detectVcs, describeVcs } from './vcs.js';
-import { calcExpression, evaluateArithmeticExpr } from './calc.js';
+import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -238,9 +238,9 @@ export const HELP = [
   '  run <cmd>',
   '',
   'Arithmetic (exact, deterministic — BigInt rationals, no floats)',
-  '  calc <expression>   or   just type the expression',
-  '  e.g.  calc 10 / 4   ·   2 + 3 * (4 - 1)   ·   1 / 3',
-  '  ints, decimals, + - * /, parentheses, unary +/-',
+  'calc <expression> or just type it, e.g. 2 + 3 * (4 - 1) · 1 / 3',
+  'ints, decimals, + - * /, parentheses, unary +/-',
+  'optional trailing ? / = / =? (＝／？ ok), 等于几 / 等于多少, or expr = value',
   '',
   'Undo, memory, context',
   '  undo                                          (the last applied patch)',
@@ -630,13 +630,23 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   // command branch above has had its turn, and only when the *entire* input is
   // a full expression (or `calc <expr>`). Anything that is not one — a date,
   // a command, a diff, prose, a lone number — is left to fall through below.
-  const calcExpr = calcExpression(text);
-  if (calcExpr !== null) {
-    const res = evaluateArithmeticExpr(calcExpr);
+  // But *arithmetic-looking* input that fails to parse (bad terminator, an
+  // equation we cannot decide, malformed body) is not prose: it gets an
+  // arithmetic-specific parse error, not the generic diff help.
+  const calcShape = calcExpression(text);
+  if (calcShape !== null) {
+    const res = evaluateArithmeticExpr(calcShape);
     if (res.ok) {
       return { ops: [], directTool: null, reply: res.text, intent: 'calc' };
     }
     return { ops: [], directTool: null, reply: res.text, intent: 'calc-error' };
+  }
+  if (looksLikeCalc(text)) {
+    return {
+      ops: [], directTool: null, intent: 'calc-error',
+      reply: `Arithmetic parse error: "${String(text).slice(0, 80)}" is not a supported expression ` +
+        '(`calc <expression>`, or just type an expression, with an optional trailing ? / = / =? terminator). Or say `help`.',
+    };
   }
 
   if (/^(?:what|why|how|explain|summarize|analyze|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {

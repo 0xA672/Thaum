@@ -30,7 +30,14 @@ test('calc: operator normalisation × ÷ −', () => {
   assert.equal(calc('5 − 2'), '5 - 2 = 3');
 });
 
-test('calc: trailing =? / 等于几 / 等于多少 are stripped', () => {
+test('calc: trailing = / =? / 等于几 / 等于多少 are stripped', () => {
+  assert.equal(calc('1+1='), '1 + 1 = 2');
+  assert.deepEqual(calcExpression('1+1='), {
+    expr: '1+1',
+    rhs: null,
+    terminator: '=',
+    equation: false,
+  });
   assert.equal(calc('1+1=?'), '1 + 1 = 2');
   assert.equal(calc('2+2=?'), '2 + 2 = 4');
   assert.equal(calc('3*3 等于几'), '3 * 3 = 9');
@@ -163,8 +170,6 @@ test('calc: command, diff and prose inputs do not trigger', () => {
   // A lone number with no operator does not trigger.
   assert.equal(calcExpression('42'), null);
   assert.equal(calcExpression('3.14'), null);
-  // A trailing "=" (no ?) is not a supported suffix.
-  assert.equal(calcExpression('1+1='), null);
 });
 
 test('calc: commands still win over arithmetic when prefixed', () => {

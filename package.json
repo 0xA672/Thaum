@@ -1,6 +1,6 @@
 {
   "name": "@0xa672/thaum",
-  "version": "1.5.17",
+  "version": "1.5.18",
   "description": "Deterministic OpenAI-compatible endpoint that turns user diffs into harness tool calls (opencode v2), with zero model inference.",
   "type": "module",
   "engines": {
@@ -37,6 +37,7 @@
   ],
   "license": "MIT",
   "dependencies": {
+    "package-directory": "^8.2.0",
     "shell-effects": "^0.1.0"
   },
   "devDependencies": {

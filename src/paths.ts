@@ -12,20 +12,16 @@ import { fileURLToPath } from 'node:url';
 let cached: string | null = null;
 let cachedVersion: string | null = null;
 
-/** Nearest ancestor directory that holds a package.json. */
+
+import {packageDirectorySync} from 'package-directory';
+
+/** Nearest ancestor directory that holds a package.json, ignoring type-only ESM scope markers. */
 export function packageRoot(start?: string): string {
   if (cached) return cached;
-  let dir = resolve(start ?? dirname(fileURLToPath(import.meta.url)));
-  for (let depth = 0; depth < 8; depth += 1) {
-    if (existsSync(join(dir, 'package.json'))) {
-      cached = dir;
-      return dir;
-    }
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  cached = process.cwd();
+  cached = packageDirectorySync({
+    cwd: start ?? dirname(fileURLToPath(import.meta.url)),
+    ignoreTypeOnlyPackageJson: true,
+  }) ?? process.cwd();
   return cached;
 }
 

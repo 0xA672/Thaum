@@ -8,6 +8,16 @@
 // command detection have already failed to match). Anything that is not a clean
 // expression — a date like 2024-01-15, a command, a diff, a word problem — is
 // left alone (fail closed).
+//
+// Terminators: an expression may be followed by an explicit trailing marker
+// (accepted: none, "?", "=", "=?", their fullwidth variants ＝ and ？, and
+// the Chinese markers 等于几 / 等于多少, optionally followed by ? / ？).
+// The terminator is parsed off the *tail* of the input, explicitly — never by
+// regex-stripping equals signs from the expression body, so internal '='
+// characters cannot be confused with a terminator. "expr = expr" (an equation)
+// is handled explicitly: both sides are evaluated and compared, never silently
+// treated as the left-hand side alone. Inputs that look like arithmetic but
+// fail to parse return an arithmetic-specific error, not generic help.
 
 export interface CalcValue {
   num: bigint;
@@ -16,7 +26,11 @@ export interface CalcValue {
 
 export type CalcResult =
   | { ok: true; text: string }
-  | { ok: false; reason: 'div-by-zero' | 'malformed' | 'limit'; text: string };
+  | {
+    ok: false;
+    reason: 'div-by-zero' | 'malformed' | 'limit' | 'equation';
+    text: string;
+  };
 
 // Limits. Input is bounded on four axes: total length, digits per literal,
 // total operator count, and parenthesis depth. Exceeding any of them is a
@@ -37,11 +51,73 @@ const LIMIT: unique symbol = Symbol('limit');
 const MALFORMED: unique symbol = Symbol('malformed');
 
 /**
- * Does the *whole* input read as a full arithmetic expression? Returns the
- * collapsed, operator-normalised expression string, or null when the input is
- * not one (date-like, command-like, diff-like, prose, a lone number, …).
+ * Shape of a recognised arithmetic input, after prefix + terminator parse.
+ * `calcExpression` returns one of these, or null when the input is not a
+ * clean arithmetic input (date-like, command-like, diff-like, prose, a lone
+ * number, …). The terminator is decided explicitly, from the tail of the
+ * line — never by stripping characters out of the body.
  */
-export function calcExpression(input: unknown): string | null {
+export interface CalcShape {
+  /** The expression to evaluate (the left side, when this is an equation). */
+  expr: string;
+  /**
+   * The right-hand side of an equation `expr = rhs`, or null. When present,
+   * the caller must decide the equation explicitly (evaluate lhs, compare
+   * with rhs, or report an unsupported-equation error) — never silently
+   * evaluate the left side alone.
+   */
+  rhs: string | null;
+  /**
+   * The explicit trailing terminator, when one was present: "?", "=?", "="
+   * (fullwidth ＝／？ accepted), "等于几" / "等于多少" (optionally with a
+   * trailing ? / ？), or null for a bare expression.
+   */
+  terminator: string | null;
+  /**
+   * True when the input had an "=" split it (an equation shape) but the rhs
+   * is not a usable literal (empty, as in "2+3==", or a non-literal
+   * expression). evaluateArithmeticExpr reports this as an arithmetic-specific
+   * unsupported-equation error instead of evaluating the lhs alone.
+   */
+  equation: boolean;
+}
+
+const CALC_BODY_RE = /^[0-9+\-*/×÷−(). ]+$/;
+
+/** Chinese trailing marker: 等于几 / 等于多少, optionally followed by ? / ？. */
+const ZH_TERMINATOR_RE = /(等于\s*(?:多少|几)\s*[?？]?)$/;
+
+/** True when `s` is a clean expression body: digits, operators, parens, dot, spaces. */
+function isCalcBody(s: string): boolean {
+  if (!CALC_BODY_RE.test(s)) return false;
+  // Require at least one operator and at least one digit: a lone literal or a
+  // pure "(())" is not the trigger we want to swallow. (The U+2212 minus
+  // counts as an operator too.)
+  return /[0-9]/.test(s) && /[+\-*/×÷−]/.test(s);
+}
+
+/**
+ * Does the *whole* input read as a full arithmetic expression (or an
+ * equation `expr = literal`)?
+ *
+ * Accepted shapes (after an optional `calc` prefix):
+ *   expr                      bare expression, e.g. "2 + 3"
+ *   expr ? / expr ？          trailing question mark
+ *   expr = / expr ＝          trailing equals: evaluate, answer with "= value"
+ *   expr =? / expr ＝？       trailing equals + question
+ *   expr 等于几 / 等于多少    Chinese trailing marker (optional ? / ？ after it)
+ *   expr = literal           equation: lhs evaluated, compared with rhs
+ *   expr = expr              equation with a non-literal rhs: recognised as
+ *                            arithmetic, but reported as an arithmetic-specific
+ *                            unsupported-equation error — never silently
+ *                            evaluated as the left side alone
+ *
+ * The terminator is parsed off the tail explicitly (a one- or two-char
+ * suffix), so internal '=' characters are never stripped from the body.
+ * Anything that is not one of the shapes above — a date, a command, a diff,
+ * a word problem, a lone number — is left alone (fail closed).
+ */
+export function calcExpression(input: unknown): CalcShape | null {
   let s = String(input ?? '').trim();
   if (!s) return null;
 
@@ -54,47 +130,172 @@ export function calcExpression(input: unknown): string | null {
   }
 
   // Collapse all whitespace (including newlines) to single spaces so the whole
-  // message is one expression line.
+  // message is one expression line. Fullwidth digits/operators stay as-is:
+  // they are not part of the accepted charset, and fall through to the
+  // arithmetic parse error below (never generic help).
   s = s.replace(/\s+/g, ' ').trim();
-  if (!s) return null;
-
-  // Strip an optional trailing suffix: "=?" or 等于几 / 等于多少.
-  s = s.replace(/\s*(?:=\s*\?|等于几|等于多少)\s*$/u, '').trim();
   if (!s) return null;
 
   if (s.length > MAX_INPUT_LEN) return null;
 
-  // Charset gate: only digits, the four operators (incl. × ÷ −), parens, a dot
-  // and spaces survive. Anything else (letters, '=', '?', ',', paths, …) is not
-  // a full arithmetic expression → fail closed, let it fall through to prose.
-  if (!/^[0-9+\-*/×÷−(). ]+$/.test(s)) return null;
+  // Parse the terminator off the tail, explicitly, longest form first:
+  // the Chinese marker 等于几 / 等于多少, then "=?" (two chars), then a
+  // single "?" / "？" / "=" / "＝". Each is a
+  // *suffix* of the line; the remainder is the expression body. Internal '='
+  // are never stripped — only the final one or two characters can be a
+  // terminator.
+  let terminator: string | null = null;
+  let body = s;
+  const zhTail = ZH_TERMINATOR_RE.exec(s);
+  if (zhTail) {
+    terminator = zhTail[1].replace(/\s+/g, '');
+    body = s.slice(0, zhTail.index).trim();
+  } else if (s.endsWith('=?') && s.length > 2) {
+    terminator = '=?';
+    body = s.slice(0, -2).trim();
+  } else if (s.endsWith('＝？') && s.length > 2) {
+    terminator = '＝？';
+    body = s.slice(0, -2).trim();
+  } else if (/[?？]$/.test(s)) {
+    terminator = s[s.length - 1];
+    body = s.slice(0, -1).trim();
+  } else if (/[=＝]$/.test(s)) {
+    terminator = s[s.length - 1];
+    body = s.slice(0, -1).trim();
+  }
+  if (!body) return null;
 
-  // Require at least one operator and at least one digit: a lone literal or a
-  // pure "(())" is not the trigger we want to swallow. (Note the U+2212 minus
-  // must count as an operator too.)
-  if (!/[0-9]/.test(s)) return null;
-  if (!/[+\-*/×÷−]/.test(s)) return null;
+  // Equation without a terminator, or an equation whose rhs is still present
+  // in `body`: the input was `lhs = rhs` with no trailing terminator (e.g.
+  // "2+3=5"), or "2+3==" (the terminator consumed the last "=", leaving body
+  // "2+3="). Split on the *first* equals only. The left side must be a
+  // clean expression; the right side is either a numeric literal (an equation
+  // `expr = value` we can check) or null (a non-literal/empty rhs, which the
+  // caller must report as an unsupported-equation error — never silently
+  // evaluate the left side alone).
+  if (body.includes('=') || body.includes('＝')) {
+    const eq = body.match(/[=＝]/u);
+    if (!eq || eq.index === undefined || eq.index === 0) return null; // "=5": lhs empty
+    const lhs = body.slice(0, eq.index).trim();
+    const rhs = body.slice(eq.index + 1).trim();
+    if (!isCalcBody(lhs)) return null;
+    if (isDateLike(lhs)) return null;
+    // A literal rhs: digits, an optional leading minus (ASCII or U+2212), an
+    // optional decimal point. "5", "5.5", "-5", "−5" all qualify; "",
+    // "2+3" (an expression) do not. A non-literal/empty rhs keeps the
+    // equation flag set: the caller must error, never eval the lhs alone.
+    const literalRhs = /^(?:-|\u2212)?\d*\.?\d+$/.test(rhs) && /[0-9]/.test(rhs);
+    return {
+      expr: lhs,
+      rhs: literalRhs ? (rhs.startsWith('\u2212') ? `-${rhs.slice(1)}` : rhs) : null,
+      terminator,
+      equation: !literalRhs,
+    };
+  }
 
-  // Date-like input is non-triggering, even though it is a valid expression.
-  if (isDateLike(s)) return null;
+  // Bare expression body: charset gate (letters, commas, paths, fullwidth
+  // digits fail it), then the digit+operator requirement, then the date
+  // check.
+  if (!/^[0-9+\-*/×÷−(). ]+$/.test(body)) return null;
+  if (!/[0-9]/.test(body)) return null;
+  if (!/[+\-*/×÷−]/.test(body)) return null;
+  if (isDateLike(body)) return null;
 
-  return s;
+  return { expr: body, rhs: null, terminator, equation: false };
 }
 
+/**
+ * True when the input *looks like* arithmetic (arithmetic-like) but
+ * calcExpression rejected it: it contains digits and operator characters in
+ * a way that is not prose, a command, or a date — so the caller should
+ * report an arithmetic parse error rather than the generic diff help.
+ * Never true for a diff, a shell command, or a word problem.
+ */
+export function looksLikeCalc(input: unknown): boolean {
+  const s = String(input ?? '').trim();
+  if (!s) return false;
+  // A diff, a command, or a multi-line prose payload is not arithmetic-like:
+  // leave those to their own branches.
+  if (/^(?:--- |\+\+\+ |@@ |diff |index |\*\*\* |new file mode|deleted file mode|Index: |=== )/m.test(s)) return false;
+  if (/^(?:read|list|ls|grep|create|delete|rename|replace|undo|revert|run|execute|fetch|open|get|download|web\s*search|search|todo|plan|tasks?|memory|compact|context|help|usage|\?)\b/i.test(s)) return false;
+  if (/^\s*(?:npm|pnpm|yarn|bun|node|python3?|pytest|go|cargo|make|git|jj|docker|curl|rg|grep)\b/i.test(s)) return false;
+  // A clean expression (or equation) is *not* "arithmetic-like but failed":
+  // calcExpression would have accepted it. Only inputs that contain the
+  // arithmetic charset but are *not* a clean shape qualify. Fullwidth
+  // digits/operators are not in the accepted charset, so they qualify when
+  // paired with ASCII operators/digits.
+  if (calcExpression(s) !== null) return false;
+  // A Chinese trailing marker is a terminator, not prose: judge the
+  // arithmetic signature on the body before it, so a malformed expression
+  // with 等于几 / 等于多少 still routes to the arithmetic error.
+  const body = s.replace(ZH_TERMINATOR_RE, '').trim();
+  // Must contain at least one digit and one operator from the arithmetic
+  // charset (ASCII or fullwidth), and no letters, commas, paths, quotes, or
+  // newlines: that is the "arithmetic-like" signature.
+  const hasDigit = /[0-9\uFF10-\uFF19]/.test(body);
+  const hasOp = /[+\-*/×÷−\uFF0D\uFF0C]|^\s*[=＝]|\s*[=＝?？]|＝/.test(body) || /[=＝?？]/.test(body);
+  const clean = /^[0-9+\-*/×÷−().\uFF10-\uFF19\uFF0B\uFF0D\uFF0C?？=＝\s]+$/.test(body);
+  // Newlines make it a multi-line payload (diff/prose), not an expression line.
+  if (/\n/.test(body)) return false;
+  // Must not be a lone literal ("42", "3.14"): require an operator or '='/'?'.
+  if (!/[+\-*/×÷−=?＝？\uFF0D]/.test(body) || body === body.trim() && /^[0-9.\s]+$/.test(body)) return false;
+  return hasDigit && hasOp && clean;
+}
 function isDateLike(s: string): boolean {
   const c = s.replace(/\s+/g, '');
   if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(c)) return true;
   if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(c)) return true;
   // Datetime (ISO-ish) with a time part.
-  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{1,2}/.test(c)) return true;
+  if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{1,2}/.test(s.trim())) return true;
   return false;
 }
 
 /**
- * Evaluate a collapsed expression string exactly with BigInt rationals.
- * Deterministic: the same expression always yields the same text.
+ * Evaluate an arithmetic input exactly with BigInt rationals.
+ *
+ * Bare expression: same behaviour as before.
+ * Equation (`rhs` present, a literal): the lhs is evaluated and the result is
+ * compared with the rhs literally. Equal → confirm; not equal → an
+ * arithmetic-specific mismatch error. Equation with a null rhs (a
+ * non-literal rhs such as `2+3=2*3`, or the empty rhs of "2+3==") → the
+ * arithmetic-specific unsupported-equation error. Deterministic: the same
+ * input always yields the same text.
  */
-export function evaluateArithmeticExpr(expr: string): CalcResult {
+export function evaluateArithmeticExpr(shape: CalcShape): CalcResult {
+  if (shape.rhs !== null) {
+    // An equation with a literal rhs. Evaluate the lhs and compare.
+    const lhsRes = evaluateExprOnly(shape.expr);
+    if (!lhsRes.ok) return lhsRes;
+    const lhsVal = lhsRes.value!;
+    const rhsVal = parseNumber(shape.rhs);
+    const equal = lhsVal.num === rhsVal.num && lhsVal.den === rhsVal.den;
+    if (equal) {
+      return { ok: true, text: `${formatCanonical(echoOf(shape.expr), lhsVal)} ✓ (claimed ${shape.rhs}, matches)` };
+    }
+    return {
+      ok: false, reason: 'equation',
+      text: `Equation check failed: ${formatCanonical(echoOf(shape.expr), lhsVal)} — the claimed value "${shape.rhs}" does not equal it.`,
+    };
+  }
+  if (shape.equation) {
+    // An '=' split the input but the rhs is not a usable literal (empty,
+    // as in "2+3==", or a non-literal expression such as "2+3=2*3").
+    // Never silently evaluate the lhs alone: report it explicitly.
+    return {
+      ok: false, reason: 'equation',
+      text: `Unsupported equation: "${truncate(shape.expr)}" is not an expression I can check against that value. Re-send it as "<expr> = <value>" (e.g. "2 + 3 = 5") or just the expression "${truncate(shape.expr)}".`,
+    };
+  }
+  // Bare expression.
+  return evaluateExprOnly(shape.expr);
+}
+
+function echoOf(expr: string): string {
+  const toks = tokenize(expr);
+  return toks === LIMIT || toks === MALFORMED || toks.length === 0 ? truncate(expr) : echo(toks);
+}
+
+function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null } {
   const toks = tokenize(expr);
   if (toks === LIMIT) {
     return { ok: false, reason: 'limit', text: 'Arithmetic expression too large for bounded evaluation (operator, digit or depth limit).' };
@@ -119,7 +320,7 @@ export function evaluateArithmeticExpr(expr: string): CalcResult {
   if (!parsed.value) {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
   }
-  return { ok: true, text: formatCanonical(echo(toks), parsed.value) };
+  return { ok: true, text: formatCanonical(echo(toks), parsed.value), value: parsed.value };
 }
 
 function truncate(s: string, max = 80): string {
@@ -228,16 +429,19 @@ function negR(a: CalcValue): CalcValue {
 }
 
 function parseNumber(v: string): CalcValue {
-  const [ip, fp] = v.includes('.') ? [v.split('.')[0]!, v.split('.')[1]!] : [v, ''];
-  const intNum = BigInt(ip || '0');
-  let num = intNum;
+  const sign = v.startsWith('-') ? -1n : 1n;
+  const unsigned = v.replace(/^[+-]/, '');
+  const [ip, fp] = unsigned.includes('.') ? [unsigned.split('.')[0]!, unsigned.split('.')[1]!] : [unsigned, ''];
+  let num = BigInt(ip || '0');
   let den = 1n;
   if (fp) {
-    const trimmed = fp.replace(/0+$/, '') || '';
-    den = 10n ** BigInt(trimmed.length);
-    num = num * den + BigInt(trimmed || '0');
+    const trimmed = fp.replace(/0+$/, '');
+    if (trimmed) {
+      den = 10n ** BigInt(trimmed.length);
+      num = num * den + BigInt(trimmed);
+    }
   }
-  return reduce(num, den);
+  return reduce(sign * num, den);
 }
 
 type ParseErr = 'limit' | 'malformed' | 'div-by-zero' | null;
@@ -251,7 +455,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
   function parseExpr(): CalcValue | { err: ParseErr } {
     let left = parseTerm();
     if ('err' in left) return left;
-    for (;;) {
+    for (; ;) {
       const t = peek();
       if (t && t.t === 'op' && (t.o === '+' || t.o === '-')) {
         pos += 1;
@@ -266,7 +470,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
   function parseTerm(): CalcValue | { err: ParseErr } {
     let left = parseFactor();
     if ('err' in left) return left;
-    for (;;) {
+    for (; ;) {
       const t = peek();
       if (t && t.t === 'op' && (t.o === '*' || t.o === '/')) {
         pos += 1;
