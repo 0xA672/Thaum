@@ -368,18 +368,22 @@ export function buildCompactionSummary(
     if (!textPaths.includes(path) && textPaths.length < 40) textPaths.push(path);
   };
 
+  // Classify every message once. The loop below asks about the current message
+  // and, for assistant turns, about the *next* one; doing that inline ran the
+  // whole template-marker battery over the same text twice.
+  const kinds: Array<CompactionPromptKind | null> = messages.map((m) => compactionPromptKind(messageText(m)));
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i];
     const role = String(message?.role || '');
     if (!role || role === 'system' || role === 'tool') continue;
     const raw = messageText(message);
     if (role === 'user' && raw.includes('<conversation-checkpoint>')) continue;
-    if (compactionPromptKind(raw)) continue;
+    if (kinds[i]) continue;
     // The nudge follows a reply that ignored the template; that failed reply
     // is conversation noise, not part of the work being summarized.
     if (role === 'assistant') {
       const next = messages[i + 1];
-      if (next && String(next?.role || '') === 'user' && compactionPromptKind(messageText(next)) === 'nudge') continue;
+      if (next && String(next?.role || '') === 'user' && kinds[i + 1] === 'nudge') continue;
     }
     const text = stripHarnessRef(raw).trim();
     if (role === 'user') {

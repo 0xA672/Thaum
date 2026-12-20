@@ -241,6 +241,23 @@ export function modeNumber(mode: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/**
+ * Where a write to `abs` must actually land.
+ *
+ * `rename` replaces a symlink with a regular file, so writing to a linked path
+ * used to silently destroy the link and leave its target untouched.
+ * `containedPath` has already validated the *resolved* target, so following the
+ * link here stays inside the root.
+ */
+function resolveWriteTarget(abs: string): string {
+  try {
+    if (lstatSync(abs).isSymbolicLink()) return realpathSync(abs);
+  } catch {
+    // Does not exist: there is no link to follow.
+  }
+  return abs;
+}
+
 /** Permission bits of an existing path, or null when it cannot be stat'ed. */
 function statModeOf(abs: string): number | null {
   try {
@@ -868,6 +885,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 /** One staged file write in a transaction: staged first, then renamed. */
 interface PlanRow {
   abs: string;
+  /** Where the bytes actually go (the symlink's target when there is one). */
+  target: string;
   rel: string;
   st: FileState;
   nextBuf: Buffer | null;
@@ -879,10 +898,11 @@ interface PlanRow {
       const st = state.get(abs);
       if (!st) continue;
       const rel = relative(rootAbs, abs).replace(/\\/g, '/');
-      if (st.deleted) { plan.push({ abs, rel, st, nextBuf: null }); continue; }
+      const target = st.original ? resolveWriteTarget(abs) : abs;
+      if (st.deleted) { plan.push({ abs, target, rel, st, nextBuf: null }); continue; }
       const nextBuf = Buffer.from(encodeText(st.text ?? '', { bom: st.bom, eol: st.eol }), 'utf8');
       if (st.original && st.original.equals(nextBuf)) continue;
-      plan.push({ abs, rel, st, nextBuf });
+      plan.push({ abs, target, rel, st, nextBuf });
     }
 
     // The read that produced the plan happened before this lock was taken; that
@@ -906,8 +926,8 @@ interface PlanRow {
     try {
       for (const p of plan) {
         if (!p.nextBuf) continue;
-        mkdirSync(dirname(p.abs) || '.', { recursive: true });
-        const tmp = `${p.abs}.thaum-${process.pid}-${Date.now()}.tmp`;
+        mkdirSync(dirname(p.target) || '.', { recursive: true });
+        const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}.tmp`;
         p.tmp = tmp;
         // Stage with the mode the file already had, and fsync before the rename:
         // a rename can be durable while the bytes behind it are not.
@@ -970,17 +990,17 @@ interface PlanRow {
     const committed: PlanRow[] = [];
     try {
       for (const p of plan) {
-        if (!p.nextBuf) { if (existsSync(p.abs)) rmSync(p.abs, { force: true }); committed.push(p); continue; }
+        if (!p.nextBuf) { if (existsSync(p.target)) rmSync(p.target, { force: true }); committed.push(p); continue; }
         if (!p.tmp) throw new Error(`staged write for ${p.rel} has no temp file`);
-        renameSync(p.tmp, p.abs);
+        renameSync(p.tmp, p.target);
         committed.push(p);
         if (p.st.mode != null) {
-          try { chmodSync(p.abs, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+          try { chmodSync(p.target, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
         }
       }
     } catch (err) {
       const unrestored = restorePreImages(
-        [...committed].reverse().map((p) => ({ abs: p.abs, rel: p.rel, original: p.st.original })),
+        [...committed].reverse().map((p) => ({ abs: p.target, rel: p.rel, original: p.st.original })),
       );
       for (const p of plan) {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }

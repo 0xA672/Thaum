@@ -28,7 +28,7 @@ import {
 } from './file-index.js';
 import {
   type ResolvePolicy, type HunkResolution, type StaleRepair,
-  resolveHunk, applyResolution, reanchorIn, repairFromBase, appendRewrite, endsWithLines,
+  resolveHunk, applyResolution, reanchorIn, appendRewrite, endsWithLines,
 } from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
 import type {
@@ -97,26 +97,52 @@ const GUTTERS = [
   { name: 'box', re: /^\s*(\d+)\s*│\s?/ },
 ];
 
-function numberedForm(lines: readonly string[]): { name: string; re: RegExp } | null {
-  for (const gutter of GUTTERS) {
-    const re = gutter.re;
-    let prev = 0;
-    let hits = 0;
-    let total = 0;
-    let monotonic = true;
-    let first = true;
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      total += 1;
-      const m = re.exec(line);
-      if (!m) continue;
-      hits += 1;
-      const n = Number(m[1]);
-      if (!first && n !== prev + 1) monotonic = false;
-      first = false;
-      prev = n;
+type Gutter = (typeof GUTTERS)[number];
+
+interface GutterTally {
+  gutter: Gutter;
+  hits: number;
+  total: number;
+  prev: number;
+  monotonic: boolean;
+  first: boolean;
+  /** Set once this dialect can no longer reach the coverage threshold. */
+  dead: boolean;
+}
+
+/**
+ * Which gutter dialect, if any, does this text carry?
+ *
+ * One pass, all dialects at once, with each dialect dropped as soon as its
+ * coverage can no longer reach 80%. The previous shape walked the whole text
+ * three times with a regex per line and then walked it twice more to strip.
+ */
+function numberedForm(lines: readonly string[]): Gutter | null {
+  const taps: GutterTally[] = GUTTERS.map((gutter) => ({
+    gutter, hits: 0, total: 0, prev: 0, monotonic: true, first: true, dead: false,
+  }));
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    for (const tap of taps) {
+      if (tap.dead) continue;
+      tap.total += 1;
+      const m = tap.gutter.re.exec(line);
+      if (m) {
+        tap.hits += 1;
+        const n = Number(m[1]);
+        if (!tap.first && n !== tap.prev + 1) tap.monotonic = false;
+        tap.first = false;
+        tap.prev = n;
+      }
+      // 80% of the lines seen so far must carry the gutter, and the count keeps
+      // rising: once the misses alone exceed the budget, this dialect is out.
+      if (!tap.monotonic || (tap.total - tap.hits) / tap.total > 0.2) tap.dead = true;
     }
-    if (total > 0 && hits / total >= 0.8 && monotonic) return gutter;
+    if (taps.every((t) => t.dead)) return null;
+  }
+  for (const tap of taps) {
+    if (tap.dead || tap.total === 0) continue;
+    if (tap.hits / tap.total >= 0.8 && tap.monotonic) return tap.gutter;
   }
   return null;
 }
@@ -128,9 +154,15 @@ function numberedForm(lines: readonly string[]): { name: string; re: RegExp } | 
  */
 export function stripLineNumbers(text: unknown): string | null {
   const raw = String(text ?? '');
-  const gutter = numberedForm(raw.split('\n'));
+  const lines = raw.split('\n');
+  const gutter = numberedForm(lines);
   if (!gutter) return null;
-  return raw.split('\n').map((l) => (gutter.re.test(l) ? l.replace(gutter.re, '') : l)).join('\n');
+  const out = new Array<string>(lines.length);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    out[i] = gutter.re.test(line) ? line.replace(gutter.re, '') : line;
+  }
+  return out.join('\n');
 }
 
 /** Every plausible reading of one tool result (raw and gutter-stripped). */
@@ -195,12 +227,23 @@ const driftField = (loc?: { drift?: number | null } | null): { drift?: number } 
 /** Repair a stale hunk from the pre-image instead of refusing it. */
 export type { StaleRepair };
 
-function pickText(texts: readonly string[], old: string, opts: Opts): { text: string; loc: LocateResult } | null {
-  let fallback: { text: string; loc: LocateResult } | null = null;
-  for (const t of texts) {
-    const loc = locate(t, old, opts);
-    if (loc.kind === 'exact' && loc.count === 1) return { text: t, loc };
-    if (loc.count > 0 && !fallback) fallback = { text: t, loc };
+/**
+ * The best read-back for this hunk: exact-and-unique first, then any match.
+ *
+ * Takes the per-op indexes so the candidate texts are indexed once for the whole
+ * operation instead of once per hunk — the difference between O(hunks x lines)
+ * and O(lines) on a file with many hunks.
+ */
+function pickText(
+  candidates: ReadonlyArray<{ text: string; index: FileIndex }>,
+  old: string,
+  opts: Opts,
+): { text: string; index: FileIndex; loc: LocateResult } | null {
+  let fallback: { text: string; index: FileIndex; loc: LocateResult } | null = null;
+  for (const c of candidates) {
+    const loc = locateIn(c.index, old, opts);
+    if (loc.kind === 'exact' && loc.count === 1) return { text: c.text, index: c.index, loc };
+    if (loc.count > 0 && !fallback) fallback = { text: c.text, index: c.index, loc };
   }
   return fallback;
 }
@@ -257,7 +300,9 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       continue;
     }
 
-    const primary = indexOf(texts[0]);
+    // One index per candidate read for the whole operation.
+    const candidates = texts.map((text) => ({ text, index: indexOf(text) }));
+    const primary = candidates[0].index;
     const hunks: Hunk[] = [];
     for (const h of op.hunks) {
       const old = hunkOld(h);
@@ -273,7 +318,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
       let index = primary;
       let policy = basePolicy;
       if (old) {
-        const picked = pickText(texts, old, {
+        const picked = pickText(candidates, old, {
           ...opts, ...(profile ? { profile } : {}),
           ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
         });
@@ -286,7 +331,7 @@ export function anchorOps(ops: readonly Op[], fileTexts: FileTexts, opts: Opts =
           continue;
         }
         if (picked.text !== texts[0]) {
-          index = indexOf(picked.text);
+          index = picked.index;
           policy = policyForPath(path, picked.text, opts, extra);
         }
       }

@@ -63,10 +63,13 @@ export interface JournalHead {
 }
 
 /** Rows per active file before it is sealed into `segments/`. */
-const SEGMENT_ROWS = (() => {
+const DEFAULT_SEGMENT_ROWS = 5000;
+
+/** Read at use, so a test (or a very small repo) can pick the rotation point. */
+function segmentRows(): number {
   const raw = Number(config.journalSegmentRows);
-  return Number.isFinite(raw) && raw >= 100 ? Math.floor(raw) : 5000;
-})();
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : DEFAULT_SEGMENT_ROWS;
+}
 
 const ACTIVE = 'journal.jsonl';
 const SEGMENTS = 'segments';
@@ -236,7 +239,7 @@ export function appendJournal(root: string, entry: Record<string, unknown>, prev
     hash,
   };
   writeHead(root, next);
-  if (next.active >= SEGMENT_ROWS) {
+  if (next.active >= segmentRows()) {
     rotate(root);
     writeHead(root, { ...next, active: 0 });
   }

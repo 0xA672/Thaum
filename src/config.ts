@@ -45,9 +45,14 @@ function pick<T>(key: string, fallback: T): T {
 }
 
 // SYMBOLIC_BLOCK_DANGEROUS_SHELL=0 is the legacy way to turn shell policy off.
+//
+// The value is lower-cased and padded-free before validation: matching was
+// case-sensitive, so `SYMBOLIC_SHELL_POLICY=BALANCED` silently became the
+// fallback — and the fallback was `allowed[0]` ('strict'), not the documented
+// default ('balanced'), i.e. the setting got *stricter* than anything asked for.
 const SHELL_POLICY = !bool(pick('SYMBOLIC_BLOCK_DANGEROUS_SHELL', true), true)
   ? 'off'
-  : String(pick('SYMBOLIC_SHELL_POLICY', 'balanced'));
+  : String(pick('SYMBOLIC_SHELL_POLICY', 'balanced')).trim().toLowerCase();
 
 export const config: Opts = {
   host: pick('SYMBOLIC_HOST', '127.0.0.1'),
@@ -176,7 +181,7 @@ const KNOWN_KEYS = new Set([
   'replaceAllConfirmAbove', 'variant', 'contextWindow', 'contextWindowExplicit',
   'advertisedContext', 'maxOutput', 'memory',
   'pidFile', 'logFile',
-  'journalDir', 'tokenizer', 'rules', 'lang', 'languages',
+  'journalDir', 'journalSegmentRows', 'tokenizer', 'rules', 'lang', 'languages',
 ]);
 
 const QUIET = !bool(pick('SYMBOLIC_LOG', true), true);
@@ -186,11 +191,26 @@ for (const key of Object.keys(file)) {
     console.warn(`[symbolic] ${CONFIG_FILE}: unknown key "${key}" ignored`);
   }
 }
+/**
+ * The documented default for each enum, which is not always `allowed[0]`:
+ * `shellPolicy` lists 'strict' first for validation order but defaults to
+ * 'balanced'. Falling back to the first allowed value changed behaviour instead
+ * of restoring the default.
+ */
+const ENUM_DEFAULTS: Record<string, string> = {
+  prefer: 'auto',
+  logFormat: 'text',
+  shellDriver: 'node',
+  shellPolicy: 'balanced',
+  tokenizer: 'cl100k_base',
+};
+
 for (const [key, allowed] of Object.entries(ENUMS)) {
-  if (!allowed.includes(config[key])) {
-    if (!QUIET) console.warn(`[symbolic] invalid ${key} "${config[key]}"; using "${allowed[0]}"`);
-    config[key] = allowed[0];
-  }
+  const current = String(config[key] ?? '').trim().toLowerCase();
+  if (allowed.includes(current)) { config[key] = current; continue; }
+  const fallback = ENUM_DEFAULTS[key] ?? allowed[0];
+  if (!QUIET) console.warn(`[symbolic] invalid ${key} "${config[key]}"; using "${fallback}"`);
+  config[key] = fallback;
 }
 
 export const MODELS = [

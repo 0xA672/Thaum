@@ -339,13 +339,36 @@ export function evaluateArithmeticExpr(shape: CalcShape): CalcResult {
   return evaluateExprOnly(shape.expr);
 }
 
-function echoOf(expr: string): string {
+/**
+ * A tiny memo over the tokeniser.
+ *
+ * One input is tokenised three times on the equation path (the echo, the
+ * evaluation, and the echo again for the answer text). Tokens are immutable once
+ * produced — the parser only walks them — so the same array can be shared. The
+ * cache is small on purpose: expressions are unbounded user input.
+ */
+const TOKEN_CACHE = new Map<string, Tok[] | typeof LIMIT | typeof MALFORMED>();
+const TOKEN_CACHE_MAX = 16;
+
+function tokenizeCached(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
+  const hit = TOKEN_CACHE.get(expr);
+  if (hit !== undefined) return hit;
   const toks = tokenize(expr);
+  if (TOKEN_CACHE.size >= TOKEN_CACHE_MAX) {
+    const oldest = TOKEN_CACHE.keys().next();
+    if (!oldest.done) TOKEN_CACHE.delete(oldest.value);
+  }
+  TOKEN_CACHE.set(expr, toks);
+  return toks;
+}
+
+function echoOf(expr: string): string {
+  const toks = tokenizeCached(expr);
   return toks === LIMIT || toks === MALFORMED || toks.length === 0 ? truncate(expr) : echo(toks);
 }
 
 function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null } {
-  const toks = tokenize(expr);
+  const toks = tokenizeCached(expr);
   if (toks === LIMIT) {
     return { ok: false, reason: 'limit', text: 'Arithmetic expression too large for bounded evaluation (operator, digit or depth limit).' };
   }

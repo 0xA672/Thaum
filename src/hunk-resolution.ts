@@ -217,8 +217,8 @@ function countMatchesAt(index: FileIndex, tier: string, fns: Record<string, (s: 
   return tierCount(index, tier, fn, targetLines, 2);
 }
 
-/** Cap on candidate windows; the true window is unique, so this is generous. */
-const MAX_CANDIDATE_STARTS = 24;
+/** Cap on candidate windows, matching the index's own placement cap. */
+const MAX_CANDIDATE_STARTS = 512;
 
 /**
  * Rewrite one hunk against real file bytes, growing context until the anchor is
@@ -231,12 +231,19 @@ export function reanchorIn(
   loc: LocateResult,
   policy: ResolvePolicy,
 ): Rewrite | null {
-  const text = index.text;
   const lines = index.lines as string[];
   const old = hunkOld(hunk);
   const oldLines = old.split('\n');
+  // Every candidate the locator found is considered, nearest-first when the @@
+  // header gives a line to measure against: the old `.slice(0, 24)` silently
+  // dropped candidate #25 and then reported "matches N regions" for a hunk that
+  // was solvable.
   const starts = [...new Set(loc.indices || [])].slice(0, MAX_CANDIDATE_STARTS);
   if (!starts.length) return null;
+  if (loc.prior !== true && Number.isFinite(policy.startOld)) {
+    const prior = Number(policy.startOld) - 1;
+    starts.sort((a, b) => Math.abs(a - prior) - Math.abs(b - prior));
+  }
   const fns = keyFns(policy.profile);
   const tier = loc.kind === 'exact' || loc.kind === 'none' ? 'loose' : loc.kind;
 

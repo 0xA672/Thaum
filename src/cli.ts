@@ -24,9 +24,7 @@ import { parseAny } from './diff-parser.js';
 import type { Op } from './types.js';
 import { buildPlan, optimizePlan } from './plan.js';
 import { buildDependencyGraph, composePatches, type PatchSet } from './conflict.js';
-import {
-  renameSymbol, extractFunction, inlineFunction, type RefactorResult,
-} from './refactor.js';
+import type { RefactorResult } from './refactor.js';
 import { touchedPaths, type CalculusState } from './calculus.js';
 import { planCalls, canonicalPatch, toUnified, DEFAULT_TOOLS } from './tool-adapter.js';
 import type { PlanResult } from './tool-adapter.js';
@@ -41,12 +39,24 @@ import {
   resolveUnresolved, applySelections, selectFromPicks, describeQuestions, unresolvedOps,
 } from './resolve.js';
 import { lastConfirmed, rememberApplied, confirmAllPending, undoTargets } from './history.js';
-import { summary as metricsSummary, auditMetrics, recordFeedback } from './metrics.js';
-import { propose, accept, learnText } from './learn.js';
-import { createAppServer } from './server.js';
 import { pickFreePort, portCandidates } from './ports.js';
-import { recordRunning } from './daemon.js';
-import { buildStateSnapshot, describeState } from './state.js';
+
+/**
+ * The command modules are loaded on demand.
+ *
+ * `thaum --version` and `thaum --help` used to parse and compile the whole
+ * module graph — the HTTP server, the refactoring algebra, metrics, the daemon —
+ * to print one line and exit. Each of these is a dynamic import inside the one
+ * command that needs it, so the trivial commands pay for config and paths only.
+ */
+const lazy = {
+  server: () => import('./server.js'),
+  refactor: () => import('./refactor.js'),
+  metrics: () => import('./metrics.js'),
+  learn: () => import('./learn.js'),
+  state: () => import('./state.js'),
+  daemon: () => import('./daemon.js'),
+};
 
 const pkg = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
 
@@ -57,7 +67,7 @@ usage:
   thaum apply <file|-> [options]          parse, review and apply a diff on disk
   thaum reverse <file|->                  print the reverse patch
   thaum undo [--apply]                    invert the last confirmed patch
-  thaum recover                           restore the last apply from the journal
+  thaum recover [--force]                 restore the last apply (refuses to clobber newer work)
   thaum audit                             verify the journal and metrics hash chains
   thaum replay                            re-derive every journaled edit from its backup
   thaum stats [--json]                    show the local metrics ledger summary
@@ -409,9 +419,10 @@ function cmdRecover(opts: ParsedArgs) {
   if (result.errors.length) process.exit(1);
 }
 
-function cmdAudit(opts: ParsedArgs) {
+async function cmdAudit(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
   const journal = auditJournal(root);
+  const { auditMetrics } = await lazy.metrics();
   const metrics = auditMetrics(root);
   const ok = journal.ok && metrics.ok;
   const entries = journalEntries(root);
@@ -467,8 +478,9 @@ function cmdReplay(opts: ParsedArgs) {
   if (!report.ok) process.exit(1);
 }
 
-function cmdStats(opts: ParsedArgs) {
+async function cmdStats(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
+  const { summary: metricsSummary, auditMetrics } = await lazy.metrics();
   const summary = metricsSummary(root);
   const audit = auditMetrics(root);
   if (opts.json) {
@@ -479,7 +491,8 @@ function cmdStats(opts: ParsedArgs) {
   for (const row of summary.counts) process.stdout.write(`  ${row.count}\t${row.key}\n`);
 }
 
-function cmdState(opts: ParsedArgs) {
+async function cmdState(opts: ParsedArgs) {
+  const { buildStateSnapshot, describeState } = await lazy.state();
   const snapshot = buildStateSnapshot({
     ...config,
     sessionId: typeof opts.sessionId === 'string' && opts.sessionId ? opts.sessionId : 'default',
@@ -491,14 +504,16 @@ function cmdState(opts: ParsedArgs) {
   process.stdout.write(`${describeState(snapshot)}\n`);
 }
 
-function cmdLearn(opts: ParsedArgs) {
+async function cmdLearn(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
   const minEvidence = Number.isFinite(opts.minEvidence) ? opts.minEvidence : undefined;
   if (opts.accept) {
+    const { accept } = await lazy.learn();
     const signed = accept(root, opts.accept, { minEvidence });
     process.stdout.write(`accepted proposal ${signed.id}: ${signed.key}=${JSON.stringify(signed.value)} -> ${signed.file}\n`);
     return;
   }
+  const [{ propose, learnText }, { summary: metricsSummary }] = await Promise.all([lazy.learn(), lazy.metrics()]);
   const proposals = propose(root, { minEvidence });
   const total = metricsSummary(root).entries;
   if (opts.json) {
@@ -508,10 +523,11 @@ function cmdLearn(opts: ParsedArgs) {
   process.stdout.write(`${learnText(proposals, total)}\n`);
 }
 
-function cmdFeedback(opts: ParsedArgs) {
+async function cmdFeedback(opts: ParsedArgs) {
   const value = String(opts._[1] || '').toLowerCase();
   if (value !== 'ok' && value !== 'bad') fail("feedback needs 'ok' or 'bad'");
   const root = opts.root || process.cwd();
+  const { recordFeedback } = await lazy.metrics();
   recordFeedback(value, 0, root);
   process.stdout.write(`recorded feedback: ${value}\n`);
 }
@@ -640,7 +656,7 @@ function cmdConflict(opts: ParsedArgs) {
   if (graph.conflicts.length || composition.status === 'conflict') process.exitCode = 1;
 }
 
-function cmdRefactor(opts: ParsedArgs) {
+async function cmdRefactor(opts: ParsedArgs) {
   const sub = opts._[1];
   const fileArg = opts._[2];
   if (!sub || !fileArg) fail('usage: thaum refactor rename|extract|inline <file> ...');
@@ -658,12 +674,13 @@ function cmdRefactor(opts: ParsedArgs) {
     fail(`cannot read ${fileArg}: ${(err as Error).message}`);
   }
   const files = { [relPath]: text };
+  const refactor = await lazy.refactor();
   let result: RefactorResult;
   if (sub === 'rename') {
     const from = opts._[3];
     const to = opts._[4];
     if (!from || !to) fail('usage: thaum refactor rename <file> <from> <to>');
-    result = renameSymbol({
+    result = refactor.renameSymbol({
       transform: 'rename', files, file: relPath, from, to,
       allowExported: opts.allowExported === true,
       allowWarnings: opts.allowWarnings === true,
@@ -676,14 +693,14 @@ function cmdRefactor(opts: ParsedArgs) {
       fail('usage: thaum refactor extract <file> <startLine> <endLine> <name> [--params a,b]');
     }
     const params = String(opts.params || '').split(',').map((s) => s.trim()).filter(Boolean);
-    result = extractFunction({
+    result = refactor.extractFunction({
       transform: 'extract', files, file: relPath, startLine: start, endLine: end, name, params,
       allowWarnings: opts.allowWarnings === true,
     });
   } else if (sub === 'inline') {
     const name = opts._[3];
     if (!name) fail('usage: thaum refactor inline <file> <name>');
-    result = inlineFunction({
+    result = refactor.inlineFunction({
       transform: 'inline', files, file: relPath, name,
       allowWarnings: opts.allowWarnings === true,
     });
@@ -757,12 +774,15 @@ function cmdInit() {
   process.stdout.write('next: thaum serve, or point opencode at http://127.0.0.1:8787/v1\n');
 }
 
-function cmdServe(opts: ParsedArgs): void {
+async function cmdServe(opts: ParsedArgs): Promise<void> {
   const host = String(opts.host ?? config.host);
   // A --port is a promise: a collision there is a hard error, not a move. No
-  // --port: walk 44088, then 8787, then a random private draw.
-  const candidates = portCandidates(opts.port ?? undefined, undefined);
+  // --port: honour SYMBOLIC_PORT / thaum.json first, then walk 44088, 8787 and a
+  // random private draw. (The daemon path already passed the configured port;
+  // direct `serve` silently ignored it.)
+  const candidates = portCandidates(opts.port ?? undefined, config.port ?? undefined);
   const explicit = opts.port ? Number(opts.port) : null;
+  const [{ createAppServer }, { recordRunning }] = await Promise.all([lazy.server(), lazy.daemon()]);
   const server = createAppServer({ ...config, host });
   server.on('error', (err: NodeJS.ErrnoException) => {
     const detail = err.code === 'EADDRINUSE'
@@ -789,7 +809,7 @@ function cmdServe(opts: ParsedArgs): void {
   process.on('SIGTERM', shutdown);
 }
 
-function main() {
+async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.version) {
     process.stdout.write(`${pkg.version}\n`);
@@ -833,4 +853,9 @@ function main() {
   }
 }
 
-main();
+void main().catch((err: unknown) => {
+  // No top-level handler used to exist, so an unexpected throw printed a stack
+  // trace; a command failure is a message and an exit code.
+  process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exitCode = 1;
+});

@@ -185,6 +185,9 @@ export function buildCertificates(ops: readonly Op[] | null | undefined): PatchC
 }
 
 /** Check one certificate: its hash must match its own body. */
+/** The operation kinds a certificate may describe. */
+const KNOWN_KINDS = new Set(['update', 'add', 'write', 'delete', 'move']);
+
 export function verifyCertificate(cert: unknown): CertificateCheck {
   if (!cert || typeof cert !== 'object') return { ok: false, reason: 'not a certificate object' };
   const c = cert as PatchCertificate;
@@ -195,6 +198,12 @@ export function verifyCertificate(cert: unknown): CertificateCheck {
   if (index == null || typeof c.path !== 'string' && c.path !== null
     || typeof c.kind !== 'string' || !Array.isArray(c.rules) || !Array.isArray(c.hunks)) {
     return { ok: false, index, reason: 'malformed certificate body' };
+  }
+  // A certificate pins a plan. An unknown kind (a typo, or an operation this
+  // build cannot emit) has no rules and would otherwise verify against an empty
+  // list, i.e. "prove" an operation nobody understands.
+  if (!KNOWN_KINDS.has(c.kind)) {
+    return { ok: false, index, reason: `unknown operation kind "${c.kind}"` };
   }
   let expected: string;
   try {
