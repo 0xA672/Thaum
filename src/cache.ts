@@ -55,6 +55,9 @@ export function createLru<T = any>(max = 64): Lru<T> {
       }
       return value;
     },
+    delete(key: string): void {
+      map.delete(key);
+    },
     clear(): void {
       map.clear();
     },

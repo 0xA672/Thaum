@@ -72,8 +72,10 @@ function bucket(session: string): MemoryEntry[] {
 }
 
 /** Read access that never creates a session entry. */
+const normSession = (s?: string): string => (s && s.trim() ? s : 'default');
+
 function peek(session: string): MemoryEntry[] {
-  return sessions.get(session) || [];
+  return sessions.get(normSession(session)) || [];
 }
 
 export interface RememberInput {
@@ -91,42 +93,76 @@ export interface RememberInput {
  * a `fact`/`choice` is not (it describes the project or the user's decision).
  */
 export function remember(input: RememberInput): MemoryEntry {
-  const session = input.session ?? 'default';
+  const session = normSession(input.session);
   const now = input.now ?? Date.now();
   const kind = input.kind;
+  const text = String(input.text ?? '').slice(0, 400);
+  const oneShot = input.oneShot ?? (kind === 'edit' || kind === 'note');
+  const key = input.key ?? `${kind}:${text}`;
+
   const entry: MemoryEntry = {
     id: makeId(),
     kind,
-    key: input.key ?? `${kind}:${input.text}`,
-    text: String(input.text ?? '').slice(0, 400),
+    key,
+    text,
     path: input.path,
     at: now,
     uses: 0,
-    oneShot: input.oneShot ?? (kind === 'edit' || kind === 'note'),
+    oneShot,
   };
+
   const list = bucket(session);
-  // A repeat of the same key replaces the old value: only the latest matters.
-  const duplicate = list.findIndex((e) => e.key === entry.key && !e.oneShot);
-  if (duplicate >= 0) {
-    entry.uses = list[duplicate]?.uses ?? 0;
-    list.splice(duplicate, 1);
+
+  // Durable entries collapse on write so the ring never holds two durable
+  // values for one key; one-shots are left to coexist (even under the same
+  // key) so compaction can let a newer one-shot, or a durable re-statement,
+  // supersede them with full context.
+  if (!oneShot) {
+    const duplicate = list.findIndex((e) => e.key === key && !e.oneShot);
+    if (duplicate >= 0) {
+      entry.uses = Math.max(entry.uses, list[duplicate]?.uses ?? 0);
+      list.splice(duplicate, 1);
+    }
   }
+
   list.push(entry);
-  if (list.length > MAX_ENTRIES) list.splice(0, list.length - MAX_ENTRIES);
+  if (list.length > MAX_ENTRIES) {
+    // Same priority rules as compaction's cap: least-used first, one-offs
+    // before conclusions, oldest first. The entry we just pushed is excluded
+    // — it can't be evicted by the push that created it, so we pick from
+    // the remaining N slots.
+    const existing = list.slice(0, -1);
+    const doomed = [...existing]
+      .sort((a, b) => {
+        if (a.uses !== b.uses) return a.uses - b.uses;
+        if (a.oneShot !== b.oneShot) return a.oneShot ? -1 : 1;
+        return a.at - b.at;
+      })
+      .slice(0, list.length - MAX_ENTRIES);
+    for (const e of doomed) {
+      const at = list.indexOf(e);
+      if (at >= 0) list.splice(at, 1);
+    }
+  }
+
   return entry;
 }
 
 /** Everything remembered for a session, newest last. */
-export function recall(session = 'default', query?: string): MemoryEntry[] {
-  const list = [...peek(session)];
-  if (!query) return list;
-  const needle = String(query).toLowerCase();
-  return list.filter((e) => e.text.toLowerCase().includes(needle) || (e.path ?? '').toLowerCase().includes(needle));
-}
+export function recall(session?: string, query?: string): MemoryEntry[] {
+  const entries = peek(normSession(session));
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) return [...entries];
 
+  return entries.filter(
+    (e) =>
+      e.text.toLowerCase().includes(needle) ||
+      (e.path ?? '').toLowerCase().includes(needle),
+  );
+}
 /** Mark an entry as used, so compaction keeps it. */
-export function touch(id: string, session = 'default'): void {
-  const hit = peek(session).find((e) => e.id === id);
+export function touch(id: string, session?: string): void {
+  const hit = peek(normSession(session)).find((e) => e.id === id);
   if (hit) hit.uses += 1;
 }
 
@@ -140,11 +176,13 @@ export interface CompactOptions {
 }
 
 /**
- * Sweep one session's memory. Deterministic and explainable: every removed
- * entry is reported with the rule that removed it.
+ * Sweep one session's memory. Deterministic and explainable: removal is
+ * reported as expired / superseded / evicted counts, and the surviving list
+ * is written back newest-last. The session is dropped from the ring entirely
+ * when nothing survives.
  */
 export function compact(options: CompactOptions = {}): CompactionReport {
-  const session = options.session ?? 'default';
+  const session = normSession(options.session);
   const now = options.now ?? Date.now();
   const ttl = options.ttlMs ?? ONE_SHOT_TTL_MS;
   const max = options.max ?? MAX_ENTRIES;
@@ -152,24 +190,37 @@ export function compact(options: CompactOptions = {}): CompactionReport {
   const removed: MemoryEntry[] = [];
   const kept: MemoryEntry[] = [];
   const byKey = new Map<string, MemoryEntry>();
+  let expired = 0;
+  let superseded = 0;
+  let evicted = 0;
 
   for (const entry of list) {
     // 1. a one-off nobody used, old enough to be noise.
     if (entry.oneShot && entry.uses === 0 && now - entry.at > ttl) {
       removed.push(entry);
+      expired += 1;
       continue;
     }
-    // 2. the same conclusion twice: keep the newer/used one — and make sure the
-    //    winner is the entry that stays in the kept list, not just the map.
+    // 2. the same key twice: a durable re-statement always beats a one-off
+    //    (a fact about the project outranks a note about a turn); otherwise
+    //    the newest value wins. The winner keeps the higher recall weight so
+    //    a collapsed key does not forget how often it was consulted. The
+    //    winner stays newest-last in `kept`: drop the loser's slot, push the
+    //    new one.
     const previous = byKey.get(entry.key);
     if (previous) {
-      const winner = (!entry.oneShot && (previous.uses < entry.uses
-        || (previous.uses === entry.uses && previous.at <= entry.at))) ? entry : previous;
-      const loser = winner === entry ? previous : entry;
+      const entryWins =
+        (!entry.oneShot && previous.oneShot) ||
+        (entry.oneShot === previous.oneShot && entry.at >= previous.at);
+      const winner = entryWins ? entry : previous;
+      const loser = entryWins ? previous : entry;
+      winner.uses = Math.max(previous.uses, entry.uses);
       removed.push(loser);
-      if (winner === entry) {
+      superseded += 1;
+      if (entryWins) {
         const at = kept.indexOf(previous);
-        if (at >= 0) kept[at] = entry;
+        if (at >= 0) kept.splice(at, 1);
+        kept.push(entry);
       }
       byKey.set(entry.key, winner);
       continue;
@@ -188,37 +239,39 @@ export function compact(options: CompactOptions = {}): CompactionReport {
     });
     for (const doomed of ordered.slice(0, kept.length - max)) {
       removed.push(doomed);
+      evicted += 1;
       const at = kept.indexOf(doomed);
       if (at >= 0) kept.splice(at, 1);
     }
   }
 
-  if (kept.length || list.length) sessions.set(session, kept);
-  const oneShots = removed.filter((e) => e.oneShot).length;
-  const dupes = removed.length - oneShots;
+  // A fully-expired session drops out of the ring instead of pinning an empty
+  // bucket in the LRU.
+  if (kept.length) sessions.set(session, kept);
+  else sessions.delete?.(session);
   const text = removed.length
-    ? `Compacted ${removed.length} memory item(s): ${oneShots} one-off, ${dupes} superseded; ${kept.length} kept.`
+    ? `Compacted ${removed.length} memory item(s): ${expired} expired, ${superseded} superseded, ${evicted} evicted; ${kept.length} kept.`
     : `Memory already tight: ${kept.length} item(s), nothing to compact.`;
   return { removed, kept: kept.length, text };
 }
 
 /** Does this session hold enough to be worth a sweep? */
-export function shouldCompact(session = 'default', threshold = MAX_ENTRIES): boolean {
-  return peek(session).length >= threshold;
+export function shouldCompact(session?: string, threshold = MAX_ENTRIES): boolean {
+  return peek(normSession(session)).length >= threshold;
 }
 
 /** Plain list, newest last, for a "what do you remember?" answer. */
-export function describeMemory(session = 'default', limit = 10): string {
-  const list = peek(session);
-  if (!list.length) return 'Nothing remembered yet for this conversation.';
+export function describeMemory(session?: string, limit = 10): string {
+  const list = peek(normSession(session));
+  if (!list.length || limit <= 0) return 'Nothing remembered yet for this conversation.';
   const shown = list.slice(-limit);
   const lines = shown.map((e) => `- [${e.kind}] ${e.text}${e.path ? ` (${e.path})` : ''}`);
   const more = list.length > shown.length ? `\n(+${list.length - shown.length} older item(s))` : '';
   return `${list.length} item(s) remembered:\n${lines.join('\n')}${more}`;
 }
 
-export function memorySize(session = 'default'): number {
-  return peek(session).length;
+export function memorySize(session?: string): number {
+  return peek(normSession(session)).length;
 }
 
 /**
@@ -229,12 +282,14 @@ export function memorySize(session = 'default'): number {
  * uses this to force a read before re-attempting, the same way a preflight
  * works — but driven by evidence instead of configuration.
  */
-export function rejectedPaths(session = 'default', limit = 8): string[] {
+export function rejectedPaths(session?: string, limit = 8): string[] {
+  if (limit <= 0) return [];
   const out: string[] = [];
-  for (const entry of [...peek(session)].reverse()) {
+  for (const entry of [...peek(normSession(session))].reverse()) {
     if (entry.kind !== 'note' || !entry.key.startsWith('rejected:')) continue;
     const path = entry.key.slice('rejected:'.length);
-    if (path && path !== 'unknown' && !out.includes(path)) out.push(path);
+    if (!path || path === 'unknown' || out.includes(path)) continue;
+    out.push(path);
     if (out.length >= limit) break;
   }
   return out;

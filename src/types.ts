@@ -404,6 +404,8 @@ export interface RewriteResult {
 export interface Lru<T = any> {
   get(key: string): T | undefined;
   set(key: string, value: T): T;
+  /** Remove one key without disturbing recency of the others. */
+  delete(key: string): void;
   clear(): void;
   readonly size: number;
 }

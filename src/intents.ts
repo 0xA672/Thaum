@@ -236,36 +236,59 @@ const SUGGESTIONS: Record<string, string> = {
 };
 
 function editDistance(a: unknown, b: unknown): number {
-  const s = String(a);
-  const t = String(b);
+  let s = String(a);
+  let t = String(b);
   if (s === t) return 0;
+  if (s.length < t.length) [s, t] = [t, s];
+  if (t.length === 0) return s.length;
+
   let prev = Array.from({ length: t.length + 1 }, (_, i) => i);
+  let curr = new Array<number>(t.length + 1);
+
   for (let i = 1; i <= s.length; i += 1) {
-    const row = [i];
+    curr[0] = i;
     for (let j = 1; j <= t.length; j += 1) {
-      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (s[i - 1] === t[j - 1] ? 0 : 1));
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
     }
-    prev = row;
+    [prev, curr] = [curr, prev];
   }
+
   return prev[t.length];
 }
 
+const MAX_DISTANCE = 2;
+
 function nearestIntent(word: unknown): string | null {
-  const w = String(word || '').toLowerCase();
+  if (typeof word !== 'string') return null;
+  const w = word.trim().toLowerCase();
   if (w.length < 3) return null;
+
   let best: { intent: string; distance: number } | null = null;
+
   for (const intent of INTENT_WORDS) {
+    const limit = best ? best.distance - 1 : MAX_DISTANCE;
+    if (Math.abs(w.length - intent.length) > limit) continue;
+
     const distance = editDistance(w, intent);
-    if (!best || distance < best.distance) best = { intent, distance };
+    if (distance === 0) return intent;
+    if (distance <= MAX_DISTANCE && (!best || distance < best.distance)) {
+      best = { intent, distance };
+    }
   }
-  if (!best || best.distance > 2) return null;
-  return best.intent;
+
+  return best?.intent ?? null;
 }
 
 function runCommand(cmd: unknown): IntentResult {
-  const command = String(cmd);
+  if (typeof cmd !== 'string' || !cmd.trim()) {
+    return { ops: [], directTool: null, reply: 'No command provided.', intent: 'blocked' };
+  }
+
+  const command = cmd.trim();
   const auth = authRequiringCommand(command);
   const verdict = shellVerdict(command);
+
   if (verdict) {
     const authNote = auth
       ? ` This command needs authentication (${auth.action}); credentials belong in your own shell or CI — see \`how do I authenticate?\`. I never read or pass tokens.`
@@ -273,20 +296,26 @@ function runCommand(cmd: unknown): IntentResult {
     const networkNote = /network/i.test(verdict)
       ? ' Network commands are not run by default (enable shellAllowNetwork / SYMBOLIC_SHELL_ALLOW_NETWORK=1 if you really need it); for connection failures ask `network help`.'
       : '';
-    return { ops: [], directTool: null, reply: `Refusing: ${verdict}.${authNote}${networkNote}`, intent: 'blocked' };
-  }
-  if (auth) {
+    const reason = verdict.replace(/\.$/, '');
     return {
       ops: [],
-      directTool: { kind: 'bash', values: { command: cmd } },
-      reply: null,
-      intent: 'run-command',
+      directTool: null,
+      reply: `Refusing: ${reason}.${authNote}${networkNote}`,
+      intent: 'blocked',
+    };
+  }
+
+  return {
+    ops: [],
+    directTool: { kind: 'bash', values: { command } },
+    reply: null,
+    intent: 'run-command',
+    ...(auth && {
       warnings: [
         `This command needs authentication (${auth.action}); make sure you are logged in or the token is set in your environment. I never read or pass credentials.`,
       ],
-    };
-  }
-  return { ops: [], directTool: { kind: 'bash', values: { command: cmd } }, reply: null, intent: 'run-command' };
+    }),
+  };
 }
 
 export const HELP = [
