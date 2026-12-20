@@ -106,42 +106,38 @@ interface GutterTally {
   prev: number;
   monotonic: boolean;
   first: boolean;
-  /** Set once this dialect can no longer reach the coverage threshold. */
-  dead: boolean;
 }
 
 /**
  * Which gutter dialect, if any, does this text carry?
  *
- * One pass, all dialects at once, with each dialect dropped as soon as its
- * coverage can no longer reach 80%. The previous shape walked the whole text
- * three times with a regex per line and then walked it twice more to strip.
+ * One pass, all dialects at once. The previous shape walked the whole text three
+ * times with one regex per line, and `stripLineNumbers` walked it twice more.
+ *
+ * The verdict is taken on the totals, not on a running ratio. A read tool that
+ * prefixes a banner line before the numbered body is common, so a dialect that
+ * starts with a miss can still reach 80% coverage by the end; killing it early
+ * on the ratio seen so far would reject text the old code stripped correctly.
  */
 function numberedForm(lines: readonly string[]): Gutter | null {
   const taps: GutterTally[] = GUTTERS.map((gutter) => ({
-    gutter, hits: 0, total: 0, prev: 0, monotonic: true, first: true, dead: false,
+    gutter, hits: 0, total: 0, prev: 0, monotonic: true, first: true,
   }));
   for (const line of lines) {
     if (!line.trim()) continue;
     for (const tap of taps) {
-      if (tap.dead) continue;
       tap.total += 1;
       const m = tap.gutter.re.exec(line);
-      if (m) {
-        tap.hits += 1;
-        const n = Number(m[1]);
-        if (!tap.first && n !== tap.prev + 1) tap.monotonic = false;
-        tap.first = false;
-        tap.prev = n;
-      }
-      // 80% of the lines seen so far must carry the gutter, and the count keeps
-      // rising: once the misses alone exceed the budget, this dialect is out.
-      if (!tap.monotonic || (tap.total - tap.hits) / tap.total > 0.2) tap.dead = true;
+      if (!m) continue;
+      tap.hits += 1;
+      const n = Number(m[1]);
+      if (!tap.first && n !== tap.prev + 1) tap.monotonic = false;
+      tap.first = false;
+      tap.prev = n;
     }
-    if (taps.every((t) => t.dead)) return null;
   }
   for (const tap of taps) {
-    if (tap.dead || tap.total === 0) continue;
+    if (tap.total === 0) continue;
     if (tap.hits / tap.total >= 0.8 && tap.monotonic) return tap.gutter;
   }
   return null;
