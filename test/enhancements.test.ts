@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
+// A clean repository root: a path containing non-ASCII characters cannot be
+// sent in an HTTP header, and the developer checkout lives under one.
+const TEST_ROOT = mkdtempSync(join(tmpdir(), 'thaum-enh-root-'));
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -230,7 +233,7 @@ test('HTTP /state, /ui and X-Symbolic-Phase surface the new machinery', async ()
 
     const chatRes = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-symbolic-root': process.cwd() },
+      headers: { 'content-type': 'application/json', 'x-symbolic-root': TEST_ROOT },
       body: JSON.stringify({
         model: 'symbolic-edit',
         messages: [{ role: 'user', content: 'help' }],

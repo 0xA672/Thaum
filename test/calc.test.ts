@@ -118,7 +118,8 @@ test('calc: division by zero is a deterministic undefined error', () => {
 test('calc: malformed input fails closed', () => {
   const bad = [
     '2 +',        // dangling operator
-    '2 ** 3',     // exponent: not supported -> '*' then '*'? actually '2 ** 3' has two '*' -> 2*2*3? no: tokens 2,*,*,3 -> 2*(*3 malformed)
+    '2 **',       // dangling exponent operator
+    '2 ^',        // dangling power
     '(2 + 3',     // unbalanced
     '2 + 3)',     // extra close
     '2 @ 3',      // unknown char
@@ -187,6 +188,33 @@ test('calc: commands still win over arithmetic when prefixed', () => {
   // `run` command detection happens before calc, so `run 2+2` is a shell cmd.
   const r = parseIntent(normalizeText('run 2+2'));
   assert.notEqual(r.intent, 'calc');
+});
+
+test('calc: natural-language wrappers are understood', () => {
+  assert.equal(calc('what is 2 + 2?'), '2 + 2 = 4');
+  assert.equal(calc("what's 3 * 4"), '3 * 4 = 12');
+  assert.equal(calc('calculate (10 + 2) / 3'), '(10 + 2) / 3 = 4');
+  assert.equal(calc('how much is 1 / 3'), '1 / 3 = 1/3');
+  assert.equal(calc('please compute 7 - 2'), '7 - 2 = 5');
+  assert.equal(calc('计算 6 * 7'), '6 * 7 = 42');
+});
+
+test('calc: percentages are exact', () => {
+  assert.equal(calc("what's 15% of 200?"), '15% * 200 = 30');
+  assert.equal(calc('15 percent of 200'), '15% * 200 = 30');
+  assert.equal(calc('200 * 15%'), '200 * 15% = 30');
+  assert.equal(calc('200的15%'), '200 * 15% = 30');
+});
+
+test('calc: integer powers are exact and bounded', () => {
+  assert.equal(calc('2 ^ 10'), '2 ^ 10 = 1024');
+  assert.equal(calc('2 ** 3'), '2 ^ 3 = 8');
+  assert.equal(calc('2^3^2'), '2 ^ 3 ^ 2 = 512');
+  assert.equal(calc('-2^2'), '-2 ^ 2 = -4');
+  assert.equal(calc('2^-2'), '2 ^ -2 = 1/4 (0.25)');
+  const nonInt = evaluateArithmeticExpr(calcExpression('2^0.5')!);
+  assert.equal(nonInt.ok, false);
+  if (!nonInt.ok) assert.equal(nonInt.reason, 'unsupported');
 });
 
 /* ------------------------------ help text ------------------------------ */

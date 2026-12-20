@@ -54,6 +54,9 @@ interface StatsLedger {
   outTokens?: number;
   errors?: number;
   warnings?: number;
+  cachedTokens?: number;
+  cacheHits?: number;
+  cacheRequests?: number;
   byFormat?: Record<string, number>;
   byRoute?: Record<string, number>;
   durations?: { count: number; totalMs: number; maxMs: number };
@@ -105,31 +108,54 @@ const SAMPLE_TOOLS = [
   { type: 'function', function: { name: 'glob', parameters: { type: 'object', properties: { pattern: {} }, required: ['pattern'] } } },
 ];
 
+/** Make a header value safe for Node's HTTP layer (ASCII, no CR/LF). */
+function sanitizeHeaderValue(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[^\x20-\x7E]/g, '?');
+}
+
+/** Sanitize every header in one place before it reaches writeHead. */
+function safeHeaders(headers: Record<string, string | number>): Record<string, string | number> {
+  const out: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(headers)) {
+    out[key] = typeof value === 'number' ? value : sanitizeHeaderValue(value);
+  }
+  return out;
+}
+
+/** True when the response can still be written to. */
+function canWrite(res: http.ServerResponse): boolean {
+  return !res.writableEnded && !res.destroyed;
+}
+
 function sendJson(
   res: http.ServerResponse,
   status: number,
   obj: unknown,
   extra: Record<string, string | number> = {},
 ): void {
+  if (!canWrite(res)) return;
   const body = JSON.stringify(obj);
-  res.writeHead(status, {
+  res.writeHead(status, safeHeaders({
     ...CORS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     ...extra,
-  });
+  }));
   res.end(body);
 }
 
 function sendHtml(res: http.ServerResponse, status: number, html: string): void {
-  res.writeHead(status, {
+  if (!canWrite(res)) return;
+  res.writeHead(status, safeHeaders({
     ...CORS,
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Length': Buffer.byteLength(html),
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
-  });
+  }));
   res.end(html);
 }
 
@@ -149,17 +175,25 @@ function sendSse(
   frames: Array<[string, unknown]>,
   doneMarker?: string,
 ): void {
-  res.writeHead(200, {
+  if (!canWrite(res)) return;
+  res.writeHead(200, safeHeaders({
     ...CORS,
     ...headers,
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
-  });
-  for (const [event, data] of frames) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  if (doneMarker) res.write(`data: ${doneMarker}\n\n`);
-  res.end();
+  }));
+  try {
+    for (const [event, data] of frames) {
+      if (!canWrite(res)) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+    if (doneMarker && canWrite(res)) res.write(`data: ${doneMarker}\n\n`);
+  } catch {
+    // Client disconnected mid-stream; nothing left to do.
+  }
+  if (canWrite(res)) res.end();
 }
 
 function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
@@ -181,15 +215,18 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
       const err = Object.assign(new Error('request aborted'), { status: 400 });
       reject(err);
     };
+    const fail = (status: number, message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      req.resume(); // drain the rest so the client is not left hanging
+      reject(Object.assign(new Error(message), { status }));
+    };
     const onData = (chunk: Buffer) => {
       if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        settled = true;
-        cleanup();
-        req.resume(); // drain the rest so the client is not left hanging
-        const err = Object.assign(new Error('request body too large'), { status: 413 });
-        reject(err);
+        fail(413, 'request body too large');
         return;
       }
       chunks.push(chunk);
@@ -207,11 +244,38 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
       reject(err);
     };
 
+    // Reject an oversized declared body before buffering anything.
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limit) {
+      fail(413, 'request body too large');
+      return;
+    }
+
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
     req.on('aborted', onAborted);
   });
+}
+
+/**
+ * Read and parse a JSON object body. Every POST endpoint accepts a JSON object
+ * only; malformed JSON, arrays, null and primitives are a 400 with a stable
+ * message instead of a 500 further down the handler.
+ */
+async function readJsonBody(req: http.IncomingMessage, limit: number): Promise<Record<string, any>> {
+  const raw = await readBody(req, limit);
+  if (!raw.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw Object.assign(new Error('Invalid JSON body'), { status: 400 });
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw Object.assign(new Error('JSON body must be an object'), { status: 400 });
+  }
+  return parsed as Record<string, any>;
 }
 
 function isJsonRequest(req: http.IncomingMessage): boolean {
@@ -264,6 +328,7 @@ function completionObject(body: WireMessage, result: Decision, cfg: Opts): Recor
     }));
   }
   const prompt = result.meta.inTokens;
+  const cached = Number(result.meta.cachedTokens) || 0;
   const thinkingTokens = Number(result.meta.thinkingTokens) || 0;
   const completion = result.meta.outTokens + thinkingTokens;
   return {
@@ -283,7 +348,7 @@ function completionObject(body: WireMessage, result: Decision, cfg: Opts): Recor
       prompt_tokens: prompt,
       completion_tokens: completion,
       total_tokens: prompt + completion,
-      prompt_tokens_details: { cached_tokens: 0 },
+      prompt_tokens_details: { cached_tokens: cached },
       completion_tokens_details: { reasoning_tokens: thinkingTokens },
     },
   };
@@ -296,14 +361,15 @@ function streamCompletion(
   cfg: Opts,
   headers: Record<string, string>,
 ): void {
-  res.writeHead(200, {
+  if (!canWrite(res)) return;
+  res.writeHead(200, safeHeaders({
     ...CORS,
     ...headers,
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no',
-  });
+  }));
 
   const created = Math.floor(Date.now() / 1000);
   const model = body.model || cfg.modelId;
@@ -315,6 +381,7 @@ function streamCompletion(
     system_fingerprint: 'symbolic-1',
   };
   const write = (delta: unknown, finishReason?: string, usage?: unknown) => {
+    if (!canWrite(res)) return;
     const chunk: Record<string, any> = { ...base, choices: [{ index: 0, delta: delta || {}, logprobs: null, finish_reason: finishReason || null }] };
     if (usage) {
       chunk.choices = [];
@@ -323,36 +390,42 @@ function streamCompletion(
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   };
 
-  // The thinking block streams ahead of the content, which is where opencode v2
-  // renders it as the model's reasoning.
-  const thinking = result.thinking || '';
-  if (thinking) write({ role: 'assistant', content: '', reasoning_content: thinking, reasoning: thinking });
-  else write({ role: 'assistant', content: '' });
-  if (result.mode === 'tools') {
-    result.toolCalls.forEach((tc, i) => {
-      write({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: '' } }] });
-      const args = JSON.stringify(tc.args);
-      for (let p = 0; p < args.length; p += 512) {
-        write({ tool_calls: [{ index: i, function: { arguments: args.slice(p, p + 512) } }] });
-      }
-    });
-    write({}, 'tool_calls');
-  } else {
-    write({ content: result.text });
-    write({}, 'stop');
+  try {
+    // The thinking block streams ahead of the content, which is where opencode v2
+    // renders it as the model's reasoning.
+    const thinking = result.thinking || '';
+    if (thinking) write({ role: 'assistant', content: '', reasoning_content: thinking, reasoning: thinking });
+    else write({ role: 'assistant', content: '' });
+    if (result.mode === 'tools') {
+      result.toolCalls.forEach((tc, i) => {
+        write({ tool_calls: [{ index: i, id: tc.id, type: 'function', function: { name: tc.name, arguments: '' } }] });
+        const args = JSON.stringify(tc.args);
+        for (let p = 0; p < args.length; p += 512) {
+          write({ tool_calls: [{ index: i, function: { arguments: args.slice(p, p + 512) } }] });
+        }
+      });
+      write({}, 'tool_calls');
+    } else {
+      write({ content: result.text });
+      write({}, 'stop');
+    }
+    if (body.stream_options?.include_usage) {
+      const thinkingTokens = Number(result.meta.thinkingTokens) || 0;
+      const completion = result.meta.outTokens + thinkingTokens;
+      const cached = Number(result.meta.cachedTokens) || 0;
+      write({}, undefined, {
+        prompt_tokens: result.meta.inTokens,
+        completion_tokens: completion,
+        total_tokens: result.meta.inTokens + completion,
+        prompt_tokens_details: { cached_tokens: cached },
+        completion_tokens_details: { reasoning_tokens: thinkingTokens },
+      });
+    }
+    if (canWrite(res)) res.write('data: [DONE]\n\n');
+  } catch {
+    // Client disconnected mid-stream.
   }
-  if (body.stream_options?.include_usage) {
-    const thinkingTokens = Number(result.meta.thinkingTokens) || 0;
-    const completion = result.meta.outTokens + thinkingTokens;
-    write({}, undefined, {
-      prompt_tokens: result.meta.inTokens,
-      completion_tokens: completion,
-      total_tokens: result.meta.inTokens + completion,
-      completion_tokens_details: { reasoning_tokens: thinkingTokens },
-    });
-  }
-  res.write('data: [DONE]\n\n');
-  res.end();
+  if (canWrite(res)) res.end();
 }
 
 /** Compaction is a high-variant pass: it costs a scan and buys tidiness. */
@@ -445,6 +518,13 @@ function metricsText(stats: StatsLedger): string {
   counter('thaum_tokens_output_total', 'approximate output tokens (chars/4)', stats.outTokens);
   counter('thaum_warnings_total', 'warnings emitted', stats.warnings);
   counter('thaum_errors_total', 'tool results that reported an error', stats.errors);
+  counter('thaum_prompt_tokens_cached_total', 'prompt tokens served from the message cache', stats.cachedTokens);
+  counter('thaum_cache_hits_total', 'requests whose parsed payload was served from cache', stats.cacheHits);
+  counter('thaum_cache_lookups_total', 'requests that consulted the parse cache', stats.cacheRequests);
+  const inTokens = Number(stats.inTokens) || 0;
+  const cachedTokens = Number(stats.cachedTokens) || 0;
+  lines.push('# HELP thaum_cache_hit_ratio Fraction of prompt tokens served from cache', '# TYPE thaum_cache_hit_ratio gauge');
+  lines.push(`thaum_cache_hit_ratio ${inTokens > 0 ? (cachedTokens / inTokens).toFixed(6) : '0'}`);
   lines.push('# HELP thaum_format_total Responses by detected diff format', '# TYPE thaum_format_total counter');
   for (const [fmt, n] of Object.entries(stats.byFormat || {})) lines.push(`thaum_format_total{format="${fmt}"} ${n}`);
   lines.push('# HELP thaum_request_duration_ms_total Cumulative handler time', '# TYPE thaum_request_duration_ms_total counter');
@@ -459,6 +539,9 @@ function record(
   stats.requests = (stats.requests ?? 0) + 1;
   stats.inTokens = (stats.inTokens ?? 0) + (result.meta.inTokens || 0);
   stats.outTokens = (stats.outTokens ?? 0) + (result.meta.outTokens || 0);
+  stats.cachedTokens = (stats.cachedTokens ?? 0) + (Number(result.meta.cachedTokens) || 0);
+  stats.cacheRequests = (stats.cacheRequests ?? 0) + 1;
+  if (result.meta.cache === 'HIT') stats.cacheHits = (stats.cacheHits ?? 0) + 1;
   stats.toolCalls = (stats.toolCalls ?? 0) + result.toolCalls.length;
   stats.warnings = (stats.warnings ?? 0) + (result.meta.warnings?.length || 0);
   if (result.meta.format === 'terminal' && /reported/i.test(result.text || '')) stats.errors = (stats.errors ?? 0) + 1;
@@ -484,6 +567,11 @@ function symbolicHeaders(result: Decision, requestId: string, ms: number): Recor
     'X-Symbolic-Strategy': String(result.meta.strategy || '-'),
     'X-Symbolic-Warnings': String(result.meta.warnings?.length || 0),
     'X-Symbolic-Cache': String(result.meta.cache || '-'),
+    'X-Symbolic-Cached-Tokens': String(Number(result.meta.cachedTokens) || 0),
+    'X-Symbolic-Cache-Hit-Rate': (() => {
+      const rate = Number(result.meta.cacheHitRate);
+      return Number.isFinite(rate) ? (rate * 100).toFixed(1) : '0.0';
+    })(),
     'X-Symbolic-Receipts': String(result.meta.receipts?.length || 0),
     'Server-Timing': `thaum;dur=${ms}`,
   };
@@ -527,7 +615,12 @@ async function handle(
 ): Promise<void> {
   const stats = runtime.stats;
   const started = Date.now();
-  const url = new URL(req.url || '/', 'http://localhost');
+  let url: URL;
+  try {
+    url = new URL(req.url || '/', 'http://localhost');
+  } catch {
+    return sendError(res, 400, 'Invalid request URL', 'invalid_request_error');
+  }
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const requestId = String(req.headers['x-request-id'] || randomUUID().replace(/-/g, '').slice(0, 16));
 
@@ -536,7 +629,8 @@ async function handle(
   }
 
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, CORS);
+    if (!canWrite(res)) return;
+    res.writeHead(204, safeHeaders(CORS));
     res.end();
     return;
   }
@@ -583,8 +677,9 @@ async function handle(
       });
     }
     if (path === '/metrics') {
+      if (!canWrite(res)) return;
       const body = `${metricsText(stats)}\n${prometheus(metricsSnapshot())}\n`;
-      res.writeHead(200, { ...CORS, 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+      res.writeHead(200, safeHeaders({ ...CORS, 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Content-Length': Buffer.byteLength(body) }));
       res.end(body);
       return;
     }
@@ -627,9 +722,7 @@ async function handle(
 
   /* --------------------------- debug / utility --------------------------- */
   if (path === '/parse' || path === '/v1/parse') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const norm = normalizeText(body.text || '', reqCfg);
     const parsed = parseAny(norm, { ...reqCfg, explain: body.explain === true });
     const tools = Array.isArray(body.tools) && body.tools.length ? body.tools : SAMPLE_TOOLS;
@@ -657,17 +750,13 @@ async function handle(
   }
 
   if (path === '/state' || path === '/v1/state') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const session = String(body.session_id ?? body.sessionId ?? body.session ?? reqCfg.sessionId ?? 'default');
     return sendJson(res, 200, buildStateSnapshot({ ...reqCfg, sessionId: session }), { 'X-Request-Id': requestId });
   }
 
   if (path === '/semantic' || path === '/v1/semantic') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const session = String(body.session_id ?? body.sessionId ?? reqCfg.sessionId ?? 'default');
     reqCfg.sessionId = session;
     const text = typeof body.text === 'string' ? body.text : '';
@@ -679,9 +768,7 @@ async function handle(
   }
 
   if (path === '/feedback' || path === '/v1/feedback') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const value = String(body?.ok ?? req.headers['x-symbolic-feedback'] ?? '').toLowerCase();
     if (value !== 'ok' && value !== 'bad') {
       return sendError(res, 400, "feedback must be 'ok' or 'bad'", 'invalid_request_error', 'ok');
@@ -696,8 +783,7 @@ async function handle(
   }
 
   if (path === '/undo' || path === '/v1/undo') {
-    const raw = await readBody(req, cfg.maxBody);
-    try { JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    await readJsonBody(req, cfg.maxBody);
     const last = lastConfirmed();
     if (!last) {
       return sendJson(res, 200, { ops: [], patch: '', warnings: ['no confirmed patch in this process to undo'] }, { 'X-Request-Id': requestId });
@@ -708,9 +794,7 @@ async function handle(
   }
 
   if (path === '/reverse' || path === '/v1/reverse') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     if (body.ops !== undefined && !Array.isArray(body.ops)) {
       return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
     }
@@ -727,9 +811,7 @@ async function handle(
   }
 
   if (path === '/review' || path === '/v1/review') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     if (body.ops !== undefined && !Array.isArray(body.ops)) {
       return sendError(res, 400, 'ops must be an array', 'invalid_request_error');
     }
@@ -743,9 +825,7 @@ async function handle(
   // transcript with the same tokenizer the responses use, against the same
   // budget GET /v1/models advertises.
   if (path === '/context' || path === '/v1/context') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     applyRequestMeta(body);
     const transcript = typeof body.text === 'string'
       ? body.text
@@ -783,9 +863,7 @@ async function handle(
 
   /* ------------------------------ chat shape ----------------------------- */
   if (path === '/v1/chat/completions' || path === '/chat/completions') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     applyRequestMeta(body);
     const result = withThinking(decide(body, reqCfg), reqCfg);
     const ms = Date.now() - started;
@@ -813,9 +891,7 @@ async function handle(
 
   /* --------------------------- OpenAI Responses -------------------------- */
   if (path === '/v1/responses' || path === '/responses') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const chat = responsesToChat(body);
     if (body.previous_response_id) {
       const prior = recallSession(body.previous_response_id);
@@ -851,9 +927,7 @@ async function handle(
 
   /* -------------------------- Anthropic Messages ------------------------- */
   if (path === '/v1/messages' || path === '/messages') {
-    const raw = await readBody(req, cfg.maxBody);
-    let body: Record<string, any>;
-    try { body = JSON.parse(raw || '{}'); } catch { return sendError(res, 400, 'Invalid JSON body'); }
+    const body = await readJsonBody(req, cfg.maxBody);
     const chat = anthropicToChat(body);
     applyRequestMeta(body);
     const result = withThinking(decide(chat, reqCfg), reqCfg);
@@ -876,15 +950,36 @@ export function createAppServer(overrides: Opts = {}) {
   const cfg: Opts = { ...config, ...overrides };
   const runtime: ServerRuntime = { stats: loadStats(cfg.statsFile), lastWarnings: 0 };
   const server = http.createServer(async (req, res) => {
+    // A client that disconnects mid-response emits ECONNRESET/EPIPE on the
+    // socket; swallow it so one aborted stream cannot take the process down.
+    res.on('error', () => {});
+    req.on('error', () => {});
     try {
       await handle(req, res, cfg, runtime);
     } catch (err) {
       const e = err as { status?: number; message?: string };
-      if (!res.headersSent) {
-        const status = e.status || 500;
-        sendError(res, status, status >= 500 ? 'internal error' : (e.message || 'internal error'), 'server_error');
-      } else res.end();
+      if (!res.headersSent && canWrite(res)) {
+        const status = Number(e.status) || 500;
+        const message = status >= 500 ? 'internal error' : (e.message || 'invalid request');
+        sendError(res, status, message, status >= 500 ? 'server_error' : 'invalid_request_error');
+      } else if (canWrite(res)) {
+        try { res.end(); } catch { /* socket already gone */ }
+      }
       if (cfg.log) console.error(`[symbolic] error: ${e.message}`);
+    }
+  });
+  // Bounded timeouts: a stuck client or a half-sent request must not pin a
+  // socket forever, while normal tool-call turns still have plenty of room.
+  server.headersTimeout = 30_000;
+  server.requestTimeout = 120_000;
+  server.keepAliveTimeout = 5_000;
+  // Malformed HTTP (bad request line, oversized headers) gets a clean 400 and
+  // the connection closes instead of leaking a socket.
+  server.on('clientError', (_err, socket) => {
+    if ((socket as any).writable && !(socket as any).destroyed) {
+      try {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nBad Request');
+      } catch { /* already closed */ }
     }
   });
   const rootAbs = rootOf(cfg);

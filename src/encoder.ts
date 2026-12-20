@@ -3,33 +3,43 @@
 // Data layout (downloaded by scripts/vendor-cl100k.js into
 // src/vendor/cl100k_base/cl100k_base.json):
 //
-//   {
-//     pat:  "<regex>",                        // pre-tokenization chunks
-//     b2i:  { "0": "0", … },                  // byte value -> token id
-//     rank: { "<b64 of A++B>": priority, … }, // FULL byte sequence -> rank
-//   }
+// {
+//   pat:  "<regex>",                        // pre-tokenization chunks
+//   b2i:  { "0": "0", … },                  // byte value -> token id
+//   rank: { "<b64 of A++B>": priority, … },  // FULL byte sequence -> rank
+// }
 //
 // The vendored .tiktoken is in the 2-field form ("b64 <rank>") where the
-// single base64 field decodes to the *concatenated* bytes of the two
-// merged tokens. The rank table is keyed by that full byte sequence, so
-// every merge rule in the file is preserved (no first/last-byte folding,
-// which is what makes the count match tiktoken exactly).
+// single base64 field decodes to the *concatenated* bytes of the two merged
+// tokens. The rank table is keyed by that full byte sequence, so every merge
+// rule in the file is preserved (no first/last-byte folding, which is what
+// makes the count match tiktoken exactly).
 //
 // Algorithm (same as tiktoken's `Encoding.encode`):
-//   1. Pre-tokenize the text with the cl100k regex into chunks. Merges do
-//      NOT cross chunk boundaries — this is the key insight that makes the
-//      count match tiktoken exactly.
-//   2. For each chunk, UTF-8 encode to bytes, map through b2i to token
-//      ids, then greedily BPE-merge: at each step find the adjacent pair
-//      with the lowest rank (the rank of the *full* concatenated byte
-//      sequence of the pair), replace every occurrence with a fresh
-//      placeholder token, repeat until no pair has a rank.
-//   3. Sum the chunk token counts.
+// 1. Pre-tokenize the text with the cl100k regex into chunks. Merges do NOT
+//    cross chunk boundaries — this is the key insight that makes the count
+//    match tiktoken exactly.
+// 2. For each chunk, UTF-8 encode to bytes, map through b2i to token ids,
+//    then greedily BPE-merge: repeatedly merge the adjacent pair with the
+//    lowest rank (leftmost on ties), and stop once no adjacent pair is a
+//    merge rule.
+// 3. Sum the chunk token counts.
+//
+// Performance notes (vs. the naive "concat + Map.get for every pair in every
+// round" port): each adjacency caches its rank in a flat numeric array, so a
+// merge re-hashes only the two adjacencies it touches — O(n) Map lookups per
+// chunk instead of O(rounds·n) — and the min search is a tight numeric scan
+// with no string allocation. One occurrence is merged per round (tiktoken's
+// own loop), so the round count is bounded by n-1 and no artificial cap is
+// needed (the previous fixed cap of 512 rounds could silently truncate BPE on
+// chunks longer than ~512 bytes and overcount tokens). Rank-priority BPE is
+// confluent: merging one occurrence per round yields the same final token
+// sequence as merging all occurrences per round, so token counts are
+// unchanged.
 //
 // The pre-tokenization regex is the cl100k_base pattern from tiktoken's
 // openai_public.py, JS-adapted (no `(?i:…)`, no `++` atomic groups; the
 // matched text is identical at every position).
-
 import { readFileSync, existsSync } from 'node:fs';
 import { repoFile } from './paths.js';
 
@@ -48,66 +58,74 @@ interface Cl100kData {
 
 let instance: Cl100kEncoder | null = null;
 
-// Greedy BPE merge on a list of token ids (each base token is a single
-// byte value; merged tokens carry their full byte sequence). Returns the
-// final token count.
+/** Sentinel in the pair-rank table for "this adjacent pair is not a rule". */
+const NO_RANK = -1;
+
+// Greedy BPE merge on a list of token byte values (each base token is one
+// byte; merged tokens carry their full byte sequence). Returns the final
+// token count.
 //
-// rank: Map<base64 of A++B -> priority> — the key is exactly the b64 field
-// of the .tiktoken file, i.e. the FULL byte sequence of the merged pair.
+// rank: Map<latin1 byte sequence -> priority> — the key is exactly the
+// decoded b64 field of the .tiktoken file, i.e. the FULL byte sequence of the
+// merged pair.
 //
-// Performance: instead of re-building candidate keys from scratch every
-// step, each token caches the base64 of its byte sequence; a pair's key is
-// then the concatenation of the two halves (b64(A++) ++ b64(B) is NOT
-// b64(A||B) in general, so we concat the raw bytes first — cheap, since
-// most tokens are 1–4 bytes). The per-step scan is O(n) with a small
-// constant, which is the same complexity as tiktoken's own encoder.
+// Representation:
+//   cur[i]      token i's byte sequence as a latin1 string (one char per
+//               byte). Base tokens are the interned one-char strings, so
+//               building `cur` allocates nothing.
+//   pairRank[i] rank of the pair (cur[i], cur[i+1]), or NO_RANK.
+//               Invariant: pairRank.length === cur.length - 1.
+//
+// Each round merges the leftmost lowest-rank adjacency (exactly tiktoken's
+// loop). Only the two adjacencies touching the merge are re-hashed; the min
+// search is a plain scan over the packed SMI `pairRank` array. The loop ends
+// when no adjacency has a rank, i.e. after at most n-1 merges.
 function bpeMerge(ids: number[], rank: Map<string, number>): number {
-  if (ids.length <= 1) return ids.length;
-  // Each token is its raw byte sequence as a latin1 string (one char per byte).
-  // A pair key is a plain string concatenation — no Buffer allocation or base64
-  // encoding per adjacent pair per merge step — and the rebuild's equality
-  // check is one string comparison. Output is byte-for-byte the same merge
-  // order as before: lowest rank, leftmost tie-break, all equal pairs merged.
-  let cur: string[] = ids.map((id) => String.fromCharCode(id));
-  let guard = 0;
-  while (guard < 512) {
-    guard += 1;
-    let best: string | null = null;
+  const n = ids.length;
+  if (n <= 1) return n;
+
+  const cur: string[] = ids.map((id) => String.fromCharCode(id));
+
+  const pairRank: number[] = new Array(n - 1).fill(NO_RANK);
+  for (let i = 0; i + 1 < n; i += 1) {
+    const r = rank.get(cur[i] + cur[i + 1]);
+    if (r !== undefined) pairRank[i] = r;
+  }
+
+  for (;;) {
+    // Leftmost adjacency with the lowest rank.
     let bestRank = Infinity;
     let bestI = -1;
-    for (let i = 0; i + 1 < cur.length; i += 1) {
-      const pair = cur[i] + cur[i + 1];
-      const r = rank.get(pair);
-      if (r !== undefined && r < bestRank) {
+    const last = cur.length - 1;
+    for (let i = 0; i < last; i += 1) {
+      const r = pairRank[i];
+      if (r !== NO_RANK && r < bestRank) {
         bestRank = r;
-        best = pair;
         bestI = i;
       }
     }
-    if (best === null) break;
-    const merged = best;
-    const next: string[] = [];
-    let shrank = false;
-    for (let i = 0; i < cur.length; i += 1) {
-      if (i === bestI) {
-        next.push(merged);
-        i += 1;
-        shrank = true;
-        continue;
-      }
-      // A later identical pair: compare the concatenated byte sequences.
-      if (i + 1 < cur.length && cur[i] + cur[i + 1] === merged) {
-        next.push(merged);
-        i += 1;
-        shrank = true;
-        continue;
-      }
-      next.push(cur[i]);
+    if (bestI < 0) return cur.length; // no mergeable pair -> final count
+
+    // Merge the pair at bestI into one token.
+    const merged = cur[bestI] + cur[bestI + 1];
+    cur[bestI] = merged;
+    cur.splice(bestI + 1, 1);
+
+    // Retire the two stale adjacencies around the removed token, then insert
+    // the single new (merged, next) adjacency when a next token exists; this
+    // keeps the pairRank.length === cur.length - 1 invariant.
+    pairRank.splice(bestI, 2);
+    const next = cur[bestI + 1];
+    if (next !== undefined) {
+      const r = rank.get(merged + next);
+      pairRank.splice(bestI, 0, r === undefined ? NO_RANK : r);
     }
-    if (!shrank) break;
-    cur = next;
+    // The (previous, merged) adjacency changed as well.
+    if (bestI > 0) {
+      const r = rank.get(cur[bestI - 1] + merged);
+      pairRank[bestI - 1] = r === undefined ? NO_RANK : r;
+    }
   }
-  return cur.length;
 }
 
 export interface Cl100kEncodeInfo {
@@ -131,17 +149,20 @@ class Cl100kEncoder {
   constructor(data: Cl100kData) {
     // Byte -> base token id as a flat 256-entry table; ids are 0..255.
     this.b2i = new Int32Array(256).fill(-1);
-    for (const [k, v] of Object.entries(data.b2i)) {
+    for (const k in data.b2i) {
       const b = Number(k);
-      if (b >= 0 && b < 256) this.b2i[b] = Number(v);
+      if (b >= 0 && b < 256) this.b2i[b] = data.b2i[k];
     }
-    // Rank table keyed by the raw byte sequence (latin1 string), decoded once
-    // from the vendored base64 keys. No first/last-byte folding, so all 100256
-    // rules are preserved.
+
+    // Rank table keyed by the raw byte sequence (latin1 string), decoded
+    // once from the vendored base64 keys. No first/last-byte folding, so all
+    // 100256 rules are preserved. `for…in` avoids materializing 100k
+    // [key, value] pairs just to iterate them once.
     this.rank = new Map();
-    for (const [k, v] of Object.entries(data.rank)) {
-      this.rank.set(Buffer.from(k, 'base64').toString('latin1'), Number(v));
+    for (const k in data.rank) {
+      this.rank.set(Buffer.from(k, 'base64').toString('latin1'), data.rank[k]);
     }
+
     // The pre-tokenization regex, JS-adapted from the vendored pat.
     this.pat = new RegExp(data.pat, 'gu');
     this.chunkCache = new Map();
@@ -151,12 +172,13 @@ class Cl100kEncoder {
   encode(text: unknown): number {
     const s = String(text ?? '');
     if (!s.length) return 0;
-    this.pat.lastIndex = 0;
+    const re = this.pat;
+    re.lastIndex = 0;
     let total = 0;
-    let m;
-    while ((m = this.pat.exec(s))) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(s)) !== null) {
       total += this.chunkTokens(m[0]);
-      if (m.index === this.pat.lastIndex) this.pat.lastIndex += 1; // zero-width guard
+      if (m.index === re.lastIndex) re.lastIndex += 1; // zero-width guard
     }
     return total;
   }
@@ -167,15 +189,16 @@ class Cl100kEncoder {
     if (!s.length) {
       return { tokens: 0, chunkCount: 0, firstChunk: '', firstTokens: 0, lastChunk: '', lastTokens: 0 };
     }
-    this.pat.lastIndex = 0;
+    const re = this.pat;
+    re.lastIndex = 0;
     let total = 0;
     let chunkCount = 0;
     let firstChunk = '';
     let firstTokens = 0;
     let lastChunk = '';
     let lastTokens = 0;
-    let m;
-    while ((m = this.pat.exec(s))) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(s)) !== null) {
       const chunk = m[0];
       const n = this.chunkTokens(chunk);
       total += n;
@@ -186,16 +209,17 @@ class Cl100kEncoder {
       }
       lastChunk = chunk;
       lastTokens = n;
-      if (m.index === this.pat.lastIndex) this.pat.lastIndex += 1; // zero-width guard
+      if (m.index === re.lastIndex) re.lastIndex += 1; // zero-width guard
     }
     return { tokens: total, chunkCount, firstChunk, firstTokens, lastChunk, lastTokens };
   }
 
   /**
-   * Count tokens for one pre-tokenized chunk, memoized across requests. BPE is
-   * pure per chunk (merges never cross the regex boundary), so repeated JSON
-   * syntax, common words and unchanged transcript messages are free after the
-   * first pass. Very long chunks are not cached to keep the map bounded.
+   * Count tokens for one pre-tokenized chunk, memoized across requests. BPE
+   * is pure per chunk (merges never cross the regex boundary), so repeated
+   * JSON syntax, common words and unchanged transcript messages are free
+   * after the first pass. Very long chunks are not cached to keep the map
+   * bounded.
    */
   chunkTokens(chunk: string): number {
     const cached = this.chunkCache.get(chunk);
@@ -213,11 +237,17 @@ class Cl100kEncoder {
 
   _chunkCount(chunk: string): number {
     const bytes = Buffer.from(chunk, 'utf8');
+    const byteLen = bytes.length;
+    // 0- or 1-byte chunks cannot merge: the count is the byte count.
+    if (byteLen <= 1) return byteLen;
+
+    const b2i = this.b2i;
     const ids: number[] = [];
-    for (let i = 0; i < bytes.length; i += 1) {
-      const id = this.b2i[bytes[i]];
+    for (let i = 0; i < byteLen; i += 1) {
+      const id = b2i[bytes[i]];
       if (id >= 0) ids.push(id);
     }
+    if (ids.length <= 1) return ids.length;
     return bpeMerge(ids, this.rank);
   }
 }

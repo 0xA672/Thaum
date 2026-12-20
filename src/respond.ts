@@ -6,8 +6,11 @@ import { normalizeText, isDiffLike, firstFencedDiff, stripHarnessRef } from './n
 import { parseAny, sanitizeOps, hunkOld, hunkNew } from './diff-parser.js';
 import { parseIntent, isGreeting, greetingStreak, repeatStreak, NO_PROJECT_ROOT } from './intents.js';
 import {
-  planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls,
+  planCalls, buildReadCalls, buildDirectToolCall, canonicalPatch, classifyToolName, buildAskCalls, makeId,
 } from './tool-adapter.js';
+import { shellVerdict } from './shell-policy.js';
+import { detectTestCommand } from './test-runner.js';
+import { detectAuthIssue, classifyNetworkIssue, networkIssueHint, type NetworkIssue } from './world-knowledge.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting } from './sessions.js';
 import { anchorOps, verifyOps, candidateTexts, locate } from './anchors.js';
 import {
@@ -21,7 +24,7 @@ import { compactionPromptKind, isCompactionPrompt, buildCompactionSummary } from
 import { requestProjectRoot } from './manifest.js';
 import { remember, rejectedPaths } from './memory.js';
 import {
-  readVerdict, mutationKind, classifyFailure as verdictClassifyFailure,
+  readVerdict, mutationKind, structuredFlag, classifyFailure as verdictClassifyFailure,
   type ToolKind, type ToolVerdict,
 } from './verdict.js';
 import { analyzeFailures, type FailureInsight } from './feedback.js';
@@ -49,6 +52,15 @@ interface History {
   verifyDone?: boolean;
   fixAttempted?: boolean;
   preflightRead?: boolean;
+  /** True once a test-after-edit call was emitted in this turn. */
+  testAttempted?: boolean;
+  /** True once the test call's result has come back. */
+  testDone?: boolean;
+  testResult?: { status: 'passed' | 'failed' | 'unknown'; summary: string; command?: string } | null;
+  /** A clear authentication failure quoted from a command's output, if any. */
+  authIssue?: string | null;
+  /** A clear network failure classified from a command's output, if any. */
+  networkIssue?: NetworkIssue | null;
   [k: string]: any;
 }
 import { preImages } from './apply.js';
@@ -96,10 +108,10 @@ interface CachedMessageTokens extends Cl100kEncodeInfo {
 
 const MESSAGE_TOKEN_CACHE = createLru<CachedMessageTokens>(8192);
 
-function cachedMessageTokens(json: string): CachedMessageTokens {
+function cachedMessageTokens(json: string): { entry: CachedMessageTokens; hit: boolean } {
   const key = `${json.length}:${hashText(json)}`;
   const cached = MESSAGE_TOKEN_CACHE.get(key);
-  if (cached) return cached;
+  if (cached) return { entry: cached, hit: true };
   const info = encodeCl100kInfo(json);
   // Object serialization begins with `{"` and ends with `}` (possibly after a
   // quote/space inside the last string). A boundary adjustment below is only
@@ -112,7 +124,7 @@ function cachedMessageTokens(json: string): CachedMessageTokens {
     && /^ ?[^\s\p{L}\p{N}]+$/u.test(info.lastChunk);
   const entry = { ...info, safeBoundary };
   MESSAGE_TOKEN_CACHE.set(key, entry);
-  return entry;
+  return { entry, hit: false };
 }
 
 /**
@@ -123,19 +135,32 @@ function cachedMessageTokens(json: string): CachedMessageTokens {
  * chat/Responses/Anthropic message objects, and falls back to the full encode
  * for any unusual shape.
  */
-export function countMessageTokens(messages: unknown): number {
-  if (TOKENIZER === 'off') return countTokens(JSON.stringify(messages ?? []));
+export interface MessageTokenCount {
+  total: number;
+  /** Prompt tokens served from the message cache (0 on a first-seen transcript). */
+  cached: number;
+}
+
+export function countMessageTokensDetailed(messages: unknown): MessageTokenCount {
+  if (TOKENIZER === 'off') {
+    return { total: countTokens(JSON.stringify(messages ?? [])), cached: 0 };
+  }
   if (!Array.isArray(messages) || messages.length === 0) {
-    return countTokens(JSON.stringify(messages ?? []));
+    const json = JSON.stringify(messages ?? []);
+    const hit = TOKEN_CACHE.get(hashText(String(json ?? ''))) !== undefined;
+    const total = countTokens(json);
+    return { total, cached: hit ? total : 0 };
   }
   try {
     const infos: CachedMessageTokens[] = [];
+    let cached = 0;
     for (const message of messages) {
       const json = JSON.stringify(message);
-      if (typeof json !== 'string') return countTokens(JSON.stringify(messages));
-      const info = cachedMessageTokens(json);
-      if (!info.safeBoundary) return countTokens(JSON.stringify(messages));
-      infos.push(info);
+      if (typeof json !== 'string') return { total: countTokens(JSON.stringify(messages)), cached: 0 };
+      const { entry, hit } = cachedMessageTokens(json);
+      if (!entry.safeBoundary) return { total: countTokens(JSON.stringify(messages)), cached: 0 };
+      infos.push(entry);
+      if (hit) cached += entry.tokens;
     }
     let total = 0;
     for (let i = 0; i < infos.length; i += 1) {
@@ -151,12 +176,16 @@ export function countMessageTokens(messages: unknown): number {
     }
     const last = infos[infos.length - 1];
     total += encodeCl100kChunk(`${last.lastChunk}]`) - last.lastTokens;
-    return total;
+    return { total, cached: Math.min(cached, total) };
   } catch {
     // Preserve countTokens()'s chars/4 fallback if the vendored encoder cannot
     // load, and let countTokens emit the warning.
-    return countTokens(JSON.stringify(messages));
+    return { total: countTokens(JSON.stringify(messages)), cached: 0 };
   }
+}
+
+export function countMessageTokens(messages: unknown): number {
+  return countMessageTokensDetailed(messages).total;
 }
 
 const PARSE_CACHE = createLru(Number(process.env.SYMBOLIC_CACHE_SIZE || 64));
@@ -235,6 +264,8 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyIds: string[] = [];
   const repairIds: string[] = [];
   const fixIds: string[] = [];
+  const testIds: string[] = [];
+  const rawResultsById = new Map<string, WireMessage>();
   let lastToolCallCount = 0;
   let mutatingCallCount = 0;
   let editsAfterUser = false;
@@ -258,6 +289,7 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
         if (idKind === 'verifyRead') verifyIds.push(id);
         if (idKind === 'repairRead' || idKind === 'repairEdit') repairIds.push(id);
         if (idKind === 'verifyFix') fixIds.push(id);
+        if (idKind === 'testCheck') testIds.push(id);
         const call = { id, name, kind, args, index: i };
         if (mutatesCall(call) && i > lastUserIdx) {
           mutatingCallCount += 1;
@@ -269,8 +301,9 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     }
   });
 
-  for (const { id, text } of toolMsgs) {
+  for (const { m, id, text } of toolMsgs) {
     resultsById.set(id, text);
+    rawResultsById.set(id, m);
     const call = callById.get(id);
     if (call?.kind !== 'read') continue;
     const p = pathOf(call.args);
@@ -364,6 +397,29 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
   const verifyDone = !!verifyIds.length && hasResults(verifyIds);
   const repairAttempted = mutatingCalls.some((c) => callIdKind(c.id) === 'repairEdit');
   const fixAttempted = fixIds.length > 0;
+  const testAttempted = testIds.length > 0;
+  const testDone = testAttempted && hasResults(testIds);
+  let testResult: History['testResult'] = null;
+  if (testDone) {
+    const lastTestId = testIds[testIds.length - 1]!;
+    const raw = rawResultsById.get(lastTestId);
+    const call = callById.get(lastTestId);
+    const command = call?.args?.command ? String(call.args.command) : undefined;
+    testResult = { ...classifyTestOutput(resultsById.get(lastTestId) ?? '', structuredFlag(raw)), command };
+  }
+  // Authentication failures are the user's to resolve (login / token refresh).
+  // Scan command-like outputs with strict patterns so a grep result that merely
+  // mentions OAuth does not look like a failed login.
+  let authIssue: string | null = null;
+  let networkIssue: NetworkIssue | null = null;
+  for (const { m, id, text } of toolMsgs) {
+    const call = callById.get(id);
+    const kind = String(call?.kind || '');
+    const name = String(call?.name || '');
+    if (!(kind === 'bash' || /bash|shell|exec|publish|auth|push/i.test(name))) continue;
+    if (!authIssue) authIssue = detectAuthIssue(text) || detectAuthIssue(String(m?.content ?? ''));
+    if (!networkIssue) networkIssue = classifyNetworkIssue(text) || classifyNetworkIssue(String(m?.content ?? ''));
+  }
 
   const unresolved = failures.filter((f) => {
     const idx = callById.get(f.id ?? '')?.index ?? -1;
@@ -407,6 +463,11 @@ function analyzeHistory(messages: readonly WireMessage[]): History {
     verifyDone,
     repairAttempted,
     fixAttempted,
+    testAttempted,
+    testDone,
+    testResult,
+    authIssue,
+    networkIssue,
     mutatingCallCount,
     successfulMutations,
     mutatedPaths,
@@ -479,9 +540,24 @@ function shortEcho(text: unknown): string {
   return first.replace(/^(?:please\s+)/i, '').trim().slice(0, 80);
 }
 
+function authNoteText(hist: History): string {
+  if (!hist.authIssue) return '';
+  return `\nAuthentication required: ${hist.authIssue}. Log in or refresh the credentials/token in your own shell or CI, then retry — I never read or pass tokens (ask \`how do I authenticate?\`).`;
+}
+
+function networkNoteText(hist: History): string {
+  if (!hist.networkIssue) return '';
+  return `\nNetwork issue: ${hist.networkIssue.excerpt} — ${networkIssueHint(hist.networkIssue.kind)} Ask \`network help\` for the full DNS/proxy/TLS checklist.`;
+}
+
+/** Combined follow-up notes for auth and network failures found in tool output. */
+function turnIssueNotes(hist: History): string {
+  return `${authNoteText(hist)}${networkNoteText(hist)}`;
+}
+
 function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const f = hist.failures[0];
-  if (!f) return 'A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.';
+  if (!f) return `A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.${turnIssueNotes(hist)}`;
   const ins = feedback[0];
   const where = f.path ? ` on ${f.path}` : null;
   const map: Record<string, string[]> = {
@@ -513,7 +589,7 @@ function failureText(hist: History, feedback: FailureInsight[] = []): string {
           ? `Why no retry: ${ins.rationale}`
           : `Next: ${ins.rationale}`)
     : `Next: ${next}.`;
-  return `${head}${others}\n${tail}`;
+  return `${head}${others}\n${tail}${turnIssueNotes(hist)}`;
 }
 
 /** One line per touched file, so "8 changes" is never a mystery. */
@@ -537,10 +613,50 @@ function refusalText(refused: ReadonlyArray<{ path?: string | null; reason: stri
   return `the read result for ${paths.join(', ')} looks truncated, so it cannot anchor or verify this edit. Read ${which} again with offset/limit and re-send the change`;
 }
 
+export interface TestOutcome {
+  status: 'passed' | 'failed' | 'unknown';
+  summary: string;
+}
+
+/**
+ * Read a test command's output as a verdict. A structured error flag is
+ * believed outright; otherwise explicit failure markers (nonzero exit code,
+ * failure counts above zero, FAIL/not-ok lines, stack traces) decide, and
+ * pass markers decide success. Anything else is reported as `unknown`, never
+ * as a pass.
+ */
+export function classifyTestOutput(content: unknown, isError?: boolean | null): TestOutcome {
+  const text = String(content ?? '');
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  let summary = lines.slice(-6).join(' | ');
+  if (summary.length > 400) summary = `${summary.slice(0, 397)}…`;
+  const failed = isError === true
+    || /(?:^|\n)\s*exit code[:\s]+[1-9]/i.test(text)
+    || /\b[1-9]\d*\s+(?:failed|failing|failures?|errors?)\b/i.test(text)
+    || /\b(?:failures?|failed):\s*[1-9]/i.test(text)
+    || /\b(?:FAIL|FAILED|FAILURES)\b/.test(text)
+    || /^not ok\b/m.test(text)
+    || /(?:AssertionError|Traceback \(most recent call last\)|panicked at|npm ERR!|error TS\d+)/.test(text);
+  if (failed) return { status: 'failed', summary };
+  const passed = isError === false
+    || /\b(?:all\s+)?tests?\s+pass(?:ed|ing)?\b/i.test(text)
+    || /\b[1-9]\d*\s+pass(?:ed|ing)?\b/i.test(text)
+    || /(?:^|\n)\s*ok\b/m.test(text)
+    || /\bPASS\b/.test(text);
+  return { status: passed ? 'passed' : 'unknown', summary };
+}
+
+function testResultLine(tr: NonNullable<History['testResult']>): string {
+  const label = tr.status === 'passed' ? 'Tests passed' : tr.status === 'failed' ? 'Tests failed' : 'Tests ran (outcome unknown)';
+  const cmd = tr.command ? ` (\`${tr.command}\`)` : '';
+  const detail = tr.summary ? ` — ${tr.summary}` : '';
+  return `${label}${cmd}${detail}`;
+}
+
 function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   if (hist.errored) return failureText(hist, feedback);
   if (!hist.successfulMutations) {
-    return 'No changes were applied. Nothing in the last message needed an edit — send a diff or a command like `help`.';
+    return `No changes were applied. Nothing in the last message needed an edit — send a diff or a command like \`help\`.${turnIssueNotes(hist)}`;
   }
   const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
   const files = paths.length;
@@ -551,7 +667,8 @@ function terminalText(hist: History, feedback: FailureInsight[] = []): string {
     : files > 1
       ? `Applied ${plural(n, 'change')} across ${files} files.`
       : `Applied ${plural(n, 'change')}.`;
-  return `${head}${touchedSummary(hist)}`;
+  const body = `${head}${touchedSummary(hist)}`;
+  return `${hist.testResult ? `${body}\n${testResultLine(hist.testResult)}` : body}${turnIssueNotes(hist)}`;
 }
 
 function withWarnings(text: string, warnings: readonly string[] | null | undefined): string {
@@ -850,7 +967,8 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   const lastUserMessage = [...messages].reverse().find((m) => m?.role === 'user');
   const compactionKind = lastUserMessage ? compactionPromptKind(textOf(lastUserMessage)) : null;
   if (compactionKind) {
-    const inTokens = countMessageTokens(messages);
+    const tokens = countMessageTokensDetailed(messages);
+    const inTokens = tokens.total;
     return textResult(buildCompactionSummary(messages, compactionKind), {
       model,
       source: 'user',
@@ -859,6 +977,8 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       ops: 0,
       warnings: [],
       inTokens,
+      cachedTokens: tokens.cached,
+      cacheHitRate: inTokens > 0 ? tokens.cached / inTokens : 0,
       outTokens: 0,
       cache: 'MISS',
       variant,
@@ -887,11 +1007,15 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     canRead: hasReadTool,
     attempted: !!hist.repairAttempted,
   });
-  const inTokens = countMessageTokens(messages);
+  const tokens = countMessageTokensDetailed(messages);
+  const inTokens = tokens.total;
   runOpts.inTokens = inTokens;
   runOpts.modelId = model;
   const meta: DecisionMeta = {
-    model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens, cache: cached ? 'HIT' : 'MISS', outTokens: 0, variant,
+    model, source, format: 'unknown', intent: 'unknown', ops: 0, warnings, inTokens,
+    cachedTokens: tokens.cached,
+    cacheHitRate: inTokens > 0 ? tokens.cached / inTokens : 0,
+    cache: cached ? 'HIT' : 'MISS', outTokens: 0, variant,
     context: contextOf(inTokens, opts, model),
     // The harness's own verdicts for every call in this turn. They travel in
     // the meta so the boundary can count them in the ledger: a rejected edit
@@ -1196,6 +1320,34 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
         }
       }
     }
+    // Optional test-after-edit turn: once the edit landed (and after any
+    // read-back verify), run the project's own test command through the
+    // harness's bash tool. The result is reported on the terminal turn.
+    if (opts.testAfterEdit && !hist.testAttempted && !hist.fixAttempted && (hist.successfulMutations ?? 0) > 0 && !hist.errored) {
+      const testRoot = runOpts.rootUnavailable ? null : (runOpts.root || null);
+      const testInfo = detectTestCommand(testRoot, runOpts);
+      if (!testInfo) {
+        warnings.push('test-after-edit is on but no test command could be detected; set testCommand (thaum.json / SYMBOLIC_TEST_COMMAND) or send X-Symbolic-Test-Command');
+      } else {
+        const refusal = shellVerdict(testInfo.command);
+        if (refusal) {
+          warnings.push(`test-after-edit refused \`${testInfo.command}\`: ${refusal}`);
+        } else {
+          const call = buildDirectToolCall({ kind: 'bash', values: { command: testInfo.command } }, tools, warnings, runOpts);
+          if (call) {
+            warnings.push(`test-after-edit: running \`${testInfo.command}\` (${testInfo.source})`);
+            return toolsResult([{ ...call, id: makeId(CallIdPrefix.testCheck) }], {
+              ...meta,
+              format: 'test-run',
+              ops: 0,
+              strategy: 'test-after-edit',
+              testCommand: testInfo.command,
+              testSource: testInfo.source,
+            }, inTokens);
+          }
+        }
+      }
+    }
     if ((hist.successfulMutations ?? 0) > 0 && !hist.errored) {
       // Confirm only what the harness said landed. A patch of three hunks whose
       // second one was rejected is confirmed for the two that arrived, so undo
@@ -1264,6 +1416,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       text = shortEcho(norm.text);
     } else {
       const ir = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
+      if (Array.isArray(ir.warnings) && ir.warnings.length) warnings.push(...ir.warnings);
       meta.intent = ir.intent;
       if (ir.intent === 'ping') {
         const sessionKey = opts.sessionId || 'default';
@@ -1285,6 +1438,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   let intentResult = null;
   if (!askOps && !ops.length) {
     intentResult = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
+    if (Array.isArray(intentResult.warnings) && intentResult.warnings.length) warnings.push(...intentResult.warnings);
     meta.intent = intentResult.intent;
     // Repeated greeting in the main path: use the dry ladder entry from messages.
     if (intentResult.intent === 'ping') {

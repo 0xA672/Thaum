@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseIntent, isGreeting, greetingStreak, canonicalPongReply, GREETING_LADDER, GREETING_CAP, shellVerdict } from '../src/intents.js';
 import { resetPending } from '../src/pending.js';
-import { resetHistory } from '../src/history.js';
+import { resetHistory, rememberApplied } from '../src/history.js';
 import { setUndoneGreeting, takeUndoneGreeting, clearUndoneGreeting, clearSessions, resetSessions } from '../src/sessions.js';
 import { config } from '../src/config.js';
 import { normalizeText } from '../src/normalize.js';
@@ -504,4 +504,43 @@ test('two separate undo-a-hi cycles each trigger the egg once', () => {
   // A third set and consume also works — each cycle is independent.
   setUndoneGreeting(session);
   assert.equal(takeUndoneGreeting(session), true);
+});
+
+test('conversational turns answer naturally without a model', () => {
+  const identity = run('who are you');
+  assert.equal(identity.intent, 'identity');
+  assert.match(identity.reply!, /deterministic, zero-model symbolic engine/);
+
+  const capabilities = run('what can you do?');
+  assert.equal(capabilities.intent, 'capabilities');
+  assert.match(capabilities.reply!, /exact arithmetic/);
+
+  assert.equal(run('thanks!').intent, 'thanks');
+  assert.equal(run('再见').intent, 'bye');
+});
+
+test('reuse the previous edit on another file', () => {
+  resetHistory();
+  rememberApplied('replace "old" with "new" in src/a.ts', [{
+    kind: 'update',
+    path: 'src/a.ts',
+    hunks: [{ changes: [{ type: 'del', text: 'old' }, { type: 'add', text: 'new' }], header: null, startOld: null, startNew: null }],
+  }]);
+  const en = run('apply the same edit to src/b.ts');
+  assert.equal(en.intent, 'reuse-previous-edit');
+  const op = en.ops[0]!;
+  assert.equal(op.kind, 'update');
+  assert.equal(op.path, 'src/b.ts');
+  assert.equal(hunkOld(hunksOf(op)[0]), 'old');
+  assert.equal(hunkNew(hunksOf(op)[0]), 'new');
+  assert.equal(run('do the same in src/c.js').ops[0]!.path, 'src/c.js');
+  assert.equal(run('同样的修改应用到 src/d.ts').ops[0]!.path, 'src/d.ts');
+  const asks = run('apply the same edit');
+  assert.equal(asks.intent, 'reuse-previous-edit');
+  assert.match(asks.reply!, /Which file/);
+
+  resetHistory();
+  const none = run('apply the same edit to src/b.ts');
+  assert.equal(none.intent, 'reuse-previous-edit');
+  assert.match(none.reply!, /no previous edit/);
 });

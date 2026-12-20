@@ -30,7 +30,7 @@ export type CalcResult =
   | { ok: true; text: string }
   | {
     ok: false;
-    reason: 'div-by-zero' | 'malformed' | 'limit' | 'equation';
+    reason: 'div-by-zero' | 'malformed' | 'limit' | 'equation' | 'unsupported';
     text: string;
   };
 
@@ -45,6 +45,7 @@ const MAX_PAREN_DEPTH = 100;
 type Tok =
   | { t: 'num'; v: string }
   | { t: 'op'; o: string }
+  | { t: 'pct' }
   | { t: 'lp' }
   | { t: 'rp' };
 
@@ -84,7 +85,35 @@ export interface CalcShape {
   equation: boolean;
 }
 
-const CALC_BODY_RE = /^[0-9+\-*/×÷−(). ]+$/;
+const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％]+$/;
+
+/** Maximum absolute integer exponent accepted by `^` / `**`. */
+const MAX_EXPONENT = 1000;
+
+/**
+ * Strip a natural-language wrapper around an arithmetic question:
+ * "what is 2+2", "what's 15% of 200?", "calculate (3+4)*2", "how much is 1/3",
+ * Chinese "计算 2+3" / "帮我算一下 5*6". Only the request prefix is removed;
+ * the body must still pass the arithmetic charset gate, so prose about a
+ * project or a command is never captured.
+ */
+function stripCalcWrapper(s: string): string {
+  const en = /^(?:please\s+)?(?:(?:what(?:['’]s|\s+is)|whats|how\s+much\s+(?:is|does)|how\s+many\s+is|calculate|compute|evaluate|work\s+out|solve)\s+)(?:the\s+)?(?:result\s+of\s+|value\s+of\s+|answer\s+(?:to|of)\s+)?/i;
+  const zh = /^(?:请问)?(?:帮我)?(?:计算|算一下|算算|求|解)\s*/u;
+  const m = en.exec(s) || zh.exec(s);
+  if (m && m[0].length < s.length) return s.slice(m[0].length).trim();
+  return s;
+}
+
+/** Normalise percentage phrasing ("15% of 200", "15 percent of 200", "200的15%") to operators. */
+function normalizePercentWords(s: string): string {
+  let out = s.replace(/％/g, '%');
+  out = out.replace(/(\d(?:\.\d+)?)\s*percent\s+of\s+/gi, '$1% * ');
+  out = out.replace(/(\d(?:\.\d+)?)\s*%\s*of\s+/gi, '$1% * ');
+  out = out.replace(/(\d+(?:\.\d+)?)\s*的\s*(\d+(?:\.\d+)?)\s*%/g, '$1 * $2%');
+  out = out.replace(/(\d+(?:\.\d+)?)\s*%\s*的\s*/g, '$1% * ');
+  return out;
+}
 
 /** Chinese trailing marker: 等于几 / 等于多少, optionally followed by ? / ？. */
 const ZH_TERMINATOR_RE = /(等于\s*(?:多少|几)\s*[?？]?)$/;
@@ -129,7 +158,13 @@ export function calcExpression(input: unknown): CalcShape | null {
     s = s.slice(prefix[0].length);
   } else if (/^calc$/i.test(s)) {
     return null;
+  } else {
+    // Natural-language arithmetic questions: "what is 2+2", "calculate 15% of
+    // 200", "how much is 1/3", "计算 2+3". Only the request wrapper is removed;
+    // the body still has to pass the arithmetic charset below.
+    s = stripCalcWrapper(s);
   }
+  s = normalizePercentWords(s);
 
   // Collapse all whitespace (including newlines) to single spaces so the whole
   // message is one expression line. Fullwidth digits/operators stay as-is:
@@ -197,10 +232,10 @@ export function calcExpression(input: unknown): CalcShape | null {
 
   // Bare expression body: charset gate (letters, commas, paths, fullwidth
   // digits fail it), then the digit+operator requirement, then the date
-  // check.
-  if (!/^[0-9+\-*/×÷−(). ]+$/.test(body)) return null;
+  // check. A trailing percent sign is an operator too.
+  if (!/^[0-9+\-*/×÷−(). %^％]+$/.test(body)) return null;
   if (!/[0-9]/.test(body)) return null;
-  if (!/[+\-*/×÷−]/.test(body)) return null;
+  if (!/[+\-*/×÷−^%％]/.test(body)) return null;
   if (isDateLike(body)) return null;
 
   return { expr: body, rhs: null, terminator, equation: false };
@@ -319,6 +354,9 @@ function evaluateExprOnly(expr: string): CalcResult & { value?: CalcValue | null
   if (parsed.err === 'malformed') {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
   }
+  if (parsed.err === 'unsupported') {
+    return { ok: false, reason: 'unsupported', text: `Unsupported arithmetic operation in "${truncate(expr)}": only integer exponents are exact here.` };
+  }
   if (!parsed.value) {
     return { ok: false, reason: 'malformed', text: `Malformed arithmetic expression: "${truncate(expr)}".` };
   }
@@ -370,10 +408,31 @@ function tokenize(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
       i += 1;
       continue;
     }
+    if (c === '*' && expr[i + 1] === '*') {
+      ops += 1;
+      if (ops > MAX_OPS) return LIMIT;
+      toks.push({ t: 'op', o: '^' });
+      i += 2;
+      continue;
+    }
     if (c === '*' || c === '×') {
       ops += 1;
       if (ops > MAX_OPS) return LIMIT;
       toks.push({ t: 'op', o: '*' });
+      i += 1;
+      continue;
+    }
+    if (c === '^') {
+      ops += 1;
+      if (ops > MAX_OPS) return LIMIT;
+      toks.push({ t: 'op', o: '^' });
+      i += 1;
+      continue;
+    }
+    if (c === '%' || c === '％') {
+      ops += 1;
+      if (ops > MAX_OPS) return LIMIT;
+      toks.push({ t: 'pct' });
       i += 1;
       continue;
     }
@@ -430,6 +489,23 @@ function negR(a: CalcValue): CalcValue {
   return reduce(-a.num, a.den);
 }
 
+/** Exact integer power with a bounded exponent; negative exponents invert. */
+function powR(base: CalcValue, exp: CalcValue): CalcValue | { err: ParseErr } {
+  if (exp.den !== 1n) return { err: 'unsupported' };
+  let e = exp.num;
+  if (e > BigInt(MAX_EXPONENT) || e < -BigInt(MAX_EXPONENT)) return { err: 'limit' };
+  if (e === 0n) return { num: 1n, den: 1n };
+  if (base.num === 0n && e < 0n) return { err: 'div-by-zero' };
+  const negative = e < 0n;
+  if (negative) e = -e;
+  const n = e as bigint;
+  const num = base.num ** n;
+  const den = base.den ** n;
+  const value = negative ? { num: den, den: num } : { num, den };
+  // Negative base with an odd/even exponent is already handled by `**`.
+  return reduce(value.num, value.den);
+}
+
 function parseNumber(v: string): CalcValue {
   const sign = v.startsWith('-') ? -1n : 1n;
   const unsigned = v.replace(/^[+-]/, '');
@@ -446,7 +522,7 @@ function parseNumber(v: string): CalcValue {
   return reduce(sign * num, den);
 }
 
-type ParseErr = 'limit' | 'malformed' | 'div-by-zero' | null;
+type ParseErr = 'limit' | 'malformed' | 'div-by-zero' | 'unsupported' | null;
 
 function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
   let pos = 0;
@@ -502,7 +578,35 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
       // A binary op where a factor is expected: e.g. "1 + + " or "()*".
       return { err: 'malformed' };
     }
-    return parsePrimary();
+    return parsePower();
+  }
+
+  // Right-associative `^`: 2^3^2 = 2^(3^2). The exponent may carry a unary
+  // sign (2^-2 = 1/4).
+  function parsePower(): CalcValue | { err: ParseErr } {
+    const base = parsePercent();
+    if ('err' in base) return base;
+    const t = peek();
+    if (t && t.t === 'op' && t.o === '^') {
+      pos += 1;
+      const exp = parseFactor();
+      if ('err' in exp) return exp;
+      return powR(base, exp);
+    }
+    return base;
+  }
+
+  // Postfix percent: `15%` is exactly 15/100. Chains (50%%) halve twice.
+  function parsePercent(): CalcValue | { err: ParseErr } {
+    let value = parsePrimary();
+    if ('err' in value) return value;
+    while (peek()?.t === 'pct') {
+      pos += 1;
+      const q = divR(value, { num: 100n, den: 1n });
+      if (q === null) return { err: 'div-by-zero' };
+      value = q;
+    }
+    return value;
   }
 
   function parsePrimary(): CalcValue | { err: ParseErr } {
@@ -548,6 +652,8 @@ function echo(toks: Tok[]): string {
       out += '(';
     } else if (t.t === 'rp') {
       out += ')';
+    } else if (t.t === 'pct') {
+      out += '%';
     } else {
       const isUnary = prev === null || prev.t === 'lp' || prev.t === 'op';
       out += isUnary ? (t.o === '-' ? '-' : t.o) : ` ${t.o} `;

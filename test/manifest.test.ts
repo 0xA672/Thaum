@@ -409,3 +409,24 @@ test('a monorepo root manifest is qualified by the sampled source tree', () => {
   assert.match(stack, /Source sample \(5 files\): C\+\+ 2, C 1\./);
   assert.match(stack, /Build files below the root: CMakeLists\.txt in 1 directory \(llvm\)/);
 });
+
+test('description questions answer from declared description and README', () => {
+  const dir = tempDir('thaum-desc-');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({
+    name: 'demo-app', version: '1.0.0', description: 'A tiny demo.',
+  }));
+  writeFileSync(join(dir, 'README.md'), '# Demo\n\n[![badge](x)](y)\n\nA tiny demo project for testing.\n');
+  assert.equal(manifestQuestionKind('what does this project do?'), 'description');
+  assert.equal(manifestQuestionKind('describe this project'), 'description');
+  assert.equal(manifestQuestionKind('这个项目是做什么的'), 'description');
+  assert.equal(manifestQuestionKind('这个项目用什么语言写的？'), 'stack');
+
+  const reply = describeProjectManifests(dir, 'description');
+  assert.match(reply, /A tiny demo\./);
+  assert.match(reply, /README: A tiny demo project for testing\./);
+
+  const intent = parseIntent('what does this project do?', { root: dir });
+  assert.equal(intent.intent, 'manifest');
+  assert.match(intent.reply!, /A tiny demo/);
+  assert.doesNotMatch(intent.reply!, /not a reasoning model/);
+});

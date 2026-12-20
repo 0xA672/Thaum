@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { stripHarnessRef } from './normalize.js';
 import type { Opts } from './types.js';
 
-export type ManifestQuestionKind = 'stack' | 'package' | 'tsconfig' | 'dependencies' | 'scripts' | 'all';
+export type ManifestQuestionKind = 'stack' | 'package' | 'tsconfig' | 'dependencies' | 'scripts' | 'description' | 'all';
 type ManifestKind = 'json' | 'jsonc' | 'toml' | 'text';
 
 interface ManifestFile {
@@ -61,7 +61,11 @@ export function manifestQuestionKind(input: unknown): ManifestQuestionKind | nul
   const text = stripHarnessRef(String(input ?? '')).trim();
   if (!text) return null;
   const clean = text.replace(/\s+/g, ' ');
-  const questionCue = QUESTION_START.test(clean) || /\?\s*$/.test(clean) || SHORT_TOPIC.test(clean);
+  const questionCue = QUESTION_START.test(clean)
+    || /[?？]\s*$/.test(clean)
+    || SHORT_TOPIC.test(clean)
+    || /(?:什么|怎么|如何|哪个|哪些|吗|呢)[的]?\s*[?？。.!！]?\s*$/u.test(clean)
+    || /(?:做什么|干什么|干嘛|介绍(?:一下)?)/u.test(clean);
   if (!questionCue) return null;
 
   const projectContext = /\b(?:this|the|your|our)\s+(?:project|repo(?:sitory)?|codebase|app|package)\b|\b(?:package\.json|npm|node)\b/i.test(clean);
@@ -70,6 +74,10 @@ export function manifestQuestionKind(input: unknown): ManifestQuestionKind | nul
     || /\b(?:typescript|ts)\s+(?:config(?:uration)?|settings?|compiler\s+options?)\b/i.test(clean)
     || /\bcompiler\s*options?\b/i.test(clean);
   const mentionsManifest = /\bproject\s+manifests?\b|\bmanifests?\b/i.test(clean);
+  const mentionsDescription = /\bwhat\s+(?:does|do)\s+(?:the\s+|this\s+|your\s+|our\s+)?(?:project|repo(?:sitory)?|codebase|app|package)\s+do(?:es)?\b/i.test(clean)
+    || /\bwhat(?:['’]s|\s+is)\s+(?:the\s+|this\s+|your\s+|our\s+)?(?:project|repo(?:sitory)?|codebase|app|package)\s+(?:about|for)\b/i.test(clean)
+    || /\b(?:describe|introduce)\s+(?:the\s+|this\s+|your\s+|our\s+)?(?:project|repo(?:sitory)?|codebase|app|package)\b/i.test(clean)
+    || /(?:这个)?项目(?:是)?(?:做什么|干什么|干嘛)|项目介绍|介绍一下(?:这个)?项目/u.test(clean);
   const mentionsDependencies = /\b(?:devdependencies|peer\s+dependencies|optional\s+dependencies|dev\s+dependencies)\b/i.test(clean)
     || (/\bdependencies\b/i.test(clean)
       && (projectContext || /^(?:what|which|list|show|tell|describe)\b.*\bdependencies\b/i.test(clean)))
@@ -86,7 +94,8 @@ export function manifestQuestionKind(input: unknown): ManifestQuestionKind | nul
     || /\bhow\s+(?:do\s+i|to|can\s+i)\s+(?:build|run\s+tests?|test|start)\s+(?:this|the)\s+(?:project|repo(?:sitory)?|app|package)\b/i.test(clean);
 
   const mentionsStack = !STACK_TRACE.test(clean) && (
-    /\btech(?:nology)?\s+stack\b/i.test(clean)
+    (/(?:技术栈|什么语言|用什么语言|什么框架|什么依赖|用的什么)/u.test(clean) && /项目/u.test(clean))
+    || /\btech(?:nology)?\s+stack\b/i.test(clean)
     || /\bwhat(?:['’]s|\s+(?:is|are))?\s+(?:the\s+)?(?:project\s+)?stack\b/i.test(clean)
     || (/\bstack\b/i.test(clean) && /\b(?:this|the)\s+(?:project|repo(?:sitory)?|codebase|app|package)\b/i.test(clean))
     || (/\b(?:built|written|implemented|made)\s+with\b/i.test(clean)
@@ -98,6 +107,7 @@ export function manifestQuestionKind(input: unknown): ManifestQuestionKind | nul
     || /\bpackage\s+manager\b/i.test(clean)
   );
 
+  if (mentionsDescription) return 'description';
   if (mentionsPackage && mentionsTsconfig) return 'all';
   if (mentionsPackage) {
     if (mentionsDependencies) return 'dependencies';
@@ -774,7 +784,7 @@ function probeProjectTree(base: string): TreeProbe {
       }
       if (!entry.isFile()) continue;
       files += 1;
-      const rel = relative(base, join(dir, entry.name)) || entry.name;
+      const rel = relative(base, join(dir, entry.name)).replace(/\\/g, '/') || entry.name;
       if (BUILD_FILE_NAMES.has(entry.name)) {
         const list = builds.get(entry.name) ?? [];
         list.push(rel);
@@ -856,6 +866,84 @@ function noManifest(base: string, focus: ManifestQuestionKind): string {
   return `No recognized project manifest found in ${base}.\nLooked for: ${looked}.`;
 }
 
+/**
+ * The opening prose of a README (front matter, badges, images, code fences and
+ * HTML stripped). Literal excerpt, never generated: the caller can check it.
+ */
+function readmeSummary(base: string): string | null {
+  for (const name of ['README.md', 'README.markdown', 'README.txt', 'readme.md', 'Readme.md']) {
+    const file = join(base, name);
+    if (!existsSync(file)) continue;
+    try {
+      const raw = readFileSync(file, 'utf8').slice(0, 65536);
+      const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+      let heading = '';
+      const para: string[] = [];
+      for (const line of body.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) { if (para.length) break; continue; }
+        if (/^#{1,6}\s+/.test(t)) {
+          if (!heading) { heading = t.replace(/^#{1,6}\s+/, '').trim(); continue; }
+          if (para.length) break;
+          continue;
+        }
+        if (/^(!\[|\[!\[|<|\||```|~~~|<!--)/.test(t)) continue;
+        if (/^[-=]{3,}$/.test(t)) continue;
+        para.push(t.replace(/^>\s*/, ''));
+        if (para.join(' ').length > 320) break;
+      }
+      let summary = para.join(' ')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/[*_`]/g, '')
+        .trim();
+      if (summary.length > 400) summary = `${summary.slice(0, 397)}…`;
+      if (!summary && heading) summary = heading;
+      if (summary) return summary;
+    } catch { /* unreadable README: keep looking */ }
+  }
+  return null;
+}
+
+/** Answer "what does this project do?" from declared descriptions and README. */
+function descriptionSummary(base: string): string {
+  const parts: string[] = [];
+  const seen: string[] = [];
+  const add = (text: string) => {
+    if (text && !seen.includes(text)) { seen.push(text); parts.push(text); }
+  };
+
+  try {
+    const pkgFile = MANIFESTS.find((f) => f.name === 'package.json')!;
+    const load = loadManifest(base, pkgFile);
+    if (load.status === 'ok') {
+      const data = load.data as Record<string, unknown>;
+      const name = asString(data.name);
+      const version = asString(data.version);
+      const desc = asString(data.description);
+      if (desc) {
+        const label = name ? `"${name}"${version ? ` ${version}` : ''}` : 'This project';
+        add(`${label}: ${desc}`);
+      }
+    }
+  } catch { /* ignore */ }
+
+  for (const [name, section] of [['Cargo.toml', 'package'], ['pyproject.toml', 'project'], ['lakefile.toml', 'package']] as const) {
+    const file = join(base, name);
+    if (!existsSync(file)) continue;
+    try {
+      const raw = readFileSync(file, 'utf8');
+      const desc = tomlString(tomlBlock(tomlBlocks(raw), section), 'description');
+      if (desc) add(`${name} description: ${desc}`);
+    } catch { /* ignore */ }
+  }
+
+  const readme = readmeSummary(base);
+  if (readme) add(`README: ${readme}`);
+
+  if (parts.length) return parts.join(' ');
+  return `I found no project description in ${base}.\nLooked for a description in package.json, Cargo.toml, pyproject.toml and README.md.`;
+}
+
 /* --------------------------------- public --------------------------------- */
 
 /**
@@ -877,6 +965,7 @@ export function describeProjectManifests(
     const summary = stackSummary(base);
     return summary || noManifest(base, focus);
   }
+  if (focus === 'description') return descriptionSummary(base);
   const lines: string[] = [];
 
   for (const file of MANIFESTS) {

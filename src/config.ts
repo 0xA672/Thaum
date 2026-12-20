@@ -66,6 +66,10 @@ export const config: Opts = {
   preflightRead: bool(pick('SYMBOLIC_PREFLIGHT_READ', false), false),
   // After tool results, read the touched files back and confirm the patch landed.
   verify: bool(pick('SYMBOLIC_VERIFY', false), false),
+  // After a successful edit, emit the project's test command and report the result.
+  testAfterEdit: bool(pick('SYMBOLIC_TEST_AFTER_EDIT', false), false),
+  // Explicit test command override (empty = detect from the project).
+  testCommand: String(pick('SYMBOLIC_TEST_COMMAND', '')),
   defaultPath: pick('SYMBOLIC_DEFAULT_PATH', ''),
   // Repository root. When set, absolute paths inside it are rewritten to
   // relative paths instead of being rejected.
@@ -162,7 +166,7 @@ const ENUMS = {
 
 const KNOWN_KEYS = new Set([
   'host', 'port', 'apiKey', 'modelId', 'maxBody', 'log', 'logFormat', 'prefer',
-  'preflightRead', 'verify', 'defaultPath', 'root', 'keepTrailingWs', 'stats',
+  'preflightRead', 'verify', 'testAfterEdit', 'testCommand', 'defaultPath', 'root', 'keepTrailingWs', 'stats',
   'statsFile', 'cacheSize', 'blockSensitive', 'scanSecrets', 'blockSecrets',
   'maxCalls', 'shellFallback', 'shellDriver', 'blockDangerousShell',
   'shellPolicy', 'shellAllowNetwork', 'shellAllowWrites', 'shellAllowDeletes',
@@ -204,6 +208,10 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   if (preflight !== undefined) out.preflightRead = bool(preflight, out.preflightRead);
   const verify = headers['x-symbolic-verify'];
   if (verify !== undefined) out.verify = bool(verify, out.verify);
+  const testAfter = headers['x-symbolic-test'] ?? headers['x-symbolic-test-after-edit'];
+  if (testAfter !== undefined) out.testAfterEdit = bool(testAfter, out.testAfterEdit);
+  const testCommand = headers['x-symbolic-test-command'];
+  if (testCommand !== undefined && String(testCommand).trim()) out.testCommand = String(testCommand).trim();
   const root = headers['x-symbolic-root'];
   let requestRoot: string | null = null;
   if (root) {

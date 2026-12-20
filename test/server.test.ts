@@ -4,6 +4,17 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAppServer } from '../src/server.js';
+
+// A clean repository root: a path containing non-ASCII characters cannot be
+// sent in an HTTP header, and the developer checkout lives under one. Every
+// root-dependent test in this file points at this directory instead of
+// process.cwd().
+function makeRoot(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'thaum-server-root-'));
+  writeFileSync(join(dir, 'app.js'), 'const a = 1;\n');
+  return dir;
+}
+const TEST_ROOT = makeRoot();
 import { canonicalPongReply, GREETING_LADDER } from '../src/intents.js';
 import { resetPending } from '../src/pending.js';
 import { resetHistory } from '../src/history.js';
@@ -48,7 +59,7 @@ async function post(path: string, body: unknown, headers: Record<string, string>
     method: 'POST',
     // The service never falls back to its own cwd: path-dependent requests
     // state their project root, as a client in a project directory would.
-    headers: { 'content-type': 'application/json', 'x-symbolic-root': process.cwd(), ...headers },
+    headers: { 'content-type': 'application/json', 'x-symbolic-root': TEST_ROOT, ...headers },
     body: JSON.stringify(body),
   });
 }

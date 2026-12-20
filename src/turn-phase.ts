@@ -32,6 +32,8 @@ export const CallIdPrefix = {
   ask: 'sym_ask',
   /** Synthetic id for a text question when no ask tool exists. */
   askText: 'sym_ask_text',
+  /** Test-after-edit run emitted after a confirmed mutation. */
+  testCheck: 'sym_test',
 } as const;
 
 export type CallIdKind = keyof typeof CallIdPrefix | 'ordinary';
@@ -46,6 +48,7 @@ const ID_MATCH: ReadonlyArray<readonly [CallIdKind, string]> = [
   ['preflightRead', 'sym_read_'],
   ['undo', 'sym_undo_'],
   ['ask', 'sym_ask_'],
+  ['testCheck', 'sym_test_'],
 ];
 
 /** Which phase a call id belongs to, by its prefix. */
@@ -84,6 +87,7 @@ export type RequestPhase =
   | 'review'
   | 'ask'
   | 'verify'
+  | 'test'
   | 'repair'
   | 'resolve'
   | 'plan'
@@ -97,7 +101,7 @@ export type RequestPhase =
 
 /** Every request phase, in a stable order for diagnostics and the state API. */
 export const REQUEST_PHASES: readonly RequestPhase[] = [
-  'compaction', 'review', 'ask', 'verify', 'repair', 'resolve',
+  'compaction', 'review', 'ask', 'verify', 'test', 'repair', 'resolve',
   'plan', 'emit-text', 'intent', 'undo', 'settle', 'blocked', 'error', 'unknown',
 ];
 
@@ -107,6 +111,7 @@ export const PHASE_DESCRIPTIONS: Record<RequestPhase, string> = {
   review: 'deterministic diff lint only; no edits were planned',
   ask: 'the turn asked a question or consumed the user\'s answer',
   verify: 'a read-back was checked, confirmed, or turned into a corrective edit',
+  test: 'the project test command was emitted or its result reported (test-after-edit)',
   repair: 'a rejected edit was rebuilt after a fresh read',
   resolve: 'a pathless or scoped operation was located against the repository',
   plan: 'tool calls were planned and emitted for the harness',
@@ -128,6 +133,7 @@ export function requestPhaseOf(format: unknown, mode?: unknown): RequestPhase {
   if (f === 'ask-empty' || f === 'ask-expired' || f === 'repair-failed' || f === 'verify-failed') return 'error';
   if (f === 'ask' || f === 'ask-text' || f === 'ask-clarify' || f === 'ask-answer' || f === 'repair-ask' || f === 'confirm') return 'ask';
   if (f === 'verified' || f === 'verify-read' || f === 'verify-repair') return 'verify';
+  if (f === 'test-run' || f === 'test-result' || f === 'test-after-edit') return 'test';
   if (f === 'repair' || f === 'repair-read' || f === 'repair-stale') return 'repair';
   if (f === 'terminal') return 'settle';
   if (f === 'nl:undo') return 'undo';

@@ -3,7 +3,7 @@
 // short clarification instead of a hallucinated plan.
 
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, relative, isAbsolute } from 'node:path';
 import { shellVerdict } from './shell-policy.js';
 import { lastApplied, lastConfirmed, recentConfirmed, undoTargets } from './history.js';
 import { reverseOps } from './reverse.js';
@@ -14,6 +14,17 @@ import { calcExpression, evaluateArithmeticExpr, looksLikeCalc } from './calc.js
 import { stripHarnessRef } from './normalize.js';
 import { compactionPromptKind, buildCompactionSummary } from './compaction.js';
 import { manifestQuestionKind, describeProjectManifests } from './manifest.js';
+import { languageInfoForPath, supportedLanguages, type LanguageInfo } from './lang-profile.js';
+import { describeTestCommand } from './test-runner.js';
+import {
+  describeEnvironment, describeTool, toolQuestion, detectTool,
+  countLinesByLanguage, describeLineStats, passingToolMention,
+} from './environment.js';
+import {
+  describePublishing, describeAuthentication, describeRelease,
+  describeNetworkHelp, describeNetworkDiagnosis, isNetworkQuestion,
+  isPublishRequest, isAuthQuestion, isReleaseQuestion, authRequiringCommand, detectAuthIssue,
+} from './world-knowledge.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -182,7 +193,7 @@ function textContent(m: Record<string, any>): string {
   return '';
 }
 import { contextOf, describeContext, describeBudget } from './context.js';
-import type { Change, Op, Opts, UpdateOp } from './types.js';
+import type { Change, Hunk, Op, Opts, UpdateOp } from './types.js';
 
 /** What a natural-language command resolves to: ops, a direct tool, or a reply. */
 export interface IntentResult {
@@ -252,9 +263,28 @@ function nearestIntent(word: unknown): string | null {
 }
 
 function runCommand(cmd: unknown): IntentResult {
-  const verdict = shellVerdict(String(cmd));
+  const command = String(cmd);
+  const auth = authRequiringCommand(command);
+  const verdict = shellVerdict(command);
   if (verdict) {
-    return { ops: [], directTool: null, reply: `Refusing: ${verdict}.`, intent: 'blocked' };
+    const authNote = auth
+      ? ` This command needs authentication (${auth.action}); credentials belong in your own shell or CI — see \`how do I authenticate?\`. I never read or pass tokens.`
+      : '';
+    const networkNote = /network/i.test(verdict)
+      ? ' Network commands are not run by default (enable shellAllowNetwork / SYMBOLIC_SHELL_ALLOW_NETWORK=1 if you really need it); for connection failures ask `network help`.'
+      : '';
+    return { ops: [], directTool: null, reply: `Refusing: ${verdict}.${authNote}${networkNote}`, intent: 'blocked' };
+  }
+  if (auth) {
+    return {
+      ops: [],
+      directTool: { kind: 'bash', values: { command: cmd } },
+      reply: null,
+      intent: 'run-command',
+      warnings: [
+        `This command needs authentication (${auth.action}); make sure you are logged in or the token is set in your environment. I never read or pass credentials.`,
+      ],
+    };
   }
   return { ops: [], directTool: { kind: 'bash', values: { command: cmd } }, reply: null, intent: 'run-command' };
 }
@@ -276,27 +306,263 @@ export const HELP = [
   '  replace "old" with "new"                       (whole repo)',
   '  replace "old" with "new" in <path|dir|glob>',
   '  replace all "old" with "new" [in <path|dir|glob>]',
+  '  apply the same edit to <path>                 (reuse the last change)',
   '  run <cmd>',
   '',
   'Arithmetic (exact, deterministic — BigInt rationals, no floats)',
-  'calc <expression> or just type it, e.g. 2 + 3 * (4 - 1) · 1 / 3',
-  'ints, decimals, + - * /, parentheses, unary +/-',
-  'optional trailing ? / = / =? (＝／？ ok), 等于几 / 等于多少, or expr = value',
+  'calc <expr> or phrase it: "what is 15% of 200?" · "calculate 2^10" · 1 / 3',
+  'ints, decimals, + - * / % ^, parentheses, unary +/-',
+  'trailing ? / = / =? (＝／？ ok), 等于几 / 等于多少, or expr = value',
   '',
   'Undo, memory, context',
   '  undo                                          (the last applied patch)',
   '  undo the last 3 edits · revert <path>',
   '  memory · compact memory · context',
   '',
-  'A hunk pasted without a `File: <path>` header is located by its content.',
-  'If several files match, I ask which one — I never guess.',
+  'A hunk without a `File: <path>` header is located by content; several matches → I ask, never guess.',
 ].join('\n');
+
+/** Shown when a request is beyond the symbolic engine's contract. */
+export const MODEL_SWITCH_HINT =
+  'For open-ended reasoning, explanation, summarization or generation, switch to a connectionist model with `/model` (for example a normal chat model in your harness), then come back here for diffs, commands and exact arithmetic.';
 
 const NON_REASONING = [
   "I'm a symbolic endpoint, not a reasoning model: I don't explain, summarize or invent code.",
   'I translate diffs and short imperative commands into harness tool calls, and evaluate bounded arithmetic expressions exactly (BigInt rationals, no floats).',
   'Paste a patch or a `calc` expression, or say `help` for the supported commands.',
+  MODEL_SWITCH_HINT,
 ].join(' ');
+
+const BEYOND_ENGINE_TASK = /^(?:write|compose|draft|translate|summari[sz]e|rewrite|paraphrase|brainstorm|generate|create a|make a|explain|describe|analy[sz]e|critique|debug|design|suggest|recommend|compare|discuss|answer|tell me about|help me (?:understand|write|design))\b/i;
+
+const BEYOND_ENGINE_ZH = /^(?:请)?(?:帮我)?(?:解释|说明|总结|概括|翻译|写|创作|分析|点评|讨论|回答|设计|推荐|比较|润色|改写)/u;
+
+/** Does this input ask for a task a symbolic engine cannot do (prose/reasoning)? */
+export function looksBeyondEngine(input: unknown): boolean {
+  const text = String(input ?? '').trim();
+  if (!text) return false;
+  if (/^(?:todo|todos|plan|tasks?|run|execute|replace|create|delete|read|grep|list|write|edit|publish|help|undo)\b/i.test(text)) {
+    // "write a poem" is prose, "write file x" was already handled elsewhere;
+    // still treat "write <prose>" as beyond the engine when it is not a file.
+    if (!/\b(?:file|diff|patch|test|code)\b/i.test(text) && /^(?:write|compose|draft)\b/i.test(text)) return true;
+    return false;
+  }
+  if (BEYOND_ENGINE_TASK.test(text) || BEYOND_ENGINE_ZH.test(text)) return true;
+  if (/^(?:what|why|how|who|when|where|which)\b/i.test(text) && !/\b(?:file|line|path|command|tool|compiler|language|version|error|network|proxy|dns|test command|tech stack)\b/i.test(text)) return true;
+  return false;
+}
+
+/** Reply for a task beyond the symbolic engine, pointing at `/model`. */
+export function beyondEngineReply(): string {
+  return [
+    "That task is beyond this symbolic engine — I'm not a reasoning model: I don't explain ideas, summarize prose, translate, brainstorm or write creative content.",
+    MODEL_SWITCH_HINT,
+    'I can still help with diffs, short imperative file commands and exact arithmetic — say `help` for those.',
+  ].join(' ');
+}
+
+export const TODO_GUIDE = [
+  'The `todo` command turns a short list into a harness `todowrite` call so a multi-step task is tracked where the user can see it.',
+  '',
+  'Syntax',
+  '  todo <task>; <task>; ...        — semicolons, commas, newlines or numbered lines separate items',
+  '  todo help (or a bare `todo`)    — shows this guide',
+  '',
+  'Optional tags on each item:',
+  '  status:   [ ] / [pending] (default)   [x] / [done] / [completed]   [~] / [doing] / [in_progress]   [-] / [cancelled]',
+  '  priority: !high / !medium / !low  (also [high] or (low)); default is medium',
+  '  Markdown checkboxes work too: `- [x] write tests`',
+  '',
+  'Examples',
+  '  todo read the failing test; fix the parser; run npm test',
+  '  todo [done] write tests; [~] update docs !high; !low add changelog',
+  '  todo 1. inspect the diff  2. edit src/app.js !high  3. verify',
+  '',
+  'Tips',
+  '- Keep each item one concrete, checkable step; update the plan by sending the full list again with changed tags.',
+  '- Use it before a multi-file change so the plan travels with the conversation.',
+  '- Your harness needs a todo tool (opencode exposes `todowrite`); if it is missing I will say which tool is unavailable.',
+].join('\n');
+
+export interface TodoItem {
+  content: string;
+  status: string;
+  priority: string;
+}
+
+/** Parse one todo item, including optional status/priority tags. */
+export function parseTodoItem(raw: unknown): TodoItem | null {
+  let s = String(raw ?? '').replace(/^\s*(?:[-*+]|\d+[.)])\s*/, '').trim();
+  if (!s) return null;
+  let status = 'pending';
+  let priority = 'medium';
+
+  const applyStatus = (word: string): boolean => {
+    if (/^(?:done|completed|complete|finished)$/.test(word)) { status = 'completed'; return true; }
+    if (/^(?:pending|todo|open)$/.test(word)) { status = 'pending'; return true; }
+    if (/^(?:in[_-]?progress|doing|started|active)$/.test(word)) { status = 'in_progress'; return true; }
+    if (/^(?:cancelled|canceled)$/.test(word)) { status = 'cancelled'; return true; }
+    return false;
+  };
+  const applyPriority = (word: string): boolean => {
+    if (/^(?:high|urgent|p1)$/.test(word)) { priority = 'high'; return true; }
+    if (/^(?:medium|normal|p2)$/.test(word)) { priority = 'medium'; return true; }
+    if (/^(?:low|p3)$/.test(word)) { priority = 'low'; return true; }
+    return false;
+  };
+  const zhStatus = (word: string): boolean => {
+    if (word === '已完成' || word === '完成' || word === '已办') { status = 'completed'; return true; }
+    if (word === '进行中' || word === '在做') { status = 'in_progress'; return true; }
+    if (word === '待办' || word === '未开始') { status = 'pending'; return true; }
+    if (word === '已取消' || word === '取消') { status = 'cancelled'; return true; }
+    return false;
+  };
+  const zhPriority = (word: string): boolean => {
+    if (word === '高') { priority = 'high'; return true; }
+    if (word === '中') { priority = 'medium'; return true; }
+    if (word === '低') { priority = 'low'; return true; }
+    return false;
+  };
+  /** Markdown checkbox: `[ ]`, `[x]`, `[~]`, `[-]`. */
+  const checkbox = /^\[([ xX~\-]?)\]\s+/.exec(s);
+  if (checkbox) {
+    const mark = checkbox[1] || '';
+    if (/[xX]/.test(mark)) status = 'completed';
+    else if (mark === '~') status = 'in_progress';
+    else if (mark === '-') status = 'cancelled';
+    s = s.slice(checkbox[0].length).trim();
+  }
+
+  const takeLeadingTag = (): boolean => {
+    const m = /^(?:\[([A-Za-z_-]+)\]|\((high|medium|low|urgent)\)|!(high|medium|low|urgent)(?![A-Za-z])|【(已完成|完成|进行中|待办|未开始|已取消|取消)】|！(高|中|低))\s*/.exec(s);
+    if (!m) return false;
+    const word = (m[1] || m[2] || m[3] || '').toLowerCase();
+    const ok = m[4] ? zhStatus(m[4]) : m[5] ? zhPriority(m[5]) : (applyStatus(word) || applyPriority(word));
+    if (!ok) return false;
+    s = s.slice(m[0].length).trim();
+    return true;
+  };
+  const takeTrailingTag = (): boolean => {
+    const m = /\s*(?:\[([A-Za-z_-]+)\]|\((high|medium|low|urgent)\)|!(high|medium|low|urgent)(?![A-Za-z])|【(已完成|完成|进行中|待办|未开始|已取消|取消)】|！(高|中|低))\s*$/.exec(s);
+    if (!m) return false;
+    const word = (m[1] || m[2] || m[3] || '').toLowerCase();
+    const ok = m[4] ? zhStatus(m[4]) : m[5] ? zhPriority(m[5]) : (applyStatus(word) || applyPriority(word));
+    if (!ok) return false;
+    s = s.slice(0, m.index).trim();
+    return true;
+  };
+  const zhLead = /^(已完成|完成|进行中|待办|未开始|已取消|取消)(?:[:：]|\s+)\s*/.exec(s);
+  if (zhLead) {
+    zhStatus(zhLead[1]!);
+    s = s.slice(zhLead[0].length).trim();
+  }
+
+  let guard = 0;
+  while (guard < 6 && s && takeLeadingTag()) guard += 1;
+  guard = 0;
+  while (guard < 6 && s && takeTrailingTag()) guard += 1;
+  if (!s) return null;
+  return { content: s, status, priority };
+}
+
+const IDENTITY_REPLY =
+  "I'm Thaum — a deterministic, zero-model symbolic engine. I don't sample or guess: I turn diffs and short commands into real harness tool calls, anchor edits against real bytes, and evaluate arithmetic exactly. Say `help` to see what I can do.";
+
+const CAPABILITIES_REPLY = [
+  'I can work on diffs and small coding tasks deterministically:',
+  '- apply unified/git diffs, *** Begin Patch, SEARCH/REPLACE and bare hunks (asking when the target is ambiguous)',
+  '- replace, create, append, rename or delete files and locate pathless edits by content',
+  '- read/list/grep/find, run safe commands, plan todos, fetch URLs and search the web',
+  '- undo/revert earlier edits, remember session facts, and answer project questions from manifest files',
+  '- detect the system environment and installed compilers/tools, and guide publishing (npm, crates.io, PyPI, …), releases and authentication',
+  '- evaluate exact arithmetic (fractions, percentages, powers) — even phrased as a question like "what is 15% of 200?"',
+  '- for open-ended reasoning, explanation or writing, switch to a connectionist model with `/model`',
+  'Say `help` for the full command list.',
+].join('\n');
+
+const THANKS_REPLY = "You're welcome. Send the next diff or command whenever you're ready.";
+const BYE_REPLY = 'Bye for now.';
+
+const IDENTITY_RE = /^(?:who\s+are\s+you|what\s+are\s+you|what\s+is\s+your\s+name|what(?:['’]s|\s+is)\s+your\s+name|introduce\s+yourself|你是谁|你叫什么(?:名字)?|介绍一下你自己)[?.!。！？\s]*$/iu;
+const CAPABILITIES_RE = /^(?:what\s+can\s+you\s+do|what\s+do\s+you\s+do|what\s+are\s+you\s+able\s+to\s+do|what\s+can\s+you\s+help\s+(?:me\s+)?with|your\s+(?:capabilities|features|abilities)|how\s+can\s+you\s+help(?:\s+me)?|你能做什么|你会什么|你有什么功能|你能帮我做什么)[?.!。！？\s]*$/iu;
+const THANKS_RE = /^(?:thanks|thank\s+you|thx|ty|cheers|appreciate\s+it|much\s+appreciated|谢谢|多谢|感谢)(?:\s+(?:a\s+lot|so\s+much|very\s+much))?[?.!。！？\s]*$/iu;
+const BYE_RE = /^(?:bye|goodbye|see\s+you|see\s+ya|later|good\s*night|再见|拜拜)[?.!。！？\s]*$/iu;
+
+/** Human-readable description of one language, from lexical facts only. */
+function describeLanguage(path: string, info: LanguageInfo): string {
+  let out = `${path}: ${info.name}`;
+  if (info.extension) out += ` (${info.extension.startsWith('.') ? info.extension : `.${info.extension}`})`;
+  out += '.';
+  const comments: string[] = [];
+  if (info.lineComments.length) comments.push(`line ${info.lineComments.map((c) => `\`${c}\``).join(' / ')}`);
+  if (info.blockComments.length) comments.push(`block ${info.blockComments.map(([a, b]) => `\`${a}…${b}\``).join(' / ')}`);
+  if (comments.length) out += ` Comments: ${comments.join(', ')}.`;
+  if (info.indentSignificant) out += ' Indentation is significant.';
+  if (info.testRunner) out += ` Usual test runner: ${info.testRunner}.`;
+  return out;
+}
+
+/** Patterns for "apply the same edit to <path>" / "do the same in <path>". */
+const REUSE_TARGET_RES: RegExp[] = [
+  /^(?:please\s+)?(?:apply|use|reuse|repeat|do|make|copy)\s+(?:the\s+)?(?:same(?:\s+(?:edit|change|patch|thing|replacement|replace))?|previous\s+(?:edit|change|patch)|last\s+(?:edit|change|patch))\s+(?:to|in|on|for)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*[.!]?$/i,
+  /^(?:please\s+)?(?:repeat\s+(?:that|it)|(?:the\s+)?same\s+(?:edit|change|patch))\s+(?:to|in|on|for)\s+(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s*[.!]?$/i,
+  /^(?:请)?(?:把)?(?:同样的|相同的)(?:修改|改动|编辑|替换)(?:也)?(?:应用|用|做)?(?:到|在|给)\s*(?:文件)?([^\s，。]+?)(?:里|中|上)?[。.!！]*$/u,
+  /^(?:请)?(?:在|对|给)\s*([^\s，。]+?)\s*(?:里|中|上)?(?:也)?(?:做|应用|执行)(?:同样的|相同的)(?:修改|改动|编辑|替换)[。.!！]*$/u,
+];
+const REUSE_NO_TARGET_RES: RegExp[] = [
+  /^(?:please\s+)?(?:apply|do|reuse|repeat)\s+(?:the\s+)?(?:same(?:\s+(?:edit|change|patch|thing))?|previous\s+edit|last\s+edit)(?:\s+again)?\s*[.!]?$/i,
+  /^(?:请)?(?:做)?(?:同样的|相同的)(?:修改|改动|编辑)(?:吧)?[。.!！]?$/u,
+];
+
+/**
+ * Reuse the hunks of the most recent patch on a new target file. The hunks
+ * are copied verbatim and re-anchored by the normal pipeline, so a target that
+ * does not contain the old text is reported honestly instead of guessed.
+ */
+function parseReuseIntent(text: string): IntentResult | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  let target: string | null = null;
+  for (const re of REUSE_TARGET_RES) {
+    const m = re.exec(trimmed);
+    if (m) { target = unquote(m[2] ?? m[1]); if (target) break; }
+  }
+  if (!target && !REUSE_NO_TARGET_RES.some((re) => re.test(trimmed))) return null;
+  const prev = lastApplied() || lastConfirmed();
+  const ops = prev ? undoTargets(prev).ops : [];
+  const hunks: Hunk[] = [];
+  for (const op of ops) {
+    if (op.kind === 'update') {
+      for (const h of op.hunks || []) hunks.push(h);
+    }
+  }
+  if (!hunks.length) {
+    return {
+      ops: [], directTool: null, intent: 'reuse-previous-edit',
+      reply: 'There is no previous edit to reuse yet. Send a diff or a `replace …` command first, then ask me to apply the same change to another file.',
+    };
+  }
+  if (!target) {
+    return {
+      ops: [], directTool: null, intent: 'reuse-previous-edit',
+      reply: 'Which file should get the same change? Name it, for example: `apply the same edit to src/b.ts`.',
+    };
+  }
+  const sources = [...new Set(ops.filter((o) => o.kind === 'update').map((o) => o.kind === 'update' ? String(o.path ?? '') : '').filter(Boolean))];
+  const note = sources.length ? `same change as ${sources.join(', ')} -> ${target}` : undefined;
+  return {
+    ops: [{
+      kind: 'update',
+      path: target,
+      hunks,
+      intent: 'reuse-previous-edit',
+      ...(note ? { note } : {}),
+    }],
+    directTool: null,
+    reply: null,
+    intent: 'reuse-previous-edit',
+  };
+}
 
 /** Full help, or just the sections whose text mentions the requested topic. */
 export function helpFor(input: unknown): string {
@@ -319,6 +585,13 @@ function unquote(s: unknown): string {
 
 function linesOf(s: unknown): string[] {
   return String(s).split('\n');
+}
+
+/** Quote a path for a shell argument when it needs it; safe bare paths stay bare. */
+function shellQuote(s: unknown): string {
+  const t = String(s);
+  if (/^[A-Za-z0-9_@%+=:,./\\-]+$/.test(t)) return t;
+  return `'${t.replace(/'/g, `'\\''`)}'`;
 }
 
 /** Read one quoted argument (the whole string is the quote pair), or null. */
@@ -670,6 +943,26 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   if (/^(?:help|usage|\?)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat(helpFor(first)), intent: 'help' };
   }
+  // Conversational turns: identity, capabilities, thanks and goodbye. Only a
+  // whole-message match reaches here, so a command that merely starts with
+  // "do" or "make" is never captured.
+  const trimmedText = text.trim();
+  if (IDENTITY_RE.test(trimmedText)) {
+    return { ops: [], directTool: null, reply: IDENTITY_REPLY, intent: 'identity' };
+  }
+  if (CAPABILITIES_RE.test(trimmedText)) {
+    const mention = passingToolMention('general');
+    return {
+      ops: [], directTool: null, intent: 'capabilities',
+      reply: mention ? `${CAPABILITIES_REPLY}\n${mention}` : CAPABILITIES_REPLY,
+    };
+  }
+  if (THANKS_RE.test(trimmedText)) {
+    return { ops: [], directTool: null, reply: THANKS_REPLY, intent: 'thanks' };
+  }
+  if (BYE_RE.test(trimmedText)) {
+    return { ops: [], directTool: null, reply: BYE_REPLY, intent: 'bye' };
+  }
   if (/^(?:ok|okay|done|thanks|thank you|continue|go ahead|proceed|yes)\b/i.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat('Ready for the next diff or command.'), intent: 'ack' };
   }
@@ -761,28 +1054,187 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     const repoLine = vcsRoot
       ? describeVcs(detectVcs(vcsRoot))
       : 'Repository: cannot determine the current project directory.';
+    const mention = passingToolMention('view');
     return {
       ops: [],
       directTool: null,
       intent: 'context',
-      reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${repoLine}`),
+      reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${repoLine}${mention ? `\n${mention}` : ''}`),
     };
   }
 
   // Project questions answerable by reading the project's manifests verbatim
   // (package.json, tsconfig.json, Cargo.toml, …), rather than by inference or a
   // blanket non-reasoning refusal.
+  // System environment and installed toolchains: "system info", "environment",
+  // "which compilers are installed", "系统环境", "开发环境". Read-only PATH
+  // inspection, no command execution.
+  const envText = text.trim();
+  const envQuestion = /^(?:system|sys|env|environment|machine|toolchain)(?:\s+(?:info|information|summary|environment|details|status|check))?[?.!]*$/i.test(envText)
+    || /^(?:what|which)\s+(?:compilers?|toolchains?|runtimes?|languages?|tools?|package\s+managers?|dev(?:eloper)?\s+tools?|build\s+tools?)\s+(?:are\s+)?(?:installed|available|present)[?.!]*$/i.test(envText)
+    || /^(?:what|which)\s+(?:compilers?|toolchains?|runtimes?|package\s+managers?)\s+(?:do\s+i\s+have|are\s+on\s+(?:my\s+)?path)[?.!]*$/i.test(envText)
+    || /^(?:show|list|check|detect|describe|report|print)\s+(?:my\s+|the\s+)?(?:system\s+)?(?:environment|toolchain|toolchains|compilers?|installed\s+(?:tools|compilers?|runtimes?)|dev(?:eloper)?\s+tools?)[?.!]*$/i.test(envText)
+    || /^(?:what(?:['’]s|\s+is)\s+installed(?:\s+here)?|what\s+tools\s+(?:do\s+i\s+have|are\s+installed|are\s+available)|installed\s+tools)[?.!]*$/i.test(envText)
+    || /^(?:系统|开发|编程)?环境(?:信息|检测|检测一下)?$|^系统信息$|^(?:查看|检测|检查|列出)(?:一下)?(?:系统|开发)?环境$|^(?:装了|安装了)哪些(?:编译器|工具|运行时)$|^(?:什么|哪些)编译器(?:可用|已安装)?/u.test(envText);
+  if (envQuestion) {
+    return { ops: [], directTool: null, intent: 'environment', reply: withRepeat(describeEnvironment()) };
+  }
+
+  // Publishing, authentication and release guidance — world knowledge for
+  // common packaging workflows. Never runs publish itself and never reads a
+  // token; always tells the user which authentication is needed.
+  if (isPublishRequest(envText)) {
+    return {
+      ops: [], directTool: null, intent: 'publish-guide',
+      reply: withRepeat(describePublishing(projectRootOf(opts), envText)),
+    };
+  }
+  if (isAuthQuestion(envText)) {
+    return {
+      ops: [], directTool: null, intent: 'auth-guide',
+      reply: withRepeat(describeAuthentication(projectRootOf(opts))),
+    };
+  }
+  if (isReleaseQuestion(envText)) {
+    return {
+      ops: [], directTool: null, intent: 'release-guide',
+      reply: withRepeat(describeRelease(projectRootOf(opts))),
+    };
+  }
+  if (isNetworkQuestion(envText)) {
+    return {
+      ops: [], directTool: null, intent: 'network-help',
+      reply: withRepeat(describeNetworkHelp()),
+    };
+  }
+
+  // "is bat installed?" / "which tokei" — describe one tool, its purpose and
+  // availability. Unknown names still get an honest PATH check.
+  const toolAsk = toolQuestion(envText);
+  if (toolAsk) {
+    return { ops: [], directTool: null, intent: 'tool', reply: withRepeat(describeTool(toolAsk.name)) };
+  }
+
+  // "How do I run tests?" / "what is the test command?" — answered from the
+  // project's own configuration, and it also reports the test-after-edit toggle.
+  const testQuestion = /^(?:what(?:['’]s|\s+is)?\s+(?:the\s+)?test\s+command|how\s+(?:do\s+i|to|can\s+i)\s+(?:run\s+)?tests?|(?:run|show)\s+(?:the\s+)?test\s+command|test\s+command|怎么(?:运行)?测试|如何(?:运行)?测试|用什么命令(?:运行)?测试|测试命令)[?.!。！？\s]*$/iu.test(text.trim());
+  if (testQuestion) {
+    const testRoot = projectRootOf(opts);
+    if (!testRoot) return noProjectRoot();
+    const mention = passingToolMention('general');
+    return {
+      ops: [], directTool: null, intent: 'test-command',
+      reply: withRepeat(`${describeTestCommand(testRoot, opts)}${mention ? `\n${mention}` : ''}`),
+    };
+  }
+
   const manifestKind = manifestQuestionKind(text);
   if (manifestKind) {
     const manifestRoot = projectRootOf(opts);
     if (!manifestRoot) return noProjectRoot();
+    const mention = passingToolMention('general');
+    const reply = describeProjectManifests(manifestRoot, manifestKind, { ancestors: true });
     return {
       ops: [],
       directTool: null,
       intent: 'manifest',
       // Always walk up: a cwd inside a crate/package still belongs to the
       // nearest project (or workspace) root.
-      reply: withRepeat(describeProjectManifests(manifestRoot, manifestKind, { ancestors: true })),
+      reply: withRepeat(mention ? `${reply}\n${mention}` : reply),
+    };
+  }
+
+  // Programming-language knowledge: "what language is src/a.ts?", "lang src/a.ts",
+  // "src/a.ts 是什么语言", or "what languages do you support?".
+  const langText = text.trim();
+  if (/^(?:what|which)\s+languages?\s+do\s+you\s+(?:know|support|speak)|^(?:list|show)\s+(?:the\s+|your\s+)?supported\s+languages|^(?:supported\s+)?languages$|支持哪些(?:编程)?语言|你会哪些(?:编程)?语言/iu.test(langText)) {
+    const list = supportedLanguages();
+    return {
+      ops: [], directTool: null, intent: 'language',
+      reply: withRepeat(`I carry lexical knowledge for ${list.length} language profiles: ${list.map((l) => l.name).join(', ')}.\nAsk \`what language is <path>?\` to inspect one file.`),
+    };
+  }
+  const langPath = /^(?:what|which)\s+language\s+is\s+(?:the\s+file\s+|file\s+)?([`"']?)([^\s`"',?]+)\1(?:\s+(?:written\s+in|in))?[?？.!]*$/i.exec(langText)
+    || /^(?:detect|identify|language\s+of|lang)\s+(?:the\s+)?(?:language\s+of\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"',?]+)\1[?？.!]*$/i.exec(langText)
+    || /^([`"']?)([^\s`"',?，。]+)\1\s*(?:是)?(?:什么|哪种)?(?:编程)?语言[?？。!！]*$/u.exec(langText)
+    || /^(?:请)?(?:检测|识别|查看|看看)\s*(?:文件)?\s*([`"']?)([^\s`"',?，。]+)\1\s*(?:的)?(?:编程)?语言[?？。!！]*$/u.exec(langText);
+  if (langPath) {
+    const target = unquote(langPath[2]);
+    if (/^(?:this|that|it|the\s+file|这个|那个|它)$/iu.test(target)) {
+      return {
+        ops: [], directTool: null, intent: 'language',
+        reply: withRepeat('Name a file path and I will tell you its language — for example: `what language is src/app.ts?`.'),
+      };
+    }
+    const info: LanguageInfo | null = languageInfoForPath(target, opts);
+    let reply = info
+      ? describeLanguage(target, info)
+      : `I don't recognize the language of ${target} from its filename. Ask \`what languages do you support\` for the list.`;
+    const mention = passingToolMention('general');
+    if (mention) reply += `\n${mention}`;
+    return { ops: [], directTool: null, intent: 'language', reply: withRepeat(reply) };
+  }
+
+  // bat <path> / "show <path> with bat" / "用 bat 查看 <path>" — uses bat when
+  // it is installed, otherwise falls back to the harness read tool and says so.
+  const batText = first.trim();
+  const batMatch = /^(?:bat|batcat)\s+(?:--?[\w=-]+\s+)*([`"']?)([^\s`"']+)\1\s*$/i.exec(batText)
+    || /^(?:please\s+)?(?:show|view|display|open)\s+(?:me\s+)?(?:the\s+)?(?:file\s+)?([`"']?)([^\s`"']+)\1\s+with\s+(?:bat|batcat)[?.!]*$/i.exec(batText)
+    || /^(?:请)?(?:用|使用)\s*bat\s*(?:查看|显示|打开|看)?\s*([`"']?)([^\s`"']+)\1[?.!。！？]*$/iu.exec(batText);
+  if (batMatch && batMatch[2]) {
+    const target = batMatch[2];
+    const bat = detectTool('bat');
+    if (bat.available) {
+      const cmd = `${bat.name === 'bat' ? 'bat' : 'batcat'} ${shellQuote(target)}`;
+      const refusal = shellVerdict(cmd);
+      if (!refusal) return { ops: [], directTool: { kind: 'bash', values: { command: cmd } }, reply: null, intent: 'bat-view' };
+      return {
+        ops: [], directTool: null, intent: 'blocked',
+        reply: `Refusing to run bat: ${refusal}. Use \`read ${target}\` instead.`,
+      };
+    }
+    return {
+      ops: [], directTool: { kind: 'read', values: { path: target } }, reply: null, intent: 'read-file',
+      warnings: [`bat is not installed on PATH; using the read tool for ${target} instead.`],
+    };
+  }
+
+  // tokei [path] / "count lines of code" — deterministic local per-language
+  // counts (tokei itself is also mentioned when installed).
+  const tokeiText = first.trim();
+  let tokeiTarget = '';
+  let isTokei = false;
+  if (/^tokei\b/i.test(tokeiText)) {
+    const parts = tokeiText.replace(/^tokei\b/i, '').trim().split(/\s+/).filter(Boolean);
+    const rest = parts.filter((p) => !p.startsWith('-'));
+    tokeiTarget = rest[rest.length - 1] || '';
+    isTokei = true;
+  } else {
+    const tok = /^(?:count|show)\s+(?:the\s+)?(?:lines?\s+of\s+code|code\s+(?:lines?|stats|statistics)|loc)\b(?:\s+(?:in|for|of)?\s*([`"']?)([^\s`"']+)\1)?[?.!]*$/i.exec(tokeiText)
+      || /^(?:loc|code\s*stats?)[?.!]?(?:\s+([`"']?)([^\s`"']+)\1)?$/i.exec(tokeiText)
+      || /^(?:请)?(?:统计|计算)?(?:一下)?(?:代码行数|代码统计)\s*([`"']?)([^\s`"',。]*)\1[?.!。！？]*$/u.exec(tokeiText);
+    if (tok) { isTokei = true; tokeiTarget = unquote(tok[2] ?? tok[1] ?? ''); }
+  }
+  if (isTokei) {
+    const root = projectRootOf(opts);
+    if (!root) return noProjectRoot();
+    let targetRoot = resolve(root);
+    if (tokeiTarget) {
+      const candidate = resolve(root, tokeiTarget);
+      const rel = relative(resolve(root), candidate);
+      if (rel.startsWith('..') || isAbsolute(rel)) {
+        return { ops: [], directTool: null, intent: 'blocked', reply: `Refusing to count lines outside the project root: ${tokeiTarget}.` };
+      }
+      if (!existsSync(candidate)) {
+        return { ops: [], directTool: null, intent: 'tokei', reply: `Path not found: ${tokeiTarget} (under ${resolve(root)}).` };
+      }
+      targetRoot = candidate;
+    }
+    const stats = countLinesByLanguage(targetRoot, opts);
+    const label = tokeiTarget || '.';
+    return {
+      ops: [], directTool: null, intent: 'tokei',
+      reply: withRepeat(`Line count for ${label} (deterministic local count, same categories tokei reports):\n${describeLineStats(stats)}`),
     };
   }
 
@@ -816,6 +1268,10 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     return { ops: [{ kind: 'move', from: m[2], to: m[4] }], directTool: null, reply: null, intent: 'move-file' };
   }
 
+  // reuse the previous edit on another file: "apply the same edit to src/b.ts"
+  const reused = parseReuseIntent(text);
+  if (reused) return reused;
+
   // replace [all] "old" with "new" [in <path|dir|glob>|everywhere]
   const replaceRoot = projectRootOf(opts);
   if (!replaceRoot) return noProjectRoot();
@@ -839,18 +1295,31 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
   }
 
   // todo / plan: a harness todowrite call for multi-step tracking.
+  // A bare `todo` (or `todo help`) teaches the syntax instead of failing.
+  const todoText = first.trim();
+  const todoBare = /^(?:please\s+)?(?:todo|todos|plan|tasks?)(?:\s+(?:help|guide|usage|how|syntax))?[?.!。！？]*$/i.test(todoText)
+    || /^(?:(?:怎么|如何|怎样)(?:用|使用)?(?:todo|待办|计划)(?:功能)?|(?:todo|待办)(?:用法|说明|指南))[?.!。！？]*$/iu.test(todoText);
+  if (todoBare) {
+    return { ops: [], directTool: null, reply: TODO_GUIDE, intent: 'todo-help' };
+  }
   m = /^(?:please\s+)?(?:todo|todos|plan|tasks?)\s*[:\-]?\s*([\s\S]+)$/i.exec(first);
   if (m) {
-    const items = m[1]
-      .split(/\r?\n|[;,]\s*/)
-      .map((s) => s.replace(/^\s*(?:[-*]|\d+[.)])\s*/, '').trim())
-      .filter(Boolean);
+    const list = m[1];
+    const splitRe = /^\s*\d+[.)]\s+/.test(list)
+      ? /\r?\n|[;,；，]\s*|\s+(?=\d+[.)]\s+)/
+      : /\r?\n|[;,；，]\s*/;
+    const items = list
+      .split(splitRe)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => parseTodoItem(s))
+      .filter((item): item is TodoItem => item !== null);
     if (items.length) {
       return {
         ops: [],
         directTool: {
           kind: 'todo',
-          values: { todos: items.map((content) => ({ content, status: 'pending', priority: 'medium' })) },
+          values: { todos: items },
         },
         reply: null,
         intent: 'todo',
@@ -916,8 +1385,31 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     };
   }
 
-  if (/^(?:what|why|how|explain|summarize|analyze|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
+  // A pasted error is not a generic question: diagnose authentication and
+  // network failures with the matching checklist before the non-reasoning reply.
+  const pastedAuth = detectAuthIssue(text);
+  if (pastedAuth) {
+    return {
+      ops: [], directTool: null, intent: 'auth-guide',
+      reply: withRepeat(`${describeAuthentication(projectRootOf(opts))}\n\nDetected in your message: ${pastedAuth}`),
+    };
+  }
+  const pastedNet = describeNetworkDiagnosis(text);
+  if (pastedNet) {
+    return {
+      ops: [], directTool: null, intent: 'network-help',
+      reply: withRepeat(pastedNet),
+    };
+  }
+
+  if (/^(?:what|why|how|explain|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
     return { ops: [], directTool: null, reply: withRepeat(NON_REASONING), intent: 'question' };
+  }
+
+  // Prose/generation tasks that no command matched: recommend `/model` rather
+  // than dumping the help panel as if the user had made a typo.
+  if (looksBeyondEngine(text)) {
+    return { ops: [], directTool: null, reply: withRepeat(beyondEngineReply()), intent: 'out-of-scope' };
   }
 
   const word = String(first).split(/\s+/)[0].replace(/[^a-z]/gi, '');

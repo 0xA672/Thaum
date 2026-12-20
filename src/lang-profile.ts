@@ -184,6 +184,91 @@ export const PROFILES: Record<string, LangProfile> = {
     strings: [{ open: '"', close: '"', escape: true }],
     brackets: [['{', '}'], ['[', ']']],
   }),
+  dart: make('dart', {
+    lineComments: ['//'],
+    blockComments: [['/*', '*/']],
+    strings: [
+      { open: '"""', close: '"""', multiline: true, escape: true, interp: true },
+      { open: "'''", close: "'''", multiline: true, escape: true, interp: true },
+      { open: '"', close: '"', escape: true, interp: true },
+      { open: "'", close: "'", escape: true, interp: true },
+    ],
+  }),
+  lua: make('lua', {
+    lineComments: ['--'],
+    blockComments: [['--[[', ']]']],
+    strings: [
+      { open: '[[', close: ']]', escape: false, multiline: true },
+      { open: '"', close: '"', escape: true },
+      { open: "'", close: "'", escape: true },
+    ],
+    brackets: [['(', ')'], ['[', ']'], ['{', '}']],
+  }),
+  r: make('r', {
+    lineComments: ['#'],
+    strings: [{ open: '"', close: '"', escape: true }, { open: "'", close: "'", escape: true }],
+    brackets: [['(', ')'], ['[', ']'], ['{', '}']],
+  }),
+  scala: make('scala', {
+    lineComments: ['//'],
+    blockComments: [['/*', '*/']],
+    strings: [
+      { open: '"""', close: '"""', multiline: true, escape: false, interp: true },
+      { open: '"', close: '"', escape: true, interp: true },
+      { open: "'", close: "'", escape: true },
+    ],
+  }),
+  ex: make('ex', {
+    lineComments: ['#'],
+    strings: [
+      { open: '"""', close: '"""', multiline: true, escape: true, interp: true },
+      { open: '"', close: '"', escape: true, interp: true },
+      { open: "'", close: "'", escape: true },
+    ],
+  }),
+  hs: make('hs', {
+    lineComments: ['--'],
+    blockComments: [['{-', '-}']],
+    // Haskell identifiers may contain apostrophes (`foo'`), so `'` is not a
+    // string delimiter here.
+    strings: [{ open: '"', close: '"', escape: true }],
+  }),
+  clj: make('clj', {
+    lineComments: [';'],
+    strings: [{ open: '"', close: '"', escape: true }],
+  }),
+  perl: make('perl', {
+    lineComments: ['#'],
+    strings: [{ open: '"', close: '"', escape: true }, { open: "'", close: "'", escape: true }],
+  }),
+  toml: make('toml', {
+    lineComments: ['#'],
+    strings: [
+      { open: '"""', close: '"""', multiline: true, escape: true },
+      { open: "'''", close: "'''", multiline: true, escape: false },
+      { open: '"', close: '"', escape: true },
+      { open: "'", close: "'", escape: false },
+    ],
+    brackets: [['[', ']'], ['{', '}']],
+  }),
+  xml: make('xml', {
+    blockComments: [['<!--', '-->']],
+    strings: [{ open: '"', close: '"', escape: false }, { open: "'", close: "'", escape: false }],
+    brackets: [],
+  }),
+  dockerfile: make('dockerfile', {
+    lineComments: ['#'],
+    strings: [{ open: '"', close: '"', escape: true }, { open: "'", close: "'", escape: true }],
+    brackets: [],
+  }),
+  makefile: make('makefile', {
+    lineComments: ['#'],
+    brackets: [],
+  }),
+  ini: make('ini', {
+    lineComments: [';', '#'],
+    brackets: [['[', ']']],
+  }),
 };
 
 // Aliases share the base profile objects (js, java). With PROFILES keyed by
@@ -209,7 +294,26 @@ const EXT: Record<string, string> = {
   html: 'html', htm: 'html', css: 'css', scss: 'css',
   md: 'md', markdown: 'md', yaml: 'yaml', yml: 'yaml', json: 'json',
   c: 'c', h: 'h', cpp: 'cpp', cc: 'cpp', hpp: 'cpp', swift: 'swift',
+  dart: 'dart', lua: 'lua', r: 'r', scala: 'scala', sc: 'scala',
+  ex: 'ex', exs: 'ex', hs: 'hs', lhs: 'hs', clj: 'clj', cljs: 'clj',
+  pl: 'perl', pm: 'perl', toml: 'toml', xml: 'xml', svg: 'xml',
+  ino: 'cpp', gradle: 'java', groovy: 'java',
 };
+
+/** Extensionless (or unusual-name) files with a known language. */
+const FILENAME_LANG: Record<string, string> = {
+  dockerfile: 'dockerfile', containerfile: 'dockerfile',
+  makefile: 'makefile', gnumakefile: 'makefile', 'bsdmakefile': 'makefile',
+  cmakelists: 'makefile', justfile: 'makefile',
+  gemfile: 'rb', rakefile: 'rb', podfile: 'rb',
+  'package.json': 'json', 'tsconfig.json': 'json', 'cargo.toml': 'toml',
+  'pyproject.toml': 'toml', 'go.mod': 'go', 'go.sum': 'go',
+  '.gitignore': 'ini', '.editorconfig': 'ini', '.env': 'ini',
+};
+
+function filenameOf(path: unknown): string {
+  return String(path || '').split(/[\\/]/).pop() || '';
+}
 
 function extensionOf(path: unknown): string {
   const base = String(path || '').split(/[\\/]/).pop() || '';
@@ -231,6 +335,10 @@ export function detectProfile(path: unknown, text: unknown, opts: Opts = {}): La
     if (mapped) return PROFILES[mapped] || PROFILES.default;
     if (EXT[ext]) return PROFILES[EXT[ext]];
   }
+  const base = filenameOf(path).toLowerCase();
+  // `.env.example` and similar dotted names still resolve by their last segment.
+  const known = FILENAME_LANG[base] || (base.includes('.') ? FILENAME_LANG[base.slice(base.lastIndexOf('.') + 1)] : undefined);
+  if (known) return PROFILES[known];
 
   const src = String(text || '');
   const first = src.split('\n', 1)[0];
@@ -450,4 +558,125 @@ export function lexLine(line: unknown, profile?: LangProfile | null): string[] |
   }
 
   return tokens;
+}
+
+/* ------------------------ language knowledge ------------------------ */
+
+/** What Thaum knows about a language without guessing: name, lexical rules,
+ *  extensions and the usual test runner. Used by language questions and the
+ *  test-after-edit toggle. */
+export interface LanguageInfo {
+  id: string;
+  name: string;
+  extension: string;
+  aliases: string[];
+  lineComments: string[];
+  blockComments: Array<[string, string]>;
+  indentSignificant: boolean;
+  testRunner: string;
+}
+
+const LANG_NAME: Record<string, string> = {
+  default: 'Generic C-like', 'c-like': 'Generic C-like', js: 'JavaScript / TypeScript', py: 'Python', go: 'Go',
+  rs: 'Rust', sql: 'SQL', java: 'Java / Kotlin / C# / C / C++ / Swift', php: 'PHP', rb: 'Ruby', sh: 'Shell',
+  html: 'HTML', css: 'CSS', md: 'Markdown', yaml: 'YAML', json: 'JSON',
+  dart: 'Dart', lua: 'Lua', r: 'R', scala: 'Scala', ex: 'Elixir',
+  hs: 'Haskell', clj: 'Clojure', perl: 'Perl', toml: 'TOML', xml: 'XML',
+  dockerfile: 'Dockerfile', makefile: 'Makefile', ini: 'INI',
+};
+
+const EXT_NAME: Record<string, string> = {
+  ts: 'TypeScript', tsx: 'TypeScript (TSX)', jsx: 'JavaScript (JSX)',
+  js: 'JavaScript', mjs: 'JavaScript (ESM)', cjs: 'JavaScript (CommonJS)',
+  py: 'Python', pyw: 'Python', go: 'Go', rs: 'Rust', sql: 'SQL',
+  java: 'Java', kt: 'Kotlin', kts: 'Kotlin', cs: 'C#', c: 'C', h: 'C/C++ header',
+  cpp: 'C++', cc: 'C++', hpp: 'C++ header', swift: 'Swift', php: 'PHP',
+  rb: 'Ruby', sh: 'Shell', bash: 'Bash', zsh: 'Zsh', html: 'HTML', htm: 'HTML',
+  css: 'CSS', scss: 'SCSS', md: 'Markdown', markdown: 'Markdown', yaml: 'YAML',
+  yml: 'YAML', json: 'JSON', dart: 'Dart', lua: 'Lua', r: 'R', scala: 'Scala',
+  sc: 'Scala', ex: 'Elixir', exs: 'Elixir', hs: 'Haskell', lhs: 'Haskell',
+  clj: 'Clojure', cljs: 'ClojureScript', pl: 'Perl', pm: 'Perl', toml: 'TOML',
+  xml: 'XML', svg: 'SVG',
+};
+
+const LANG_TEST_RUNNER: Record<string, string> = {
+  js: 'npm test (or vitest / jest / bun test)',
+  py: 'pytest (or python -m pytest)',
+  go: 'go test ./...',
+  rs: 'cargo test',
+  java: 'gradle test / mvn test',
+  rb: 'bundle exec rake test / rspec',
+  php: 'phpunit',
+  sh: 'bats / shellcheck',
+  dart: 'dart test',
+  lua: 'busted',
+  ex: 'mix test',
+  hs: 'cabal test / stack test',
+  clj: 'clojure -M:test',
+  perl: 'prove',
+  makefile: 'make test',
+};
+
+function aliasesFor(profileId: string): string[] {
+  const out = new Set<string>();
+  for (const [ext, lang] of Object.entries(EXT)) {
+    const profile = PROFILES[lang];
+    if (profile && profile.id === profileId) out.add(ext);
+  }
+  for (const [name, profile] of Object.entries(PROFILES)) {
+    if (profile.id === profileId && !(name in EXT)) out.add(name);
+  }
+  return [...out].sort();
+}
+
+/**
+ * Resolve a path to a human description of its programming language. Returns
+ * null for an unknown extension instead of pretending it is C-like.
+ */
+export function languageInfoForPath(path: unknown, opts: Opts = {}): LanguageInfo | null {
+  if (String(opts.lang || 'auto') === 'off') return null;
+  const ext = extensionOf(path);
+  const base = filenameOf(path).toLowerCase();
+  let key: string | null = null;
+  if (String(opts.lang || 'auto') !== 'auto' && PROFILES[String(opts.lang)]) {
+    key = String(opts.lang);
+  }
+  if (!key && ext) {
+    const map = opts.languages && typeof opts.languages === 'object' ? opts.languages : {};
+    const mapped = map[`.${ext}`] || map[ext];
+    if (mapped && PROFILES[mapped]) key = mapped;
+    else if (EXT[ext]) key = EXT[ext];
+  }
+  if (!key) {
+    const known = FILENAME_LANG[base] || (base.includes('.') ? FILENAME_LANG[base.slice(base.lastIndexOf('.') + 1)] : undefined);
+    if (known) key = known;
+  }
+  if (!key) return null;
+  const profile = PROFILES[key] || PROFILES.default!;
+  const name = EXT_NAME[ext] || LANG_NAME[profile.id] || profile.id;
+  return {
+    id: profile.id,
+    name,
+    extension: ext ? `.${ext}` : base,
+    aliases: aliasesFor(profile.id),
+    lineComments: [...(profile.lineComments || [])],
+    blockComments: [...(profile.blockComments || [])],
+    indentSignificant: !!profile.indentSignificant,
+    testRunner: LANG_TEST_RUNNER[profile.id] || '',
+  };
+}
+
+/** The languages Thaum carries lexical knowledge for, for discovery answers. */
+export function supportedLanguages(): Array<{ id: string; name: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ id: string; name: string }> = [];
+  const add = (profile: LangProfile | undefined) => {
+    if (!profile || profile.id === 'default' || profile.id === 'c-like' || seen.has(profile.id)) return;
+    seen.add(profile.id);
+    out.push({ id: profile.id, name: LANG_NAME[profile.id] || profile.id });
+  };
+  for (const lang of Object.values(EXT)) add(PROFILES[lang]);
+  for (const name of Object.values(FILENAME_LANG)) add(PROFILES[name]);
+  for (const profile of Object.values(PROFILES)) add(profile);
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }

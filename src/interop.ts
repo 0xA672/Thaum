@@ -171,7 +171,7 @@ export function chatToResponses(result: Decision, body: Record<string, any> = {}
     truncation: body.truncation ?? 'disabled',
     usage: {
       input_tokens: result.meta.inTokens,
-      input_tokens_details: { cached_tokens: 0 },
+      input_tokens_details: { cached_tokens: Number(result.meta.cachedTokens) || 0 },
       output_tokens: result.meta.outTokens + (Number(result.meta.thinkingTokens) || 0),
       output_tokens_details: { reasoning_tokens: Number(result.meta.thinkingTokens) || 0 },
       total_tokens: result.meta.inTokens + result.meta.outTokens + (Number(result.meta.thinkingTokens) || 0),
@@ -306,8 +306,11 @@ export function chatToAnthropic(result: Decision, body: Record<string, any> = {}
     stop_reason: result.mode === 'tools' ? 'tool_use' : 'end_turn',
     stop_sequence: null,
     usage: {
-      input_tokens: result.meta.inTokens,
+      // Anthropic excludes cache reads from input_tokens and reports them in
+      // cache_read_input_tokens, so the sum stays equal to our prompt count.
+      input_tokens: Math.max(0, result.meta.inTokens - (Number(result.meta.cachedTokens) || 0)),
       output_tokens: result.meta.outTokens,
+      cache_read_input_tokens: Number(result.meta.cachedTokens) || 0,
     },
   };
 }

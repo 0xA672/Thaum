@@ -204,6 +204,10 @@ export interface DecisionMeta {
   warnings: string[];
   inTokens: number;
   outTokens: number;
+  /** Prompt tokens served from the token cache (OpenAI `cached_tokens`). */
+  cachedTokens?: number;
+  /** Fraction of prompt tokens served from cache, 0..1. */
+  cacheHitRate?: number;
   cache?: string;
   strategy?: string;
   /** Explicit lifecycle phase of this turn (see src/turn-phase.ts). */
@@ -419,6 +423,8 @@ export interface Opts extends Record<string, any> {
   prefer?: string;
   force?: boolean | string | null;
   verify?: boolean;
+  testAfterEdit?: boolean;
+  testCommand?: string;
   preflightRead?: boolean;
   defaultPath?: string;
   keepTrailingWs?: boolean;
