@@ -10,12 +10,6 @@ export function hashText(text: unknown): string {
 }
 
 /**
- * Parsing depends on more than the paste: `root` rewrites paths, `defaultPath`
- * fills in a missing header, the rules change normalization, and the language
- * overrides change detection. Key the cache on all of it, or a parse cached
- * before a `--root` change leaks stale paths into the next request.
- */
-/**
  * A stable string for a value that may not be JSON: sorted keys so two equal
  * rule sets written in a different order share a fingerprint, and explicit
  * markers for the things JSON silently drops (functions, regexes, undefined)
@@ -30,7 +24,7 @@ export function canonicalKey(value: unknown): string {
     return `fn:${fn.name || 'anonymous'}:${Function.prototype.toString.call(fn).length}`;
   }
   if (t === 'bigint') return `bigint:${String(value)}`;
-  if (t === 'number') return Number.isFinite(value as number) ? `num:${String(value)}` : `num:${String(value)}`;
+  if (t === 'number') return `num:${String(value)}`;
   if (t === 'string' || t === 'boolean') return JSON.stringify(value);
   if (t === 'symbol') return `symbol:${String((value as symbol).description ?? '')}`;
   if (value instanceof RegExp) return `re:${value.source}/${value.flags}`;
@@ -40,6 +34,12 @@ export function canonicalKey(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
 }
 
+/**
+ * Parsing depends on more than the paste: `root` rewrites paths, `defaultPath`
+ * fills in a missing header, the rules change normalization, and the language
+ * overrides change detection. Key the cache on all of it, or a parse cached
+ * before a `--root` change leaks stale paths into the next request.
+ */
 export function configFingerprint(opts: Opts = {}): string {
   const parts = [
     opts.keepTrailingWs ? 'ws1' : 'ws0',
