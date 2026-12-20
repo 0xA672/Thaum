@@ -97,33 +97,42 @@ function parseArgs(argv: string[]): ParsedArgs {
   const opts: ParsedArgs = { _: [] };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--root') opts.root = argv[++i];
-    else if (a === '--prefer') opts.prefer = argv[++i];
-    else if (a === '--port') opts.port = Number(argv[++i]);
-    else if (a === '--host') opts.host = argv[++i];
+    // Every flag that takes a value asks for it here, so a flag at the end of the
+    // line is a usage error instead of a silent `undefined` (which used to become
+    // the literal path "undefined" or port NaN downstream).
+    const value = (): string => {
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith('--')) fail(`${a} needs a value`, 2);
+      i += 1;
+      return v;
+    };
+    if (a === '--root') opts.root = value();
+    else if (a === '--prefer') opts.prefer = value();
+    else if (a === '--port') opts.port = Number(value());
+    else if (a === '--host') opts.host = value();
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--print-diff') opts.printDiff = true;
     else if (a === '--apply') opts.apply = true;
-    else if (a === '--accept') opts.accept = Number(argv[++i]);
-    else if (a === '--min-evidence') opts.minEvidence = Number(argv[++i]);
+    else if (a === '--accept') opts.accept = Number(value());
+    else if (a === '--min-evidence') opts.minEvidence = Number(value());
     else if (a === '--json') opts.json = true;
     else if (a === '--optimize') opts.optimize = true;
     else if (a === '--write') opts.write = true;
     else if (a === '--allow-exported') opts.allowExported = true;
     else if (a === '--allow-warnings') opts.allowWarnings = true;
-    else if (a === '--params') opts.params = argv[++i];
+    else if (a === '--params') opts.params = value();
     else if (a === '--explain') opts.explain = true;
     else if (a === '--force') opts.force = true;
-    else if (a === '--actor') opts.actor = argv[++i];
-    else if (a === '--request') opts.request = argv[++i];
-    else if (a === '--session') opts.sessionId = argv[++i];
+    else if (a === '--actor') opts.actor = value();
+    else if (a === '--request') opts.request = value();
+    else if (a === '--session') opts.sessionId = value();
     else if (a === '--expect-hash') {
       opts.expect = opts.expect || [];
-      opts.expect.push(argv[++i]);
+      opts.expect.push(value());
     }
     else if (a === '--pick') {
       opts.pick = opts.pick || [];
-      opts.pick.push(argv[++i]);
+      opts.pick.push(value());
     }
     else if (a === '--print-config') opts.printConfig = true;
     else if (a === '-v' || a === '--version') opts.version = true;
@@ -384,13 +393,18 @@ function cmdUndo(opts: ParsedArgs) {
 
 function cmdRecover(opts: ParsedArgs) {
   const root = opts.root || process.cwd();
-  const result = recoverLast(root);
+  // `recover --force` is the deliberate rollback: it restores pre-images even
+  // when the file moved since the transaction that would be undone.
+  const result = recoverLast(root, { force: opts.force === true });
   if (opts.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } else {
     for (const r of result.results) process.stdout.write(`  ${r.action} ${r.path}\n`);
+    for (const d of result.drift) {
+      process.stdout.write(`  drift ${d.path}: the journal recorded ${d.expected ?? '(absent)'}, the file is ${d.actual ?? '(absent)'}\n`);
+    }
     for (const e of result.errors) process.stderr.write(`error: ${e}\n`);
-    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}\n`);
+    process.stdout.write(`recovered ${result.restored} file(s)${result.txn ? ` from transaction ${result.txn}` : ''}${result.forced ? ' (forced)' : ''}\n`);
   }
   if (result.errors.length) process.exit(1);
 }
@@ -414,7 +428,12 @@ function cmdAudit(opts: ParsedArgs) {
   if (opts.json) {
     process.stdout.write(`${JSON.stringify({ ...journal, journal, metrics, ok, lastTxn }, null, 2)}\n`);
   } else {
-    process.stdout.write(`journal: ${journal.ok ? `ok (${journal.entries} entries)` : `BROKEN at entry ${journal.at}`}\n`);
+    const readErrors = journal.errors?.length || 0;
+    process.stdout.write(`journal: ${journal.ok
+      ? `ok (${journal.entries} entries${journal.truncatedTail ? ', torn final line ignored' : ''})`
+      : readErrors
+        ? `UNREADABLE (${readErrors} bad line(s), first at ${journal.errors?.[0]?.file}:${journal.errors?.[0]?.line})`
+        : `BROKEN at entry ${journal.at}`}\n`);
     process.stdout.write(`metrics: ${metrics.ok ? `ok (${metrics.entries} entries)` : `BROKEN at entry ${metrics.at}`}\n`);
     if (lastTxn) {
       const request = lastTxn.request ? ` for ${lastTxn.request}` : '';
