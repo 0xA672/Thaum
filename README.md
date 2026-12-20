@@ -54,8 +54,9 @@ What it adds beyond a plain patch translator:
 - **safe application** — `add` never clobbers, EOL/BOM are preserved, symlink
   escapes are refused, writes are atomic and journaled, and re-sent diffs are
   detected as already applied instead of failing;
-- **durable undo** — a bounded ring of confirmed patches, `.thaum/journal.jsonl`
-  backups, `thaum undo` and `thaum recover`;
+- **durable undo** — a bounded ring of confirmed patches, a segmented,
+  hash-chained journal with content-addressed backups, `thaum undo`, and a
+  `thaum recover` that refuses to overwrite newer work;
 - **content-level safety** — sensitive paths, credential-shaped added lines, and
   effect-based shell policy (`shell-effects`) instead of a regex denylist;
 - **a deterministic review mode** — `symbolic-review` lints the diff without
@@ -981,7 +982,7 @@ thaum apply patch.diff [--root .] [--dry-run] [--print-diff]
                        [--actor <name>] [--request <label>]
 thaum reverse patch.diff [--json]
 thaum undo [--apply] [--root .] [--json]
-thaum recover [--root .]
+thaum recover [--root .] [--force]
 thaum normalize messy.txt [--explain]
 thaum parse patch.diff [--explain] [--json]
 thaum review patch.diff [--json]
@@ -1002,9 +1003,12 @@ content first; when it matches several files the CLI lists them and stops
 (exit `2`) rather than picking one, and `--pick` answers the question
 (`--pick src/a.js`, `--pick src/a.js:42`, `--pick all`). `add` refuses to
 overwrite an existing file unless `--force`; `write` always overwrites; `move`
-refuses an existing target. The dominant EOL and any BOM are preserved, binary
-files are refused, and every write goes through a temp file plus rename with a
-backup and a journal row under `.thaum/`. `--print-diff` renders the parsed ops
+refuses an existing target. The dominant EOL, any BOM and the file's permission
+bits are preserved (a `0755` script stays executable, a `0600` key stays
+private), a write through a symlink updates the link's target instead of
+replacing the link, binary files are refused, and every write goes through a
+temp file plus rename — `fsync`ed before the rename and after it — with a backup
+and a journal row under `.thaum/`. `--print-diff` renders the parsed ops
 as a `git apply`-able unified diff instead of writing.
 
 A plan is only allowed to land on the bytes it was written against — optimistic
@@ -1034,9 +1038,23 @@ diff alone; that is reported instead of guessed.
 
 `undo` inverts the last *confirmed* patch (`--apply` writes it); `recover`
 restores the most recent journal transaction, which is what makes a crashed or
-partial apply recoverable. The journal is a hash chain (`prev` + entry → `hash`),
-and `thaum audit` walks both the journal and the metrics ledger and reports the
-first broken link. `thaum replay` goes further: it re-derives every transaction
+partial apply recoverable. Recovery refuses to clobber work it did not write: if
+a file no longer holds the post-image the journal recorded for it, that row is
+reported as `drift` and left alone, because something edited it after the
+transaction. `--force` is the deliberate rollback. The journal is a hash chain
+(`prev` + entry → `hash`), and `thaum audit` walks both the journal and the
+metrics ledger and reports the first broken link. It also fails closed: a line
+it cannot parse is reported with its file and line instead of being dropped, so
+a corrupt journal can never read as an empty, clean one — and `apply` refuses to
+write on top of a journal that does not verify. A crash-torn *final* line is
+tolerated and reported as such.
+
+The journal directory holds `journal.jsonl` (the active segment), `segments/`
+(sealed files, rotated at `journalSegmentRows` rows), `head.json` (the chain head
+and row count, replaced atomically), `idem.jsonl` (a small ops-hash → transaction
+index, so a retried patch does not re-read every historical row) and `backups/`
+(content-addressed pre-images). Appending is O(1) in the journal's length rather
+than O(rows). `thaum replay` goes further: it re-derives every transaction
 from the recorded pre-image (the backup) and the recorded ops, compares the
 result with the post-image hash the journal claims, and reports files whose
 current bytes disagree with the journal's last word on them. It writes nothing,

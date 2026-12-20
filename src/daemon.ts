@@ -8,7 +8,9 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -100,11 +102,28 @@ export function clearRunningState() {
   }
 }
 
+/**
+ * The last 2 KB of the log, read by seeking rather than loading the file.
+ *
+ * The daemon's log grows for the life of the process, and this runs on the
+ * readiness path; reading megabytes to show 2000 characters is pure waste.
+ */
 function tail(file: string): string {
+  const want = 2048;
+  let fd: number | null = null;
   try {
-    return readFileSync(file, 'utf8').slice(-2000);
+    const size = statSync(file).size;
+    const start = Math.max(0, size - want);
+    const length = size - start;
+    if (length <= 0) return '';
+    const buf = Buffer.alloc(length);
+    fd = openSync(file, 'r');
+    readSync(fd, buf, 0, length, start);
+    return buf.toString('utf8').slice(-2000);
   } catch {
     return '';
+  } finally {
+    if (fd != null) { try { closeSync(fd); } catch { /* already closed */ } }
   }
 }
 

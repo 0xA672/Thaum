@@ -15,6 +15,9 @@
 import { createHash } from 'node:crypto';
 import { hunkOld, hunkNew } from './diff-parser.js';
 import { locate } from './anchors.js';
+import { indexOf } from './file-index.js';
+import { resolveHunk, type ResolvePolicy } from './hunk-resolution.js';
+import { detectProfile } from './lang-profile.js';
 import { reverseHunks } from './reverse.js';
 import {
   type Claim, type EvidenceRef,
@@ -182,24 +185,55 @@ export function applicable(op: Op, state?: CalculusState): Claim<boolean> {
     // Only the hash is known, not the bytes: anchors cannot be checked.
     return unknown(`only the hash of ${target} is known, not its content`, { about: [target] });
   }
+  // Applicability is a *projection* of the same decision the executor makes, so
+  // the plan can no longer print a precondition the engine itself violates: a
+  // hunk that re-anchors by growing context is applicable, and one that matches
+  // several regions and cannot be grown is not.
+  const index = indexOf(snap.text);
+  const profile = detectProfile(target, snap.text, {});
   const evidence: EvidenceRef[] = [];
   for (const h of update.hunks || []) {
     const old = hunkOld(h);
     const nw = hunkNew(h);
-    if (old === nw) continue;
-    if (!old) {
-      // An insert-only hunk has no anchor text to prove its position against.
-      return unknown(`an insert-only hunk in ${target} has no anchor text to prove its position`, { about: [target] });
-    }
-    const loc = locate(snap.text, old, { unify: false, fuzzy: false });
+    if (old === nw && h.atEof !== true) continue;
     const all = update.replaceAll === true || h.replaceAll === true;
-    if (!loc.count) {
-      return contradicted(false, `hunk old text is not present in ${target}`, pathEvidence('anchor-miss', target), { about: [target] });
+    const policy: ResolvePolicy = {
+      ...(profile ? { profile } : {}),
+      ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
+      replaceAll: all,
+    };
+    const res = resolveHunk(index, h, policy);
+    switch (res.kind) {
+      case 'noop':
+        continue;
+      case 'context-free':
+        // An insert with no anchor and no line prior has no position to prove.
+        return unknown(`an insert-only hunk in ${target} has no anchor text to prove its position`, { about: [target] });
+      case 'eof-append':
+        evidence.push({ kind: 'append', id: target, digest: sha256(res.append.addLines.join('\n')) });
+        continue;
+      case 'exact':
+      case 'reanchored':
+        evidence.push(pathEvidence('anchor', target, sha256(old)));
+        continue;
+      case 'already-applied':
+        evidence.push({ kind: 'already-applied', id: target, note: `the new text is already present (${res.evidence})` });
+        continue;
+      case 'ambiguous':
+        return contradicted(false, `hunk old text matches ${res.count} regions in ${target}`, pathEvidence('anchor-ambiguous', target), { about: [target] });
+      case 'stale':
+        return contradicted(false, `hunk old text is not present in ${target}`, pathEvidence('anchor-miss', target), { about: [target] });
+      case 'repaired':
+        evidence.push(pathEvidence('anchor-repaired', target, sha256(old)));
+        continue;
+      case 'truncated':
+      case 'unresolved':
+        return unknown(`the hunk in ${target} cannot be resolved (${res.kind})`, { about: [target] });
+      default: {
+        const never: never = res;
+        return unknown(`unhandled resolution ${JSON.stringify(never)}`, { about: [target] });
+      }
     }
-    if (!all && loc.count !== 1) {
-      return contradicted(false, `hunk old text matches ${loc.count} regions in ${target}`, pathEvidence('anchor-ambiguous', target), { about: [target] });
-    }
-    evidence.push(pathEvidence('anchor', target, sha256(old)));
   }
   if (!evidence.length) {
     // Every hunk is a no-op; the operation changes nothing.
@@ -395,25 +429,25 @@ export function commutes(a: Op, b: Op, state?: CalculusState): Claim<boolean> {
     if (!snap.known || !snap.exists || snap.text === undefined) {
       return unknown(`cannot prove the disjoint updates on ${path} commute without the current file content`, { about });
     }
-    let offsetA = -1;
-    let offsetB = -1;
-    for (const h of ha) {
-      if (!h.old || h.old === h.next) continue;
-      const loc = locate(snap.text, h.old, { unify: false, fuzzy: false });
-      if (loc.count !== 1 || loc.indices.length !== 1) {
-        return unknown(`an update on ${path} does not locate uniquely in the current content`, { about });
+    // Every *active* hunk has to locate, not just the last one: overwriting a
+    // single offset per side made this check meaningless for multi-hunk updates.
+    const offsetsOf = (hs: HunkText[]): number[] | null => {
+      const out: number[] = [];
+      for (const h of hs) {
+        if (!h.old || h.old === h.next) continue;
+        const loc = locate(snap.text as string, h.old, { unify: false, fuzzy: false });
+        if (loc.count !== 1 || loc.indices.length !== 1) return null;
+        out.push(loc.indices[0]);
       }
-      offsetA = loc.indices[0];
+      return out;
+    };
+    const offsetsA = offsetsOf(ha);
+    const offsetsB = offsetsOf(hb);
+    if (!offsetsA || !offsetsB) {
+      return unknown(`an update on ${path} does not locate uniquely in the current content`, { about });
     }
-    for (const h of hb) {
-      if (!h.old || h.old === h.next) continue;
-      const loc = locate(snap.text, h.old, { unify: false, fuzzy: false });
-      if (loc.count !== 1 || loc.indices.length !== 1) {
-        return unknown(`an update on ${path} does not locate uniquely in the current content`, { about });
-      }
-      offsetB = loc.indices[0];
-    }
-    if (offsetA >= 0 && offsetB >= 0 && offsetA !== offsetB) {
+    const intersects = offsetsA.some((a) => offsetsB.includes(a));
+    if (offsetsA.length > 0 && offsetsB.length > 0 && !intersects) {
       return proven(true, [{
         kind: 'disjoint-ranges',
         id: path,
@@ -509,7 +543,15 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
     if (ua.replaceAll !== true && ub.replaceAll !== true && ua.hunks?.length === 1 && ub.hunks?.length === 1) {
       const ra = { old: hunkOld(ua.hunks[0]!), next: hunkNew(ua.hunks[0]!) };
       const rb = { old: hunkOld(ub.hunks[0]!), next: hunkNew(ub.hunks[0]!) };
-      if (ra.next === rb.old && ra.old !== ra.next && rb.old !== rb.next) {
+      // A replace chain needs two *anchored* replacements. An insert-only hunk
+      // has `old === ''`, and `''` occurs at offset 0 of everything, so the old
+      // side condition ("A has exactly one occurrence before B") was vacuously
+      // true and the reduction was claimed proven for a pair that cannot even be
+      // applied. An append has no line anchor either.
+      const anchored = (h: Hunk, r: { old: string; next: string }): boolean =>
+        Boolean(r.old) && r.old !== r.next && h.atEof !== true && h.replaceAll !== true;
+      if (anchored(ua.hunks[0]!, ra) && anchored(ub.hunks[0]!, rb)
+        && ra.next === rb.old) {
         // The side condition: B = ra.next must not have an occurrence before
         // the replaced A, otherwise the second replacement could hit an earlier B.
         const path = pa.paths[0];
@@ -521,7 +563,7 @@ export function compose(a: Op, b: Op, state?: CalculusState): ComposeResult {
           if (firstA >= 0 && (firstB < 0 || firstB >= firstA)) {
             // Also require A itself to occur only once (both updates are
             // first-occurrence replacements, so uniqueness makes the identity exact).
-            const aCount = before.split(ra.old).length - 1;
+            const aCount = locate(before, ra.old, { unify: false, fuzzy: false }).count;
             if (aCount === 1) {
               const reducedHunk: Hunk = {
                 ...ua.hunks[0],

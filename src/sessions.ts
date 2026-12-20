@@ -5,6 +5,13 @@
 import { createLru } from './cache.js';
 const TTL_MS = 30 * 60 * 1000;
 const SESSIONS = createLru<{ messages: unknown[]; at: number }>(32);
+/**
+ * The undone-greeting flag is keyed by session, and a public server sees session
+ * ids it has never seen before on every request. An unbounded `Map` here grew
+ * for the life of the process; the flag is worth one boolean and one turn, so
+ * the coldest sessions are forgotten instead.
+ */
+const MAX_FLAGGED_SESSIONS = 256;
 
 /**
  * Session-scoped "an undone greeting is pending" flag.
@@ -15,7 +22,7 @@ const SESSIONS = createLru<{ messages: unknown[]; at: number }>(32);
  * input, or a session clear/reset, erases it. It is intentionally not a
  * counter, not a list, and not a general memory of deleted content.
  */
-const UNDONE_GREETING = new Map<string, boolean>();
+const UNDONE_GREETING = createLru<boolean>(MAX_FLAGGED_SESSIONS);
 
 export function rememberSession(id: unknown, messages: unknown[]): void {
   if (!id) return;
@@ -61,6 +68,11 @@ export function takeUndoneGreeting(session: string): boolean {
     return true;
   }
   return false;
+}
+
+/** How many sessions currently carry the flag (diagnostics and tests). */
+export function undoneGreetingCount(): number {
+  return UNDONE_GREETING.size;
 }
 
 /** Clear the flag without consuming it (non-greeting input, clear, reset). */

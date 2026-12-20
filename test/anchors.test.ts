@@ -366,3 +366,13 @@ test('an end-of-file append is visible to hash verification', () => {
   assert.equal(applied.ok, true);
   assert.equal(applied.text, 'a\nb\ntail\n');
 });
+
+test('a banner line before a numbered body does not defeat gutter detection', () => {
+  // A read tool that prefixes a header. The first line is not numbered, so a
+  // detector that gave up on the ratio seen so far would leave the gutter in.
+  const body = Array.from({ length: 40 }, (_, i) => `${i + 1}\tconst v${i} = ${i};`);
+  const stripped = stripLineNumbers(['here is src/a.ts:', ...body].join('\n'));
+  assert.ok(stripped, 'the numbered body is still recognised');
+  assert.equal(stripped!.split('\n')[0], 'here is src/a.ts:', 'the banner line is left alone');
+  assert.equal(stripped!.split('\n')[1], 'const v0 = 0;');
+});

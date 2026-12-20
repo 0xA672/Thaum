@@ -10,6 +10,31 @@ export function hashText(text: unknown): string {
 }
 
 /**
+ * A stable string for a value that may not be JSON: sorted keys so two equal
+ * rule sets written in a different order share a fingerprint, and explicit
+ * markers for the things JSON silently drops (functions, regexes, undefined)
+ * so two *different* rule sets can never collide on `{}`.
+ */
+export function canonicalKey(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'function') {
+    const fn = value as (...args: unknown[]) => unknown;
+    return `fn:${fn.name || 'anonymous'}:${Function.prototype.toString.call(fn).length}`;
+  }
+  if (t === 'bigint') return `bigint:${String(value)}`;
+  if (t === 'number') return `num:${String(value)}`;
+  if (t === 'string' || t === 'boolean') return JSON.stringify(value);
+  if (t === 'symbol') return `symbol:${String((value as symbol).description ?? '')}`;
+  if (value instanceof RegExp) return `re:${value.source}/${value.flags}`;
+  if (Array.isArray(value)) return `[${value.map(canonicalKey).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalKey(obj[k])}`).join(',')}}`;
+}
+
+/**
  * Parsing depends on more than the paste: `root` rewrites paths, `defaultPath`
  * fills in a missing header, the rules change normalization, and the language
  * overrides change detection. Key the cache on all of it, or a parse cached
@@ -22,8 +47,8 @@ export function configFingerprint(opts: Opts = {}): string {
     String(opts.root ?? ''),
     String(opts.defaultPath ?? ''),
     String(opts.lang ?? ''),
-    Array.isArray(opts.rules) ? JSON.stringify(opts.rules) : '[]',
-    opts.languages && typeof opts.languages === 'object' ? JSON.stringify(opts.languages) : '{}',
+    Array.isArray(opts.rules) ? canonicalKey(opts.rules) : '[]',
+    opts.languages && typeof opts.languages === 'object' ? canonicalKey(opts.languages) : '{}',
   ];
   return hashText(parts.join('\u0000')).slice(0, 16);
 }

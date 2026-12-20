@@ -14,15 +14,20 @@
 
 import {
   readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync,
-  chmodSync, realpathSync, unlinkSync, linkSync,
+  chmodSync, realpathSync, unlinkSync, linkSync, lstatSync, openSync, fsyncSync, closeSync,
 } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { hunkOld, hunkNew } from './diff-parser.js';
-import { locate, reanchorHunk, applyOpsToText } from './anchors.js';
+import { applyOpsToText } from './anchors.js';
+import { indexOf } from './file-index.js';
+import {
+  resolveHunk, applyResolution, type ResolvePolicy,
+} from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
 import { reviewOps } from './review.js';
-import { config } from './config.js';
+import {
+  journalDir, journalEntries, auditJournal, readJournal, appendJournal, lookupIdem, recordIdem,
+} from './journal.js';
 
 const sha1 = (buf: unknown): string => createHash('sha1').update(buf as any).digest('hex');
 let txnSeq = 0;
@@ -107,11 +112,10 @@ function expectationMap(value: unknown): Map<string, string> {
   return out;
 }
 
-/** Replace exactly one occurrence without interpreting `$` in the replacement. */
-function replaceFirst(text: string, needle: string, replacement: string): string {
-  const i = text.indexOf(needle);
-  if (i < 0) return text;
-  return text.slice(0, i) + replacement + text.slice(i + needle.length);
+/** Layer the file's language profile onto a resolution policy. */
+function withProfilePolicy(policy: ResolvePolicy, path: string, text: string, opts: Opts): ResolvePolicy {
+  const profile = detectProfile(path, text, opts);
+  return profile ? { ...policy, profile } : policy;
 }
 
 /**
@@ -174,33 +178,98 @@ function encodeText(text: unknown, { bom = false, eol = '\n' }: { bom?: boolean;
   return `${bom ? '\uFEFF' : ''}${String(text).replace(/\n/g, eol)}`;
 }
 
-function writeAtomic(abs: string, content: string | Buffer): void {
+/**
+ * Replace a file's bytes atomically.
+ *
+ * Three things the naive write-temp-then-rename gets wrong, all fixed here:
+ *
+ *   * a symlinked target is *replaced by* the rename, so the link's target is
+ *     never updated and the link is lost — resolve it first and write the
+ *     target, which `containedPath` already validated through `realpath`;
+ *   * the new file is created with the process umask, so 0755 or 0600 silently
+ *     became 0644 on every edit — carry the original mode across;
+ *   * a rename can be durable while the data behind it is not — fsync the temp
+ *     before the rename and the directory after it.
+ */
+function writeAtomic(abs: string, content: string | Buffer, mode?: number | null): void {
   mkdirSync(dirname(abs) || '.', { recursive: true });
-  const tmp = `${abs}.thaum-${process.pid}-${Date.now()}.tmp`;
-  writeFileSync(tmp, content);
-  renameSync(tmp, abs);
+  let target = abs;
+  let originalMode = mode ?? null;
+  try {
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink()) target = realpathSync(abs);
+    if (originalMode == null) originalMode = statModeOf(target);
+  } catch { /* target does not exist yet: nothing to preserve */ }
+
+  const tmp = `${target}.thaum-${process.pid}-${Date.now()}.tmp`;
+  const fd = openSync(tmp, 'w', originalMode == null ? 0o666 : originalMode);
+  try {
+    writeFileSync(fd, content);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (originalMode != null) {
+    try { chmodSync(tmp, originalMode); } catch { /* best effort: ownership */ }
+  }
+  renameSync(tmp, target);
+  try {
+    const dirFd = openSync(dirname(target) || '.', 'r');
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  } catch { /* directory fsync is best effort on some platforms */ }
 }
 
-function modeNumber(mode: unknown): number | null {
-  if (mode == null) return null;
-  const n = parseInt(String(mode).slice(-4), 8);
+/**
+ * Read a file mode from anything a caller might hand us: a number (either a
+ * plain permission mask or a full `fs.Stats.mode` like 33188), an octal string
+ * ("0755", "755", "100644"), or an `op.modeChange` payload.
+ *
+ * The old implementation sliced the last four *decimal* digits and re-parsed
+ * them as octal, so a stat mode 33188 became "3188" and parsed as 0o310 — a
+ * permission change nobody asked for.
+ */
+export function modeNumber(mode: unknown): number | null {
+  if (mode == null || mode === '') return null;
+  if (typeof mode === 'number' && Number.isFinite(mode)) {
+    return mode & 0o7777;
+  }
+  const text = String(mode).trim().replace(/^0o/i, '');
+  if (!/^[0-7]+$/.test(text)) return null;
+  // A full stat mode in octal ("100644") carries the file-type bits in its
+  // leading digit; the permission mask is what we want.
+  const n = parseInt(text.length > 4 ? text.slice(-4) : text, 8);
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Where a write to `abs` must actually land.
+ *
+ * `rename` replaces a symlink with a regular file, so writing to a linked path
+ * used to silently destroy the link and leave its target untouched.
+ * `containedPath` has already validated the *resolved* target, so following the
+ * link here stays inside the root.
+ */
+function resolveWriteTarget(abs: string): string {
+  try {
+    if (lstatSync(abs).isSymbolicLink()) return realpathSync(abs);
+  } catch {
+    // Does not exist: there is no link to follow.
+  }
+  return abs;
+}
+
+/** Permission bits of an existing path, or null when it cannot be stat'ed. */
+function statModeOf(abs: string): number | null {
+  try {
+    return lstatSync(abs).mode & 0o7777;
+  } catch {
+    return null;
+  }
 }
 
 /* --------------------------------- journal -------------------------------- */
 
-export function journalDir(root: string): string {
-  return config.journalDir ? resolve(root, config.journalDir) : join(root, '.thaum');
-}
-
-export function journalEntries(root: string): Array<Record<string, any>> {
-  const file = join(journalDir(root), 'journal.jsonl');
-  try {
-    return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  } catch {
-    return [];
-  }
-}
+export { journalDir, journalEntries, auditJournal };
 
 function backupBuffer(root: string, buf: Buffer): string {
   const dir = join(journalDir(root), 'backups');
@@ -209,37 +278,6 @@ function backupBuffer(root: string, buf: Buffer): string {
   const file = join(dir, h);
   if (!existsSync(file)) writeFileSync(file, buf, { mode: 0o600 });
   return h;
-}
-
-function appendJournal(root: string, entry: Record<string, any>, prevHash = ''): string {
-  const dir = journalDir(root);
-  mkdirSync(dir, { recursive: true });
-  const body = { ...entry, prev: prevHash };
-  const hash = createHash('sha256').update(prevHash + JSON.stringify(body)).digest('hex');
-  writeFileSync(join(dir, 'journal.jsonl'), `${JSON.stringify({ ...body, hash })}\n`, { flag: 'a' });
-  return hash;
-}
-
-/** Walk the journal and check every link in the hash chain. */
-export function auditJournal(root: string): {
-  ok: boolean;
-  entries: number;
-  at?: number;
-  expected?: string;
-  found?: string | null;
-  head?: string;
-} {
-  const entries = journalEntries(root);
-  let prev = '';
-  for (let i = 0; i < entries.length; i += 1) {
-    const { hash, ...body } = entries[i];
-    const expect = createHash('sha256').update(prev + JSON.stringify(body)).digest('hex');
-    if (hash !== expect) {
-      return { ok: false, entries: entries.length, at: i, expected: expect, found: hash || null };
-    }
-    prev = hash;
-  }
-  return { ok: true, entries: entries.length, head: prev };
 }
 
 /**
@@ -252,15 +290,15 @@ export function auditJournal(root: string): {
  */
 export function preImages(root: string, opts: Opts = {}): Map<string, string> {
   const limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Number(opts.limit) : 16;
-  const out = new Map();
-  const entries = journalEntries(root);
+  const out = new Map<string, string>();
+  const { entries } = readJournal(root);
   for (let i = entries.length - 1; i >= 0 && out.size < limit; i -= 1) {
     const e = entries[i];
-    if (!e.backup || out.has(e.path)) continue;
+    if (!e.backup || out.has(String(e.path))) continue;
     try {
-      const buf = readFileSync(join(journalDir(root), 'backups', e.backup));
+      const buf = readFileSync(join(journalDir(root), 'backups', String(e.backup)));
       if (buf.includes(0)) continue; // binary files are not merge bases
-      out.set(e.path, buf.toString('utf8'));
+      out.set(String(e.path), buf.toString('utf8'));
     } catch {
       // A pruned backup is not an error: the hunk simply stays stale.
     }
@@ -295,6 +333,8 @@ export interface ReplayReport {
   rows: ReplayRow[];
   /** Files whose current bytes disagree with the last recorded post-image. */
   drift: Array<{ path: string; expected: string; actual: string | null }>;
+  /** Lines of the journal that could not be read. Never silent. */
+  errors: Array<{ file: string; line: number; reason: string }>;
 }
 
 /**
@@ -308,7 +348,8 @@ export interface ReplayReport {
  * them, which is what an edit made outside the journal looks like.
  */
 export function replayJournal(root: string): ReplayReport {
-  const entries = journalEntries(root);
+  const read = readJournal(root);
+  const entries = read.entries;
   const chain = auditJournal(root).ok;
   const rows: ReplayRow[] = [];
   const drift: Array<{ path: string; expected: string; actual: string | null }> = [];
@@ -407,36 +448,75 @@ export function replayJournal(root: string): ReplayReport {
     skipped,
     rows,
     drift,
+    errors: read.errors,
   };
 }
 
-/** Restore the most recent apply transaction (all journal rows sharing a txn). */
-export function recoverLast(root: string): {
+/**
+ * Restore the most recent apply transaction (all journal rows sharing a txn).
+ *
+ * Recovery refuses to clobber work it did not write. If a restored file's bytes
+ * no longer match the post-image the journal recorded for it, something edited
+ * that file *after* the transaction, and restoring would silently discard it —
+ * so the row is reported as `drift` and left alone unless `force` is set. This is
+ * the same optimistic-concurrency rule `apply` already enforces; running it
+ * inconsistently here was a data-loss path disguised as a recovery command.
+ */
+export function recoverLast(root: string, opts: Opts = {}): {
   txn?: unknown;
   restored: number;
   results: Array<Record<string, unknown>>;
   errors: string[];
+  drift: Array<{ path: string; expected: string | null; actual: string | null }>;
+  forced: boolean;
 } {
-  const entries = journalEntries(root);
-  if (!entries.length) return { restored: 0, results: [], errors: ['no journal entries to recover'] };
+  const force = opts.force === true;
+  const read = readJournal(root);
+  const entries = read.entries;
+  const drift: Array<{ path: string; expected: string | null; actual: string | null }> = [];
+  // A journal we cannot fully read may not end where we think it ends, so the
+  // "last transaction" is not a fact we can act on. Refuse rather than restore a
+  // pre-image from a log with holes in it.
+  if (read.errors.length && !force) {
+    return {
+      restored: 0,
+      results: [],
+      errors: [`the journal could not be read (${read.errors.length} bad line(s), first at line ${read.errors[0].line}); refusing to recover rather than restore from a log with holes in it — run \`thaum audit\`, then re-run with force if you are sure`],
+      drift,
+      forced: false,
+    };
+  }
+  if (!entries.length) {
+    return { restored: 0, results: [], errors: ['no journal entries to recover'], drift, forced: force };
+  }
   const txn = entries[entries.length - 1].txn;
   const slice = entries.filter((e) => e.txn === txn).reverse();
   const results: Array<Record<string, unknown>> = [];
   const errors: string[] = [];
   for (const e of slice) {
-    const abs = containedPath(root, e.path);
+    const abs = containedPath(root, String(e.path));
     if (!abs) { errors.push(`refusing path outside root: ${e.path}`); continue; }
+    const recordedAfter = e.after == null ? null : String(e.after);
+    const actual = fileHash(abs);
+    const moved = recordedAfter === null ? actual != null : actual !== recordedAfter;
+    if (moved && !force) {
+      drift.push({ path: String(e.path), expected: recordedAfter, actual });
+      errors.push(`${e.path} changed since that transaction (expected ${recordedAfter ?? '(absent)'}, found ${actual ?? '(absent)'}); refusing to overwrite newer work — re-run with force to roll it back anyway`);
+      continue;
+    }
+    if (moved) drift.push({ path: String(e.path), expected: recordedAfter, actual });
     if (!e.backup) {
       if (existsSync(abs)) { rmSync(abs, { force: true }); results.push({ path: e.path, action: 'removed' }); }
       continue;
     }
-    const file = join(journalDir(root), 'backups', e.backup);
+    const file = join(journalDir(root), 'backups', String(e.backup));
     if (!existsSync(file)) { errors.push(`missing backup ${e.backup} for ${e.path}`); continue; }
     mkdirSync(dirname(abs) || '.', { recursive: true });
-    writeAtomic(abs, readFileSync(file));
+    const rowMode = modeNumber(e.mode);
+    writeAtomic(abs, readFileSync(file), rowMode);
     results.push({ path: e.path, action: 'restored' });
   }
-  return { txn, restored: results.length, results, errors };
+  return { txn, restored: results.length, results, errors, drift, forced: force };
 }
 
 /* ----------------------------------- lock --------------------------------- */
@@ -496,18 +576,28 @@ function withLock<T>(root: string, fn: () => T): T {
  * Anything else (a file changed underneath, a missing row) falls through to a
  * real apply, so a replay can never mask drift.
  */
-function replayOf(root: string, idem: unknown): Array<Record<string, unknown>> | null {
+function replayOf(root: string, idem: unknown, loaded?: ReadonlyArray<Record<string, any>>): Array<Record<string, unknown>> | null {
   if (!idem) return null;
-  const entries = journalEntries(root);
+  // The side index answers this in one small read; the journal scan is only the
+  // fallback for a journal written before the index existed.
+  const indexed = lookupIdem(root, String(idem));
+  const entries = loaded ?? readJournal(root).entries;
   let at = -1;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    if (entries[i].idem === idem) { at = i; break; }
+  if (indexed) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (String(entries[i].txn ?? '') === indexed.txn) { at = i; break; }
+    }
+  }
+  if (at < 0) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (entries[i].idem === idem) { at = i; break; }
+    }
   }
   if (at < 0) return null;
   const txn = entries[at].txn;
   const results: Array<Record<string, unknown>> = [];
   for (const row of entries.filter((e) => e.txn === txn)) {
-    const abs = containedPath(root, row.path);
+    const abs = containedPath(root, String(row.path ?? ''));
     if (!abs) return null;
     if (row.after == null) {
       if (existsSync(abs)) return null;
@@ -555,10 +645,20 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const state = new Map<string, FileState>();
   const touched: string[] = [];
 
-  const getState = (abs: string): FileState => {
+  // A target we cannot read is an error for that op, not a crash for the whole
+  // run: a directory, a permission error or a FIFO used to escape as an
+  // exception with a stack trace instead of the documented `errors` contract.
+  const getState = (abs: string): FileState | null => {
     if (state.has(abs)) return state.get(abs) as FileState;
     if (existsSync(abs)) {
-      const read = readTextFile(abs);
+      let read: ReadText;
+      try {
+        read = readTextFile(abs);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        errors.push(`cannot read ${relative(rootAbs, abs) || abs}: ${code === 'EISDIR' ? 'it is a directory' : code || (err as Error).message}`);
+        return null;
+      }
       const st: FileState = {
         abs,
         original: read.buf,
@@ -567,7 +667,10 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
         bom: read.bom ?? false,
         eol: read.eol ?? '\n',
         deleted: false,
-        mode: null,
+        // The bytes are not the only thing a write must preserve: a 0755 script
+        // or a 0600 key would come back 0644 because the temp file was created
+        // with the process umask.
+        mode: statModeOf(abs),
       };
       state.set(abs, st);
       return st;
@@ -626,6 +729,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 
     if (op.kind === 'add' || op.kind === 'write') {
       const st = getState(abs);
+      if (!st) continue;
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to write`); continue; }
       if (op.kind === 'add' && st.original && !force) {
         errors.push(`${op.path} already exists; use force to overwrite an existing file`);
@@ -633,7 +737,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       }
       st.text = String(op.content ?? '');
       st.deleted = false;
-      st.mode = modeNumber(op.mode);
+      const declared = modeNumber(op.mode);
+      if (declared != null) st.mode = declared;
       mark(st);
       results.push({ kind: op.kind, path: op.path, action: op.kind === 'add' && !st.original ? 'create' : 'write' });
       continue;
@@ -641,6 +746,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 
     if (op.kind === 'delete') {
       const st = getState(abs);
+      if (!st) continue;
       if (st.original == null) { errors.push(`cannot delete ${op.path}: file does not exist`); continue; }
       st.text = null;
       st.deleted = true;
@@ -654,6 +760,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       if (!toAbs) { errors.push(`refusing move target outside root: ${op.to}`); continue; }
       const from = getState(abs);
       const to = getState(toAbs);
+      if (!from || !to) continue;
       if (from.original == null) { errors.push(`cannot move ${primary}: file does not exist`); continue; }
       if (to.original && !force) { errors.push(`move target ${op.to} already exists; use force to overwrite`); continue; }
       to.text = from.text;
@@ -671,6 +778,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 
     if (op.kind === 'update') {
       const st = getState(abs);
+      if (!st) continue;
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to edit`); continue; }
       if (st.original == null) {
         if (dryRun) { results.push({ kind: 'update', path: op.path, action: 'would-edit', missing: true }); continue; }
@@ -680,65 +788,45 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       let text = st.text ?? '';
       let changed = 0;
       let already = 0;
-      const profile = detectProfile(op.path, text, opts);
-      const anchorOpts = profile ? { fuzzy, profile } : { fuzzy };
       if (op.modeChange?.new) {
         const mode = modeNumber(op.modeChange.new);
         if (mode != null) { st.mode = mode; mark(st); }
       }
       for (const h of op.hunks || []) {
-        const old = hunkOld(h);
-        const want = hunkNew(h);
-        if (old === want && !h.atEof) continue;
-
-        if (!old && h.atEof) {
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) { errors.push(`cannot apply the end-of-file append to ${op.path}`); continue; }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
+        // One index per hunk application: the text may change under us, and the
+        // index is what makes the *next* hunk cost nothing.
+        const index = indexOf(text);
+        const policy: ResolvePolicy = {
+          ...(fuzzy ? { fuzzy: true } : {}),
+          ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
+          replaceAll: op.replaceAll === true,
+        };
+        const withProfile = withProfilePolicy(policy, op.path ?? '', text, opts);
+        const res = resolveHunk(index, h, withProfile);
+        const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
+        if (!out.ok) {
+          // The refusal text is part of the error contract; the *decision* is
+          // the resolution's, not a re-derivation here.
+          if (res.kind === 'ambiguous') {
+            errors.push(op.replaceAll === true
+              ? `oldString matches ${res.count} regions in ${op.path}`
+              : `oldString matches ${res.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
+          } else if (res.kind === 'context-free') {
+            errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`);
+          } else if (res.kind === 'eof-append') {
+            errors.push(`cannot apply the end-of-file append to ${op.path}`);
+          } else {
+            errors.push(`oldString not found in ${op.path}`);
+          }
           continue;
         }
-        if (!old) { errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`); continue; }
-
-        const loc = locate(text, old, anchorOpts);
-        if (loc.count === 0) {
-          if (want && locate(text, want, anchorOpts).count >= 1) {
-            already += 1;
+        if (out.changed) { text = out.text; changed += 1; }
+        else {
+          already += 1;
+          if (res.kind === 'already-applied') {
             results.push({ kind: 'update', path: op.path, action: 'already-applied' });
-            continue;
           }
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) { errors.push(`oldString not found in ${op.path}`); continue; }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
-          continue;
         }
-        if (loc.count > 1 && op.replaceAll !== true) {
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) {
-            errors.push(`oldString matches ${loc.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
-            continue;
-          }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
-          continue;
-        }
-        const before = text;
-        text = op.replaceAll === true ? text.split(old).join(want) : replaceFirst(text, old, want);
-        if (text === before) { already += 1; continue; }
-        changed += 1;
       }
       if (changed) {
         st.text = text;
@@ -764,18 +852,29 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
   const txn = `${Date.now().toString(36)}-${process.pid}-${(++txnSeq).toString(36)}`;
   let commitFailure: string | null = null;
   let replayed: ApplyResult | null = null;
+  let journalBlocked: string | null = null;
 
   withLock(rootAbs, () => {
+    // One read of the journal per transaction, not four: the rows are needed for
+    // the replay check, for the chain head, and for nothing else. A read error is
+    // fatal here — a journal we cannot parse is not a journal that says "nothing
+    // was applied yet", and applying on top of it would fork the provenance.
+    const read = readJournal(rootAbs);
+    if (read.errors.length) {
+      const first = read.errors[0];
+      journalBlocked = `the journal at ${journalPath} could not be read (${first.file}:${first.line}: ${first.reason}); refusing to apply on top of a journal that does not verify. Run \`thaum audit\` and repair or archive it first`;
+      return;
+    }
     // The replay check happens under the lock: two concurrent retries of the
     // same patch must not both pass it before either journaled the transaction.
-    const replay = replayOf(rootAbs, idem);
+    const replay = replayOf(rootAbs, idem, read.entries);
     if (replay) {
       replayed = {
         applied: 0, dryRun: false, results: replay, errors: [], idempotent: true, journal: journalPath,
       };
       return;
     }
-    const existing = journalEntries(rootAbs);
+    const existing = read.entries;
     let prevHash = existing.length ? String(existing[existing.length - 1].hash || '') : '';
     // Non-deleted files first, deletions last, so a crash leaves extra files
     // rather than a hole. Every row carries the same txn id.
@@ -786,6 +885,8 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 /** One staged file write in a transaction: staged first, then renamed. */
 interface PlanRow {
   abs: string;
+  /** Where the bytes actually go (the symlink's target when there is one). */
+  target: string;
   rel: string;
   st: FileState;
   nextBuf: Buffer | null;
@@ -797,10 +898,11 @@ interface PlanRow {
       const st = state.get(abs);
       if (!st) continue;
       const rel = relative(rootAbs, abs).replace(/\\/g, '/');
-      if (st.deleted) { plan.push({ abs, rel, st, nextBuf: null }); continue; }
+      const target = st.original ? resolveWriteTarget(abs) : abs;
+      if (st.deleted) { plan.push({ abs, target, rel, st, nextBuf: null }); continue; }
       const nextBuf = Buffer.from(encodeText(st.text ?? '', { bom: st.bom, eol: st.eol }), 'utf8');
       if (st.original && st.original.equals(nextBuf)) continue;
-      plan.push({ abs, rel, st, nextBuf });
+      plan.push({ abs, target, rel, st, nextBuf });
     }
 
     // The read that produced the plan happened before this lock was taken; that
@@ -824,10 +926,21 @@ interface PlanRow {
     try {
       for (const p of plan) {
         if (!p.nextBuf) continue;
-        mkdirSync(dirname(p.abs) || '.', { recursive: true });
-        const tmp = `${p.abs}.thaum-${process.pid}-${Date.now()}.tmp`;
+        mkdirSync(dirname(p.target) || '.', { recursive: true });
+        const tmp = `${p.target}.thaum-${process.pid}-${Date.now()}.tmp`;
         p.tmp = tmp;
-        writeFileSync(tmp, p.nextBuf);
+        // Stage with the mode the file already had, and fsync before the rename:
+        // a rename can be durable while the bytes behind it are not.
+        const fd = openSync(tmp, 'w', p.st.mode == null ? 0o666 : p.st.mode);
+        try {
+          writeFileSync(fd, p.nextBuf);
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        if (p.st.mode != null) {
+          try { chmodSync(tmp, p.st.mode); } catch { /* best effort: ownership */ }
+        }
         staged.push(p);
       }
     } catch (err) {
@@ -868,23 +981,26 @@ interface PlanRow {
       }, prevHash);
       firstRow = false;
     }
+    // The idempotency index is written once per transaction, after the rows it
+    // names, so a crash between the two only costs a fallback scan.
+    recordIdem(rootAbs, String(idem), txn);
     // The moves themselves are all-or-nothing: if one fails, the ones already
     // done go back to their pre-image. The journal has been written by now, so
     // `thaum recover` can finish any file this could not restore.
     const committed: PlanRow[] = [];
     try {
       for (const p of plan) {
-        if (!p.nextBuf) { if (existsSync(p.abs)) rmSync(p.abs, { force: true }); committed.push(p); continue; }
+        if (!p.nextBuf) { if (existsSync(p.target)) rmSync(p.target, { force: true }); committed.push(p); continue; }
         if (!p.tmp) throw new Error(`staged write for ${p.rel} has no temp file`);
-        renameSync(p.tmp, p.abs);
+        renameSync(p.tmp, p.target);
         committed.push(p);
         if (p.st.mode != null) {
-          try { chmodSync(p.abs, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
+          try { chmodSync(p.target, p.st.mode); } catch { /* chmod is best-effort on some filesystems */ }
         }
       }
     } catch (err) {
       const unrestored = restorePreImages(
-        [...committed].reverse().map((p) => ({ abs: p.abs, rel: p.rel, original: p.st.original })),
+        [...committed].reverse().map((p) => ({ abs: p.target, rel: p.rel, original: p.st.original })),
       );
       for (const p of plan) {
         if (p.tmp && !committed.includes(p)) { try { rmSync(p.tmp, { force: true }); } catch { /* already gone */ } }
@@ -896,6 +1012,9 @@ interface PlanRow {
   });
 
   if (replayed) return replayed;
+  if (journalBlocked) {
+    return { applied: 0, dryRun: false, results: [], errors: [journalBlocked], blocked: true, journal: journalPath };
+  }
   if (conflicts.length) return blocked(conflicts);
   if (commitFailure) {
     return {
