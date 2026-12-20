@@ -18,8 +18,11 @@ import {
 } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute, basename, join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { hunkOld, hunkNew } from './diff-parser.js';
-import { locate, reanchorHunk, applyOpsToText } from './anchors.js';
+import { applyOpsToText } from './anchors.js';
+import { indexOf } from './file-index.js';
+import {
+  resolveHunk, applyResolution, type ResolvePolicy,
+} from './hunk-resolution.js';
 import { detectProfile } from './lang-profile.js';
 import { reviewOps } from './review.js';
 import { config } from './config.js';
@@ -107,11 +110,10 @@ function expectationMap(value: unknown): Map<string, string> {
   return out;
 }
 
-/** Replace exactly one occurrence without interpreting `$` in the replacement. */
-function replaceFirst(text: string, needle: string, replacement: string): string {
-  const i = text.indexOf(needle);
-  if (i < 0) return text;
-  return text.slice(0, i) + replacement + text.slice(i + needle.length);
+/** Layer the file's language profile onto a resolution policy. */
+function withProfilePolicy(policy: ResolvePolicy, path: string, text: string, opts: Opts): ResolvePolicy {
+  const profile = detectProfile(path, text, opts);
+  return profile ? { ...policy, profile } : policy;
 }
 
 /**
@@ -671,6 +673,7 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
 
     if (op.kind === 'update') {
       const st = getState(abs);
+      if (!st) continue;
       if (st.binary) { errors.push(`${op.path} is a binary file; refusing to edit`); continue; }
       if (st.original == null) {
         if (dryRun) { results.push({ kind: 'update', path: op.path, action: 'would-edit', missing: true }); continue; }
@@ -680,65 +683,45 @@ export function applyOpsToDisk(ops: readonly Op[], opts: Opts = {}): ApplyResult
       let text = st.text ?? '';
       let changed = 0;
       let already = 0;
-      const profile = detectProfile(op.path, text, opts);
-      const anchorOpts = profile ? { fuzzy, profile } : { fuzzy };
       if (op.modeChange?.new) {
         const mode = modeNumber(op.modeChange.new);
         if (mode != null) { st.mode = mode; mark(st); }
       }
       for (const h of op.hunks || []) {
-        const old = hunkOld(h);
-        const want = hunkNew(h);
-        if (old === want && !h.atEof) continue;
-
-        if (!old && h.atEof) {
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) { errors.push(`cannot apply the end-of-file append to ${op.path}`); continue; }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
+        // One index per hunk application: the text may change under us, and the
+        // index is what makes the *next* hunk cost nothing.
+        const index = indexOf(text);
+        const policy: ResolvePolicy = {
+          ...(fuzzy ? { fuzzy: true } : {}),
+          ...(Number.isFinite(h.startOld) ? { startOld: Number(h.startOld) } : {}),
+          replaceAll: op.replaceAll === true,
+        };
+        const withProfile = withProfilePolicy(policy, op.path ?? '', text, opts);
+        const res = resolveHunk(index, h, withProfile);
+        const out = applyResolution(index, res, { replaceAll: op.replaceAll === true });
+        if (!out.ok) {
+          // The refusal text is part of the error contract; the *decision* is
+          // the resolution's, not a re-derivation here.
+          if (res.kind === 'ambiguous') {
+            errors.push(op.replaceAll === true
+              ? `oldString matches ${res.count} regions in ${op.path}`
+              : `oldString matches ${res.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
+          } else if (res.kind === 'context-free') {
+            errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`);
+          } else if (res.kind === 'eof-append') {
+            errors.push(`cannot apply the end-of-file append to ${op.path}`);
+          } else {
+            errors.push(`oldString not found in ${op.path}`);
+          }
           continue;
         }
-        if (!old) { errors.push(`cannot apply a context-free insertion to ${op.path} without a patch tool or line numbers`); continue; }
-
-        const loc = locate(text, old, anchorOpts);
-        if (loc.count === 0) {
-          if (want && locate(text, want, anchorOpts).count >= 1) {
-            already += 1;
+        if (out.changed) { text = out.text; changed += 1; }
+        else {
+          already += 1;
+          if (res.kind === 'already-applied') {
             results.push({ kind: 'update', path: op.path, action: 'already-applied' });
-            continue;
           }
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) { errors.push(`oldString not found in ${op.path}`); continue; }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
-          continue;
         }
-        if (loc.count > 1 && op.replaceAll !== true) {
-          const re = reanchorHunk(text, h, anchorOpts);
-          if (!re) {
-            errors.push(`oldString matches ${loc.count} regions in ${op.path}; mark the patch replaceAll to change all of them`);
-            continue;
-          }
-          const rebuilt = { ...h, changes: re.changes };
-          const a = hunkOld(rebuilt);
-          const b = hunkNew(rebuilt);
-          if (a === b) { already += 1; continue; }
-          text = text.split(a).join(b);
-          changed += 1;
-          continue;
-        }
-        const before = text;
-        text = op.replaceAll === true ? text.split(old).join(want) : replaceFirst(text, old, want);
-        if (text === before) { already += 1; continue; }
-        changed += 1;
       }
       if (changed) {
         st.text = text;

@@ -51,10 +51,15 @@ const STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 const uniq = (list: readonly string[] | undefined): string[] => {
+  // A Set keeps this linear: `about`/`assumes` grow with plan size, and the
+  // previous `out.includes` made every plan quadratic in its own claim count.
+  const seen = new Set<string>();
   const out: string[] = [];
   for (const item of list || []) {
     const s = String(item);
-    if (s && !out.includes(s)) out.push(s);
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
   }
   return out;
 };
@@ -159,6 +164,15 @@ export function verify<T>(
   const extra = validEvidence(outcome.evidence);
   const evidence = [...validEvidence(claim.evidence), ...extra];
   const value = outcome.value !== undefined ? outcome.value : claim.value;
+  // The same rule the constructors enforce has to hold for the one transition
+  // that mints `proven`: a check that passed without naming any evidence is not
+  // evidence. Fail closed rather than manufacture the state `proven()` forbids.
+  if (outcome.ok && !evidence.length) {
+    return unknown<T>('check passed but named no evidence', {
+      assumes: claim.assumes,
+      about: claim.about,
+    }) as Claim<T>;
+  }
   if (outcome.ok) {
     return {
       ...base<T>('proven', { assumes: claim.assumes, about: claim.about }),
@@ -214,11 +228,30 @@ export function isProven(claim: Claim<unknown> | null | undefined): boolean {
 }
 
 /**
- * The pass rule: unknown, invalidated and contradicted can never pass. This is
- * the guard callers must use instead of truthiness on a claim value.
+ * Established: the status is one of proven/observed/derived.
+ *
+ * This is the question "do we know anything here", which is what `isPass` used
+ * to answer. It is not a pass: a claim can be established *and false* — a
+ * verified property that the check refuted (`allOf` of a false conjunct, a
+ * `verify` that proved the negation) — so callers that gate on a boolean must
+ * use `isPass` instead.
+ */
+export function isEstablished(claim: Claim<unknown> | null | undefined): boolean {
+  return isKnown(claim);
+}
+
+/**
+ * The pass rule: unknown, invalidated and contradicted can never pass, and
+ * neither can an established claim whose value is `false`.
+ *
+ * `value !== false` rather than `value === true` on purpose: claims carry
+ * non-boolean payloads (`Claim<string[]>`, a digest, a snapshot) and "pass"
+ * for those means "established and not refuted". A proven `false` is refuted
+ * whatever the payload type, and must never read as a pass.
  */
 export function isPass(claim: Claim<unknown> | null | undefined): boolean {
-  return isKnown(claim);
+  if (!isKnown(claim)) return false;
+  return (claim as Claim<boolean>).value !== false;
 }
 
 /** True whenever a claim must be reported as not established. */
@@ -298,7 +331,12 @@ export function disjoin<T = unknown>(claims: readonly Claim<T>[] | null | undefi
     about: uniq(list.flatMap((c) => c.about || [])),
   };
   const evidence = mergeEvidence(list.map((c) => c.evidence || []));
-  const good = list.find((c) => isKnown(c));
+  // An established branch whose value is `true` (or is not a boolean at all)
+  // outranks an established branch that was refuted: taking the first known
+  // branch blindly reported `proven(false)` for `disjoin([proven(false),
+  // proven(true)])`, which is the wrong way round for a pass/fail gate.
+  const good = list.find((c) => isKnown(c) && (c as Claim<boolean>).value !== false)
+    || list.find((c) => isKnown(c));
   if (good) {
     return {
       status: good.status,
@@ -345,7 +383,14 @@ export function assertKnown(claim: unknown, context = 'claim'): Claim<unknown> {
   return claim;
 }
 
-/** Conjunction over boolean claims; value is true only when every branch is true. */
+/**
+ * Conjunction over boolean claims; value is true only when every branch is true.
+ *
+ * The status says whether the conjunction is *established*; the value says
+ * whether it *holds*. A conjunction of a proven-true and a proven-false branch
+ * is therefore `proven` with `value: false`, and `isPass` — not `isKnown` — is
+ * the gate that reads it correctly.
+ */
 export function allOf(claims: readonly Claim<boolean>[] | null | undefined): Claim<boolean> {
   const list = [...(claims || [])];
   const combined = conjoin<boolean>(list);
