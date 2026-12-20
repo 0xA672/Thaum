@@ -170,7 +170,13 @@ test('update applicability checks anchors, ambiguity and replaceAll', () => {
   assert.equal(applicable(op).status, 'unknown', 'no state means unknown, not pass');
   assert.equal(applicable(op, baseState({ 'a.js': 'other\n' })).status, 'contradicted');
   const twice = baseState({ 'a.js': 'const x = 1;\nconst x = 1;\n' });
-  assert.equal(applicable(op, twice).status, 'contradicted');
+  // The engine grows context around a duplicated anchor until it is unique in the
+  // file, and this file is small enough that it succeeds, so the plan must not
+  // report a precondition the executor itself will satisfy.
+  assert.equal(applicable(op, twice).status, 'proven');
+  // When no amount of context can separate the candidates, it stays contradicted.
+  const manySame = baseState({ 'a.js': Array(40).fill('const x = 1;').join('\n') });
+  assert.equal(applicable(op, manySame).status, 'contradicted');
   const all: Op = { ...updateOp('a.js', ['const x = 1;'], ['const x = 2;']), replaceAll: true };
   assert.equal(applicable(all, twice).status, 'proven');
   assert.equal(applicable(op, { hashes: { 'a.js': sha256('const x = 1;') } }).status, 'unknown',

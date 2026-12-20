@@ -91,6 +91,15 @@ const CALC_BODY_RE = /^[0-9+\-*/×÷−(). %^％]+$/;
 const MAX_EXPONENT = 1000;
 
 /**
+ * Maximum size of a value, in bits of numerator + denominator (roughly 19k
+ * decimal digits). The exponent bound alone does not bound the *result*:
+ * `(9^999)^999` is 9^898101, ~2.8 Mbit of exact integer, and assembling it costs
+ * seconds of CPU and megabytes per request. The cap is checked before a power is
+ * computed and after every arithmetic step.
+ */
+const MAX_VALUE_BITS = 1 << 16;
+
+/**
  * Strip a natural-language wrapper around an arithmetic question:
  * "what is 2+2", "what's 15% of 200?", "calculate (3+4)*2", "how much is 1/3",
  * Chinese "计算 2+3" / "帮我算一下 5*6". Only the request prefix is removed;
@@ -124,7 +133,10 @@ function isCalcBody(s: string): boolean {
   // Require at least one operator and at least one digit: a lone literal or a
   // pure "(())" is not the trigger we want to swallow. (The U+2212 minus
   // counts as an operator too.)
-  return /[0-9]/.test(s) && /[+\-*/×÷−]/.test(s);
+  // The operator set must match the one the bare-expression path accepts, or the
+  // same expression is arithmetic with a terminator and prose without one:
+  // "2^3" worked while "2^3 = 8" fell through to the generic diff help.
+  return /[0-9]/.test(s) && /[+\-*/×÷−^%％]/.test(s);
 }
 
 /**
@@ -452,6 +464,18 @@ function tokenize(expr: string): Tok[] | typeof LIMIT | typeof MALFORMED {
 
 /* --------------------------- recursive descent ------------------------- */
 
+/** Bits needed to represent |n| (0n needs one). */
+function bitLength(n: bigint): number {
+  const v = n < 0n ? -n : n;
+  if (v === 0n) return 1;
+  return v.toString(2).length;
+}
+
+/** Is this rational larger than the exact-arithmetic budget? */
+function tooBig(v: CalcValue): boolean {
+  return bitLength(v.num) + bitLength(v.den) > MAX_VALUE_BITS;
+}
+
 function gcd(a: bigint, b: bigint): bigint {
   a = a < 0n ? -a : a;
   b = b < 0n ? -b : b;
@@ -499,6 +523,9 @@ function powR(base: CalcValue, exp: CalcValue): CalcValue | { err: ParseErr } {
   const negative = e < 0n;
   if (negative) e = -e;
   const n = e as bigint;
+  // Bound the result before computing it: |num|^n needs about n * bits(num) bits.
+  const projected = (bitLength(base.num) + bitLength(base.den)) * Number(n);
+  if (projected > MAX_VALUE_BITS) return { err: 'limit' };
   const num = base.num ** n;
   const den = base.den ** n;
   const value = negative ? { num: den, den: num } : { num, den };
@@ -540,6 +567,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
         const right = parseTerm();
         if ('err' in right) return right;
         left = t.o === '+' ? addR(left, right) : subR(left, right);
+        if (tooBig(left)) return { err: 'limit' };
       } else break;
     }
     return left;
@@ -560,6 +588,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
           if (q === null) return { err: 'div-by-zero' };
           left = q;
         }
+        if (tooBig(left)) return { err: 'limit' };
       } else break;
     }
     return left;
@@ -591,7 +620,10 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
       pos += 1;
       const exp = parseFactor();
       if ('err' in exp) return exp;
-      return powR(base, exp);
+      const powered = powR(base, exp);
+      if ('err' in powered) return powered;
+      if (tooBig(powered)) return { err: 'limit' };
+      return powered;
     }
     return base;
   }
@@ -604,6 +636,7 @@ function parseAll(toks: Tok[]): { value: CalcValue | null; err: ParseErr } {
       pos += 1;
       const q = divR(value, { num: 100n, den: 1n });
       if (q === null) return { err: 'div-by-zero' };
+      if (tooBig(q)) return { err: 'limit' };
       value = q;
     }
     return value;
