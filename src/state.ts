@@ -8,7 +8,7 @@
 // so a caller never has to infer the state from scattered headers.
 
 import { dialogueState, dialogueEventCount } from './dialogue.js';
-import { pendingRecords, pendingSize } from './pending.js';
+import { pendingRecords, pendingSize, PENDING_STATES, PENDING_TRANSITIONS } from './pending.js';
 import { recall, memorySize, MAX_ENTRIES, ONE_SHOT_TTL_MS } from './memory.js';
 import { historySnapshot, historySize, lastApplied, lastConfirmed } from './history.js';
 import { sessionCount } from './sessions.js';
@@ -36,6 +36,7 @@ export interface StateSnapshot {
     dialogue: ReturnType<typeof dialogueState> & { events: number };
     pending: {
       states: readonly string[];
+      transitions: ReadonlyArray<{ from: string; event: string; to: string }>;
       open: number;
       records: Array<Record<string, unknown>>;
     };
@@ -133,7 +134,8 @@ export function buildStateSnapshot(opts: Opts = {}): StateSnapshot {
         events: dialogueEventCount(session),
       },
       pending: {
-        states: ['open', 'answered', 'dismissed', 'expired'],
+        states: PENDING_STATES,
+        transitions: PENDING_TRANSITIONS,
         open: pendingSize(),
         records: pendingRows,
       },
@@ -184,7 +186,7 @@ export function describeState(snapshot: StateSnapshot): string {
     `dialogue: turn=${m.dialogue.turn} phase=${m.dialogue.phase} last=${m.dialogue.lastIntent}`
     + ` outcome=${m.dialogue.lastOutcome} events=${m.dialogue.events}`,
   );
-  lines.push(`pending: ${m.pending.open} open, ${m.pending.records.length} recorded (states: ${m.pending.states.join(' / ')})`);
+  lines.push(`pending: ${m.pending.open} open, ${m.pending.records.length} recorded (states: ${m.pending.states.join(' / ')}; ${m.pending.transitions.length} transitions)`);
   for (const r of m.pending.records) {
     lines.push(`  - ${String(r.id).slice(0, 16)} ${r.state}${r.outcome ? ` (${r.outcome})` : ''} · ops ${r.ops} · questions ${(r.questions as unknown[]).length}`);
   }

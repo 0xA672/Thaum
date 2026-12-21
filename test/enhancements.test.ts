@@ -107,6 +107,7 @@ test('append creates an end-of-file update op expressed by the patch tool', () =
 test('request phase vocabulary is explicit and maps formats', () => {
   assert.equal(REQUEST_PHASES.length, Object.keys(PHASE_DESCRIPTIONS).length);
   assert.equal(requestPhaseOf('ask', 'tools'), 'ask');
+  assert.equal(requestPhaseOf('api-sync', 'tools'), 'ask');
   assert.equal(requestPhaseOf('verify-repair', 'tools'), 'verify');
   assert.equal(requestPhaseOf('repair-read', 'tools'), 'repair');
   assert.equal(requestPhaseOf('terminal', 'text'), 'settle');
@@ -156,12 +157,16 @@ test('state snapshot gathers every state machine and describes itself', () => {
   assert.equal(snap.machines.turn.current, 'unknown');
   assert.equal(snap.machines.pending.open, 1);
   assert.equal(snap.machines.pending.records[0]!.state, 'open');
+  assert.deepEqual([...snap.machines.pending.states], ['open', 'answered', 'dismissed', 'expired']);
+  assert.ok(snap.machines.pending.transitions.some((t) => t.from === 'absent' && t.event === 'rememberPending' && t.to === 'open'));
+  assert.ok(snap.machines.pending.transitions.some((t) => t.from === 'open' && t.event === 'ttl' && t.to === 'expired'));
   assert.equal(snap.machines.memory.size, 1);
   assert.equal(snap.machines.history.entries.length, 1);
   assert.equal(snap.machines.history.entries[0]!.status, 'confirmed');
   assert.equal(snap.config.gates.verify, true);
   const text = describeState(snap);
   assert.match(text, /pending: 1 open/);
+  assert.match(text, /7 transitions/);
   assert.match(text, /history: 1 patch/);
   assert.match(text, /dial: high/);
 });

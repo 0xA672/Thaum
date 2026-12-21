@@ -240,7 +240,7 @@ export function scanRepo(needles: string[], opts: Opts = {}): ScanResult {
 }
 
 /** Bounded, sorted, gitignore-aware walk shared by the repo probes and grep/glob fallbacks. */
-function walkTextFiles(
+export function walkTextFiles(
   opts: Opts,
   root: string,
   onFile: (relPath: string, text: string) => void,

@@ -40,6 +40,7 @@ import {
 } from './resolve.js';
 import { lastConfirmed, rememberApplied, confirmAllPending, undoTargets } from './history.js';
 import { pickFreePort, portCandidates } from './ports.js';
+import { parseReleaseRequest } from './release.js';
 
 /**
  * The command modules are loaded on demand.
@@ -56,6 +57,9 @@ const lazy = {
   learn: () => import('./learn.js'),
   state: () => import('./state.js'),
   daemon: () => import('./daemon.js'),
+  codeIntel: () => import('./code-intel.js'),
+  secrets: () => import('./secrets.js'),
+  release: () => import('./release.js'),
 };
 
 const pkg = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
@@ -82,6 +86,15 @@ usage:
   thaum refactor rename <file> <from> <to>
   thaum refactor extract <file> <start> <end> <name> [--params a,b]
   thaum refactor inline <file> <name>     symbolic refactorings (certificate + inverse)
+  thaum ask "<question>" [--root .] [--file path] [--json]
+                                          answer a codebase fact question from the symbolic index
+  thaum bump [major|minor|patch|to <ver>] [--all] [--force] [--dry-run] [--json]
+                                          bump package versions and sync manifests/lockfiles
+  thaum ship [--major|--minor|--patch|--to <ver>] [--all] [--dry-run] [--json]
+                                          prepare version bump, changelog and release steps
+  thaum secret set <name> [--kind ssh-password] [--scope user|project] [--stdin]
+  thaum secret get <name> [--reveal]      encrypted credential vault (never stores plaintext)
+  thaum secret list | describe | remove <name>
   thaum init                              scaffold thaum.json and .gitignore
   thaum --print-config                    show effective configuration
   thaum --version
@@ -117,6 +130,7 @@ function parseArgs(argv: string[]): ParsedArgs {
       return v;
     };
     if (a === '--root') opts.root = value();
+    else if (a === '--file') opts.file = value();
     else if (a === '--prefer') opts.prefer = value();
     else if (a === '--port') opts.port = Number(value());
     else if (a === '--host') opts.host = value();
@@ -136,6 +150,12 @@ function parseArgs(argv: string[]): ParsedArgs {
     else if (a === '--actor') opts.actor = value();
     else if (a === '--request') opts.request = value();
     else if (a === '--session') opts.sessionId = value();
+    else if (a === '--kind') opts.kind = value();
+    else if (a === '--scope') opts.scope = value();
+    else if (a === '--value') opts.value = value();
+    else if (a === '--vault') opts.vaultFile = value();
+    else if (a === '--reveal') opts.reveal = true;
+    else if (a === '--stdin') opts.stdin = true;
     else if (a === '--expect-hash') {
       opts.expect = opts.expect || [];
       opts.expect.push(value());
@@ -144,6 +164,15 @@ function parseArgs(argv: string[]): ParsedArgs {
       opts.pick = opts.pick || [];
       opts.pick.push(value());
     }
+    else if (a === '--major' || a === '--minor' || a === '--patch'
+      || a === '--premajor' || a === '--preminor' || a === '--prepatch' || a === '--prerelease') {
+      opts.bumpKind = a.slice(2);
+    }
+    else if (a === '--to') opts.toVersion = value();
+    else if (a === '--pre' || a === '--preid') opts.preId = value();
+    else if (a === '--all') opts.all = true;
+    else if (a === '--changelog') opts.changelog = true;
+    else if (a === '--no-changelog') opts.noChangelog = true;
     else if (a === '--print-config') opts.printConfig = true;
     else if (a === '-v' || a === '--version') opts.version = true;
     else if (a === '-h' || a === '--help') opts.help = true;
@@ -532,6 +561,86 @@ async function cmdFeedback(opts: ParsedArgs) {
   process.stdout.write(`recorded feedback: ${value}\n`);
 }
 
+async function cmdSecret(opts: ParsedArgs) {
+  const {
+    storeSecret, getSecret, listSecrets, deleteSecret, describeVault,
+    secretOptionsFromConfig, resolveVaultPath,
+  } = await lazy.secrets();
+  const action = String(opts._[1] || '').toLowerCase();
+  const name = String(opts._[2] || '');
+  const scope = opts.scope === 'project' || opts.scope === 'user' ? opts.scope : undefined;
+  const options = secretOptionsFromConfig(
+    { ...config, root: opts.root || config.root || process.cwd() },
+    { scope, kind: opts.kind as string | undefined, vaultFile: opts.vaultFile as string | undefined },
+  );
+  if (action === 'set' || action === 'put' || action === 'add') {
+    if (!name) fail('usage: thaum secret set <name> [--kind ssh-password] [--value <value>|--stdin]');
+    const fromValue = typeof opts.value === 'string' && !opts.stdin;
+    const raw = fromValue ? String(opts.value) : readFileSync(0, 'utf8');
+    const value = raw.replace(/\r?\n$/, '');
+    const meta = storeSecret(name, value, { ...options, kind: opts.kind as string | undefined });
+    const vault = resolveVaultPath(options);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify({ ...meta, vault }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`stored secret "${meta.name}" (${meta.kind}, ${meta.scope}) encrypted in ${vault}\n`);
+    }
+    return;
+  }
+  if (action === 'get') {
+    if (!name) fail('usage: thaum secret get <name> [--reveal]');
+    const value = getSecret(name, options);
+    if (value === null) fail(`secret not found: ${name}`);
+    if (opts.reveal) {
+      if (opts.json) process.stdout.write(`${JSON.stringify({ name, value })}\n`);
+      else process.stdout.write(`${value}\n`);
+    } else {
+      if (opts.json) process.stdout.write(`${JSON.stringify({ name, stored: true, masked: '*** (stored encrypted)' })}\n`);
+      else process.stdout.write(`secret "${name}" is stored and decryptable; use --reveal to print it\n`);
+    }
+    return;
+  }
+  if (action === 'list' || action === 'ls') {
+    const list = listSecrets(options);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify({ vault: resolveVaultPath(options), secrets: list }, null, 2)}\n`);
+    } else if (!list.length) {
+      process.stdout.write('no secrets stored\n');
+    } else {
+      for (const item of list) {
+        process.stdout.write(`${item.name}\t${item.kind}\t${item.scope}\t${item.updatedAt}\n`);
+      }
+    }
+    return;
+  }
+  if (action === 'remove' || action === 'rm' || action === 'delete') {
+    if (!name) fail('usage: thaum secret remove <name>');
+    const removed = deleteSecret(name, options);
+    if (!removed) fail(`secret not found: ${name}`);
+    process.stdout.write(`removed secret "${name}"\n`);
+    return;
+  }
+  if (action === 'describe' || action === 'status') {
+    const description = describeVault(options);
+    if (opts.json) {
+      process.stdout.write(`${JSON.stringify(description, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `vault: ${description.path}\n`
+        + `exists: ${description.exists}${description.mode ? ` (mode ${description.mode})` : ''}\n`
+        + `key source: ${description.keySource}${description.kdf ? ` · kdf ${description.kdf}` : ''}\n`
+        + `secrets: ${description.secretCount}\n`,
+      );
+      for (const item of description.secrets) {
+        process.stdout.write(`  - ${item.name} (${item.kind}, ${item.scope}) updated ${item.updatedAt}\n`);
+      }
+      if ((description as any).error) process.stdout.write(`error: ${(description as any).error}\n`);
+    }
+    return;
+  }
+  fail('usage: thaum secret set|get|list|describe|remove <name> [--kind <kind>] [--scope user|project] [--vault <file>] [--reveal]');
+}
+
 function cmdNormalize(opts: ParsedArgs) {
   const file = opts._[1];
   if (!file) fail('normalize needs a file (or - for stdin)');
@@ -748,6 +857,103 @@ async function cmdRefactor(opts: ParsedArgs) {
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 
+async function cmdRelease(mode: 'bump' | 'ship', opts: ParsedArgs): Promise<void> {
+  const parts = opts._.slice(1).map(String);
+  const positional = parts.join(' ').trim();
+  const baseCommand = mode === 'ship' ? 'ship it' : 'bump version';
+  const parsed = parseReleaseRequest(positional ? `${baseCommand} ${positional}` : baseCommand);
+  if (!parsed) fail(`unrecognized ${mode} command`, 2);
+  if (parsed.error) fail(parsed.error, 2);
+  const request = {
+    ...parsed.request,
+    mode,
+    dryRun: opts.dryRun === true,
+    force: opts.force === true,
+    json: opts.json === true,
+  };
+
+  const requestedKind = typeof opts.bumpKind === 'string' ? opts.bumpKind : '';
+  const toVersion = typeof opts.toVersion === 'string' ? opts.toVersion.trim() : '';
+  const preId = typeof opts.preId === 'string' ? opts.preId.trim() : '';
+  if (requestedKind && toVersion) fail('specify either a bump type (major/minor/patch) or --to <version>, not both', 2);
+  if (request.kind && toVersion) fail('specify either a bump type (major/minor/patch) or --to <version>, not both', 2);
+  if (requestedKind && request.version) fail('specify either a bump type (major/minor/patch) or an explicit version, not both', 2);
+  if (toVersion) request.version = toVersion.replace(/^v/i, '');
+  if (preId) request.prereleaseId = preId;
+  if (opts.all === true) request.all = true;
+  if (mode === 'ship') request.changelog = opts.noChangelog === true ? false : true;
+  else if (opts.changelog === true) request.changelog = true;
+  if (opts.noChangelog === true) request.changelog = false;
+
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const release = await lazy.release();
+  if (requestedKind) {
+    if (!(release.BUMP_KINDS as readonly string[]).includes(requestedKind)) {
+      fail(`unknown bump type "${requestedKind}" (expected major, minor, patch, premajor, preminor, prepatch or prerelease)`, 2);
+    }
+    (request as { kind?: string }).kind = requestedKind;
+  }
+
+  const planOpts = { ...cfg, userText: parts.join(' ') };
+  const plan = mode === 'ship'
+    ? release.planShip(root, request, planOpts)
+    : release.planBump(root, request, planOpts);
+  if (!plan.ok) {
+    if (opts.json) process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    else process.stderr.write(`${plan.reply}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  if (opts.dryRun === true) {
+    if (opts.json) process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    else process.stdout.write(`${plan.reply}\n`);
+    return;
+  }
+
+  const result = applyOpsToDisk(plan.ops, {
+    root,
+    force: opts.force === true,
+    actor: opts.actor == null ? 'cli' : String(opts.actor),
+    request: mode === 'ship' ? 'ship it' : 'bump version',
+  });
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify({ ...plan, applied: result }, null, 2)}\n`);
+    return;
+  }
+  process.stdout.write(`${plan.reply}\n`);
+  if (result.errors.length) {
+    process.stderr.write(`thaum: could not apply release changes:\n${result.errors.map((e) => `- ${e}`).join('\n')}\n`);
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`\nApplied ${result.applied} file update${result.applied === 1 ? '' : 's'}.\n`);
+}
+
+async function cmdAsk(opts: ParsedArgs): Promise<void> {
+  const question = opts._.slice(1).join(' ').trim();
+  if (!question) fail('usage: thaum ask "<question>" [--root <dir>] [--file <path>] [--json]');
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const codeIntel = await lazy.codeIntel();
+  const answer = codeIntel.answerCodeQuestion(question, {
+    ...cfg,
+    root,
+    ...(typeof opts.file === 'string' && opts.file ? { file: opts.file } : {}),
+  });
+  if (!answer) {
+    fail('that is not a recognized codebase fact question (try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?)');
+  }
+  if (opts.json) {
+    process.stdout.write(`${JSON.stringify(codeIntel.codeAnswerJson(answer), null, 2)}\n`);
+  } else {
+    process.stdout.write(`${answer.text}\n`);
+    if (answer.warnings.length) {
+      process.stdout.write(`\nNotes:\n${answer.warnings.slice(0, 8).map((w) => `- ${w}`).join('\n')}\n`);
+    }
+  }
+}
+
 function cmdInit() {
   const cwd = process.cwd();
   const file = join(cwd, 'thaum.json');
@@ -837,12 +1043,16 @@ async function main(): Promise<void> {
     case 'state': return cmdState(opts);
     case 'learn': return cmdLearn(opts);
     case 'feedback': return cmdFeedback(opts);
+    case 'secret': return cmdSecret(opts);
     case 'normalize': return cmdNormalize(opts);
     case 'parse': return cmdParse(opts);
     case 'review': return cmdReview(opts);
     case 'plan': return cmdPlan(opts);
     case 'conflict': return cmdConflict(opts);
     case 'refactor': return cmdRefactor(opts);
+    case 'ask': return cmdAsk(opts);
+    case 'bump': return cmdRelease('bump', opts);
+    case 'ship': return cmdRelease('ship', opts);
     case 'init': return cmdInit();
     case undefined: {
       process.stdout.write(`${HELP}\n`);
@@ -853,9 +1063,20 @@ async function main(): Promise<void> {
   }
 }
 
-void main().catch((err: unknown) => {
-  // No top-level handler used to exist, so an unexpected throw printed a stack
-  // trace; a command failure is a message and an exit code.
-  process.stderr.write(`error: ${err instanceof Error ? err.message : String(err)}\n`);
+void main().catch(async (err: unknown) => {
+  // Expected command failures exit through fail(); reaching here means an
+  // unexpected throw. Keep the short error detail, then tell the user honestly
+  // what happened and how to recover (including switching models if needed).
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(`error: ${message}\n`);
+  try {
+    const { unexpectedReply } = await import('./unexpected.js');
+    process.stderr.write(`${unexpectedReply({ detail: message, opts: { ...config } })}\n`);
+  } catch {
+    const zh = /^(?:zh|cn)/i.test(String(config.i18n || ''));
+    process.stderr.write(zh
+      ? '额，我不知道具体发生了什么，但这肯定不正常。你要不自己看看日志，或者用 `/model` 换个联结主义 AI（GPT、Claude、Gemini、DeepSeek、Qwen、GLM、Kimi 中可用的那个）来解决。\n'
+      : "Uh, I don't know what just happened, but something is definitely off. Check the logs or your input, or use `/model` to switch to a connectionist AI (GPT, Claude, Gemini, DeepSeek, Qwen, GLM or Kimi, whichever your harness has).\n");
+  }
   process.exitCode = 1;
 });

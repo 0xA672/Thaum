@@ -455,6 +455,11 @@ export interface Opts extends Record<string, any> {
   replaceAllConfirmAbove?: number;
   historyFile?: string;
   journalDir?: string;
+  vaultFile?: string;
+  vaultKeyFile?: string;
+  vaultPassphraseEnv?: string;
+  secretScope?: 'user' | 'project';
+  i18n?: string;
   lang?: string;
   languages?: Record<string, string>;
   rules?: unknown[];

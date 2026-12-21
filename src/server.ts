@@ -7,7 +7,7 @@ import http from 'node:http';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { decide, countTokens, countMessageTokens } from './respond.js';
 import { pickFreePort } from './ports.js';
 import { normalizeText } from './normalize.js';
@@ -16,8 +16,10 @@ import { parseSemantic } from './semantic.js';
 import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
+import { answerCodeQuestion, codeAnswerJson } from './code-intel.js';
 import { variantOf, gatesFor } from './variant.js';
 import { buildThinking } from './thinking.js';
+import { serverErrorReply } from './unexpected.js';
 import {
   contextOf, contextHeaders, describeContext, describeBudget, contextBudget,
   limitObject, contextWindow, maxOutput,
@@ -692,7 +694,7 @@ async function handle(
         state: '/state',
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
-          'POST /parse', 'POST /semantic', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
+          'POST /parse', 'POST /semantic', 'POST /ask', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
           'GET /readyz', 'GET /stats', 'GET /state', 'GET /ui', 'GET /metrics',
         ],
@@ -765,6 +767,32 @@ async function handle(
       frame,
       dialogue: dialogueState(session),
     });
+  }
+
+  if (path === '/ask' || path === '/v1/ask' || path === '/code-fact' || path === '/v1/code-fact') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    applyRequestMeta(body);
+    const question = String(body.question ?? body.query ?? body.text ?? '').trim();
+    if (!question) return sendError(res, 400, 'question is required', 'invalid_request_error', 'question');
+    const baseRoot = rootOf(reqCfg);
+    let askRoot = baseRoot;
+    if (body.root != null && body.root !== '') {
+      const requested = resolve(baseRoot, String(body.root));
+      const rel = relative(baseRoot, requested);
+      askRoot = rel.startsWith('..') || isAbsolute(rel) ? baseRoot : requested;
+    }
+    const answer = answerCodeQuestion(question, {
+      ...reqCfg,
+      root: askRoot,
+      ...(body.file != null && body.file !== '' ? { file: String(body.file) } : {}),
+      ...(body.line != null ? { line: Number(body.line) } : {}),
+      ...(body.column != null ? { column: Number(body.column) } : {}),
+      ...(body.symbol != null && body.symbol !== '' ? { symbol: String(body.symbol) } : {}),
+    });
+    if (!answer) {
+      return sendError(res, 400, 'not a recognized codebase fact question (try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>?)', 'invalid_request_error', 'question');
+    }
+    return sendJson(res, 200, { object: 'code.fact', ...codeAnswerJson(answer) }, { 'X-Request-Id': requestId });
   }
 
   if (path === '/feedback' || path === '/v1/feedback') {
@@ -960,7 +988,7 @@ export function createAppServer(overrides: Opts = {}) {
       const e = err as { status?: number; message?: string };
       if (!res.headersSent && canWrite(res)) {
         const status = Number(e.status) || 500;
-        const message = status >= 500 ? 'internal error' : (e.message || 'invalid request');
+        const message = status >= 500 ? serverErrorReply(err, cfg) : (e.message || 'invalid request');
         sendError(res, status, message, status >= 500 ? 'server_error' : 'invalid_request_error');
       } else if (canWrite(res)) {
         try { res.end(); } catch { /* socket already gone */ }

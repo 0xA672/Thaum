@@ -158,6 +158,13 @@ export const config: Opts = {
   lang: String(pick('SYMBOLIC_LANG', 'auto')),
   // Extension -> profile overrides from thaum.json.
   languages: file.languages && typeof file.languages === 'object' ? file.languages : {},
+  // Encrypted credential vault (secrets are never stored as plaintext config).
+  vaultFile: String(pick('SYMBOLIC_VAULT_FILE', '')),
+  vaultKeyFile: String(pick('SYMBOLIC_VAULT_KEY_FILE', '')),
+  vaultPassphraseEnv: String(pick('SYMBOLIC_VAULT_PASSPHRASE_ENV', 'SYMBOLIC_VAULT_PASSPHRASE')),
+  // Reply language: en (default) or zhcn. User prose in Chinese also selects
+  // Chinese even when this is en; diffs/logs never count as Chinese input.
+  i18n: String(pick('SYMBOLIC_I18N', 'en')),
   configFile: CONFIG_FILE,
 };
 
@@ -182,6 +189,7 @@ const KNOWN_KEYS = new Set([
   'advertisedContext', 'maxOutput', 'memory',
   'pidFile', 'logFile',
   'journalDir', 'journalSegmentRows', 'tokenizer', 'rules', 'lang', 'languages',
+  'vaultFile', 'vaultKeyFile', 'vaultPassphraseEnv', 'i18n',
 ]);
 
 const QUIET = !bool(pick('SYMBOLIC_LOG', true), true);

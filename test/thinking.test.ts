@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildThinking } from '../src/thinking.js';
+import { buildThinking, thinkingSections } from '../src/thinking.js';
 import { decide } from '../src/respond.js';
 import type { Decision, DecisionMeta } from '../src/types.js';
 
@@ -146,4 +146,31 @@ test('the narration names the file it is about when there is one', () => {
   const text = buildThinking(one, { variant: 'medium' })!;
   assert.match(text, /for src\/app\.js/);
   assert.match(text, /The harness runs them/, 'and says who performs the edit');
+});
+
+test('thinking exposes reasoning, numbered progress and API impact from recorded facts', () => {
+  const result = decision({
+    receipts: [{ tier: 'exact', path: 'src/app.js', pad: 0, unique: true }],
+    strategy: 'edit',
+    apiImpact: {
+      changes: [{ kind: 'signature-changed', symbol: 'greet', file: 'src/util.ts', details: ['added parameter `excited`'], callSites: [] }],
+      callSiteCount: 2,
+    },
+  });
+  const sections = thinkingSections(result, { variant: 'medium' });
+  const kinds = sections.map((s) => s.kind);
+  assert.ok(kinds.includes('reasoning'), 'reasoning summary section exists');
+  assert.ok(kinds.includes('progress'), 'observable progress section exists');
+  assert.ok(kinds.includes('api-impact'), 'API impact section exists');
+  const progress = sections.find((s) => s.kind === 'progress')!.text;
+  assert.match(progress, /^Progress: \[1\/\d+\]/);
+  assert.match(progress, /\[2\/\d+\]/);
+  const text = buildThinking(result, { variant: 'medium' })!;
+  assert.match(text, /I parsed 1 operation as unified/);
+  assert.match(text, /Symbolic API-impact analysis found 1 changed declaration/);
+  assert.match(text, /API impact: `greet` in `src\/util\.ts`/);
+  assert.match(text, /call site/);
+  const high = buildThinking(result, { variant: 'high' })!;
+  assert.ok(high.length > text.length, 'high still says more than medium');
+  assert.match(high, /dial is high/);
 });

@@ -33,6 +33,9 @@ import { CallIdPrefix, callIdKind, turnPhaseOf, requestPhaseOf } from './turn-ph
 import type { Op, Question } from './types.js';
 import { buildSemanticFrame, resolveCoreferenceText, type SemanticFrame } from './semantic.js';
 import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './dialogue.js';
+import {
+  analyzeApiImpact, apiChangesNeedingAttention, buildApiImpactQuestion, describeApiImpact,
+} from './api-impact.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -969,7 +972,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   if (compactionKind) {
     const tokens = countMessageTokensDetailed(messages);
     const inTokens = tokens.total;
-    return textResult(buildCompactionSummary(messages, compactionKind), {
+    return textResult(buildCompactionSummary(messages, compactionKind, runOpts), {
       model,
       source: 'user',
       format: 'compaction',
@@ -1415,7 +1418,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
     } else if (model.includes('echo')) {
       text = shortEcho(norm.text);
     } else {
-      const ir = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
+      const ir = parseIntent(norm, { ...runOpts, messages, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
       if (Array.isArray(ir.warnings) && ir.warnings.length) warnings.push(...ir.warnings);
       meta.intent = ir.intent;
       if (ir.intent === 'ping') {
@@ -1437,7 +1440,7 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
   let anchorTexts = askTexts ? mergeAnchorTexts(hist.fileTexts, askTexts) : hist.fileTexts;
   let intentResult = null;
   if (!askOps && !ops.length) {
-    intentResult = parseIntent(norm, { ...runOpts, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
+    intentResult = parseIntent(norm, { ...runOpts, messages, greetingStreak: greetingStreak(messages), repeatStreak: inputRepeat });
     if (Array.isArray(intentResult.warnings) && intentResult.warnings.length) warnings.push(...intentResult.warnings);
     meta.intent = intentResult.intent;
     // Repeated greeting in the main path: use the dry ladder entry from messages.
@@ -1641,6 +1644,47 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
       }
     }
   }
+  // Edit-time API impact: a signature/export change can leave existing call
+  // sites stale. Use the symbolic index to find those call sites and ask the
+  // user through the harness question tool before applying. If the harness has
+  // no ask tool we surface the impact as warnings and metadata instead of
+  // guessing or inventing call-site arguments.
+  if (!askOps && ops.some((o) => o.kind === 'update' || o.kind === 'write' || o.kind === 'delete')) {
+    const impact = analyzeApiImpact(ops, runOpts);
+    if (impact.warnings.length) warnings.push(...impact.warnings);
+    const attention = apiChangesNeedingAttention(impact);
+    if (attention.length) {
+      const summary = describeApiImpact(impact);
+      if (summary) warnings.push(`API change impact: ${summary}`);
+      const apiQuestions = hasAskTool ? buildApiImpactQuestion(impact) : null;
+      if (apiQuestions) apiQuestions.opIndexes = ops.map((_, index) => index);
+      const apiCalls = apiQuestions ? buildAskCalls([apiQuestions], tools, warnings) : [];
+      meta.apiImpact = {
+        changes: attention.map((c) => ({
+          kind: c.kind, symbol: c.symbol, newSymbol: c.newSymbol ?? null, file: c.file,
+          line: c.line, details: c.details, breaking: c.breaking,
+          callSites: c.callSites.map((s) => ({ file: s.file, line: s.line, column: s.column })),
+        })),
+        callSiteCount: impact.callSiteCount,
+      };
+      if (apiQuestions && apiCalls.length) {
+        const apiId = apiCalls[0]!.id;
+        rememberPending({ id: apiId, ops, questions: [apiQuestions], payload: norm.text });
+        return toolsResult(apiCalls, {
+          ...meta,
+          ops: 0,
+          questions: [{
+            header: apiQuestions.header,
+            question: apiQuestions.question,
+            options: apiQuestions.options.map((o) => o.label),
+          }],
+          format: 'api-sync',
+          strategy: 'api-sync',
+        }, inTokens);
+      }
+    }
+  }
+
   if (ops.length) rememberApplied(norm.text, ops);
 
   // Optional two-turn preflight: some opencode builds require a read first.
@@ -1721,7 +1765,7 @@ function decisionTargets(result: Decision): string[] {
 function decisionOutcome(result: Decision): DialogueOutcome {
   const format = String(result.meta.format || '');
   if (format === 'ask-clarify') return 'ask';
-  if (format === 'ask' || format === 'ask-text' || format === 'repair-ask') return 'ask';
+  if (format === 'ask' || format === 'ask-text' || format === 'repair-ask' || format === 'api-sync' || format === 'confirm') return 'ask';
   if (format === 'blocked' || format === 'truncated-read' || format === 'unresolved' || format === 'repair-stale') return 'blocked';
   if (format === 'ask-empty' || format === 'ask-expired' || format === 'repair-failed' || format === 'verify-failed') return 'error';
   if (format === 'unknown' && result.mode === 'text') return 'unknown';

@@ -25,6 +25,7 @@ import {
   describeNetworkHelp, describeNetworkDiagnosis, isNetworkQuestion,
   isPublishRequest, isAuthQuestion, isReleaseQuestion, authRequiringCommand, detectAuthIssue,
 } from './world-knowledge.js';
+import { parseReleaseRequest, planRelease } from './release.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -193,6 +194,9 @@ function textContent(m: Record<string, any>): string {
   return '';
 }
 import { contextOf, describeContext, describeBudget } from './context.js';
+import { answerCodeQuestion, looksLikeCodeQuestion } from './code-intel.js';
+import { modelSwitchAdvice } from './harness.js';
+import { isChineseQuestionProse, replyLocale } from './i18n.js';
 import type { Change, Hunk, Op, Opts, UpdateOp } from './types.js';
 
 /** What a natural-language command resolves to: ops, a direct tool, or a reply. */
@@ -326,18 +330,18 @@ export const HELP = [
   'Files and search',
   '  read <path> [lines A-B] · list <glob> · ls [dir] · grep for <text> [in <path|glob>]',
   '  create file <path> · append to <path> with content: … · delete file <path> · rename <a> to <b>',
-  '',
+  'Code facts (symbolic, evidence-backed)',
+  '  where is <symbol> defined? · value/type/signature? · references? · callers/dependents? · call graph? · data flow?',
+  '  duplicates? · exports/imports? · change impact? · tests? · dead code? · which implementation does <call> resolve to?',
   'Web/planning/repo',
   '  fetch <url> [as markdown|text|html] · web search for <query>',
   '  todo <item>; <item> · repo status · git status · jj status · tech stack',
-  '',
   'Changing content',
   '  replace "old" with "new"                       (whole repo)',
   '  replace "old" with "new" in <path|dir|glob>',
   '  replace all "old" with "new" [in <path|dir|glob>]',
   '  apply the same edit to <path>                 (reuse the last change)',
   '  run <cmd>',
-  '',
   'Arithmetic (exact, deterministic — BigInt rationals, no floats)',
   'calc <expr> or phrase it: "what is 15% of 200?" · "calculate 2^10" · 1 / 3',
   'ints, decimals, + - * / % ^, parentheses, unary +/-',
@@ -362,6 +366,18 @@ const NON_REASONING = [
   MODEL_SWITCH_HINT,
 ].join(' ');
 
+const NON_REASONING_ZH =
+  '我是符号引擎，不是推理模型（not a reasoning model）：我不做解释、总结或凭空生成代码。我会把 diff 和短的命令式请求转换成 harness 工具调用，并精确计算有界算术表达式（BigInt 有理数，不用浮点）。请粘贴补丁或 `calc` 表达式，或者说 `help` 查看支持的命令。要用开放式推理、解释、总结或生成，请用 `/model` 切换到联结主义模型（connectionist model）。';
+
+const BEYOND_ENGINE_REPLY_ZH =
+  '这个任务超出了符号引擎的能力（beyond this symbolic engine）——我不是推理模型，不负责解释想法、总结文章、翻译、头脑风暴或创作内容。相关任务请用 `/model` 切换到联结主义模型（connectionist model）；我仍然可以处理 diff、简短命令式文件操作和精确算术——输入 `help` 查看支持的命令。';
+
+/** The non-reasoning reply plus concrete harness/model advice read from config. */
+export function nonReasoningReply(opts: Opts = {}, userText?: unknown): string {
+  const locale = replyLocale(opts, userText);
+  return `${locale === 'zhcn' ? NON_REASONING_ZH : NON_REASONING} ${modelSwitchAdvice(opts, userText)}`;
+}
+
 const BEYOND_ENGINE_TASK = /^(?:write|compose|draft|translate|summari[sz]e|rewrite|paraphrase|brainstorm|generate|create a|make a|explain|describe|analy[sz]e|critique|debug|design|suggest|recommend|compare|discuss|answer|tell me about|help me (?:understand|write|design))\b/i;
 
 const BEYOND_ENGINE_ZH = /^(?:请)?(?:帮我)?(?:解释|说明|总结|概括|翻译|写|创作|分析|点评|讨论|回答|设计|推荐|比较|润色|改写)/u;
@@ -382,10 +398,15 @@ export function looksBeyondEngine(input: unknown): boolean {
 }
 
 /** Reply for a task beyond the symbolic engine, pointing at `/model`. */
-export function beyondEngineReply(): string {
+export function beyondEngineReply(opts: Opts = {}, userText?: unknown): string {
+  const locale = replyLocale(opts, userText);
+  if (locale === 'zhcn') {
+    return [BEYOND_ENGINE_REPLY_ZH, modelSwitchAdvice(opts, userText)].join(' ');
+  }
   return [
     "That task is beyond this symbolic engine — I'm not a reasoning model: I don't explain ideas, summarize prose, translate, brainstorm or write creative content.",
     MODEL_SWITCH_HINT,
+    modelSwitchAdvice(opts, userText),
     'I can still help with diffs, short imperative file commands and exact arithmetic — say `help` for those.',
   ].join(' ');
 }
@@ -966,7 +987,7 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       ops: [],
       directTool: null,
       intent: 'compaction',
-      reply: buildCompactionSummary([], compactKind),
+      reply: buildCompactionSummary([], compactKind, opts),
     };
   }
   if (/^(?:help|usage|\?)\b/i.test(first)) {
@@ -1107,6 +1128,45 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     || /^(?:系统|开发|编程)?环境(?:信息|检测|检测一下)?$|^系统信息$|^(?:查看|检测|检查|列出)(?:一下)?(?:系统|开发)?环境$|^(?:装了|安装了)哪些(?:编译器|工具|运行时)$|^(?:什么|哪些)编译器(?:可用|已安装)?/u.test(envText);
   if (envQuestion) {
     return { ops: [], directTool: null, intent: 'environment', reply: withRepeat(describeEnvironment()) };
+  }
+
+  // Version bump / release preparation ("bump the version", "ship it").
+  // Runs before the publishing guide: an explicit ship request prepares the
+  // release files and spells out tag/push/publish, but never runs them.
+  const releaseRequest = parseReleaseRequest(envText);
+  if (releaseRequest) {
+    const releaseRoot = projectRootOf(opts);
+    if (!releaseRoot) return noProjectRoot();
+    const releaseIntent = releaseRequest.request.mode === 'ship' ? 'ship-it' : 'bump-version';
+    if (releaseRequest.error) {
+      const label = releaseRequest.request.mode === 'ship' ? 'Ship it' : 'Bump version';
+      return {
+        ops: [], directTool: null, intent: releaseIntent,
+        reply: withRepeat(`${label} could not run: ${releaseRequest.error}`),
+        warnings: [],
+      };
+    }
+    const plan = planRelease(releaseRoot, releaseRequest.request, { ...opts, userText: envText });
+    const releaseWarnings = plan.warnings.length ? plan.warnings : [];
+    if (!plan.ok) {
+      return {
+        ops: [], directTool: null, intent: releaseIntent,
+        reply: withRepeat(plan.reply),
+        ...(releaseWarnings.length ? { warnings: releaseWarnings } : {}),
+      };
+    }
+    if (releaseRequest.request.dryRun) {
+      return {
+        ops: [], directTool: null, intent: releaseIntent,
+        reply: withRepeat(plan.reply),
+        ...(releaseWarnings.length ? { warnings: releaseWarnings } : {}),
+      };
+    }
+    return {
+      ops: plan.ops, directTool: null, intent: releaseIntent,
+      reply: withRepeat(plan.reply),
+      ...(releaseWarnings.length ? { warnings: releaseWarnings } : {}),
+    };
   }
 
   // Publishing, authentication and release guidance — world knowledge for
@@ -1414,6 +1474,26 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     };
   }
 
+  // Evidence-based codebase facts answered from the symbolic index: symbol
+  // definitions, constant values, signatures, references, callers/callees,
+  // dependencies, duplicate declarations, imports/exports and call resolution.
+  // Runs after every actionable diff/patch/command branch, so a normal command
+  // is never captured by question detection.
+  if (looksLikeCodeQuestion(text)) {
+    const codeRoot = projectRootOf(opts);
+    if (!codeRoot) return noProjectRoot();
+    const answer = answerCodeQuestion(text, { ...opts, root: codeRoot });
+    if (answer) {
+      const note = answer.warnings.length ? `\n\nNotes:\n${answer.warnings.slice(0, 4).map((w) => `- ${w}`).join('\n')}` : '';
+      return {
+        ops: [], directTool: null,
+        intent: 'code-fact',
+        reply: withRepeat(`${answer.text}${note}`),
+        ...(answer.warnings.length ? { warnings: answer.warnings.slice(0, 8) } : {}),
+      };
+    }
+  }
+
   // A pasted error is not a generic question: diagnose authentication and
   // network failures with the matching checklist before the non-reasoning reply.
   const pastedAuth = detectAuthIssue(text);
@@ -1431,14 +1511,14 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
     };
   }
 
-  if (/^(?:what|why|how|explain|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first)) {
-    return { ops: [], directTool: null, reply: withRepeat(NON_REASONING), intent: 'question' };
+  if (/^(?:what|why|how|explain|describe|can you|could you|do you|is it|are you|who)\b/i.test(first) || /\?\s*$/.test(first) || (isChineseQuestionProse(text) && !looksBeyondEngine(text))) {
+    return { ops: [], directTool: null, reply: withRepeat(nonReasoningReply(opts, text)), intent: 'question' };
   }
 
   // Prose/generation tasks that no command matched: recommend `/model` rather
   // than dumping the help panel as if the user had made a typo.
   if (looksBeyondEngine(text)) {
-    return { ops: [], directTool: null, reply: withRepeat(beyondEngineReply()), intent: 'out-of-scope' };
+    return { ops: [], directTool: null, reply: withRepeat(beyondEngineReply(opts, text)), intent: 'out-of-scope' };
   }
 
   const word = String(first).split(/\s+/)[0].replace(/[^a-z]/gi, '');

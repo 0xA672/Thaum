@@ -207,3 +207,90 @@ test('parseIntent handles a compaction prompt directly as well', () => {
   assert.ok(result.reply);
   assertTemplate(result.reply);
 });
+
+const RICH_CONVERSATION = [
+  {
+    role: 'user',
+    content: '--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n-// 中文注释旧\n+// 中文注释新\n\nFix the parser edge case in src/parser.ts',
+  },
+  {
+    role: 'assistant',
+    content: 'We decided to reuse the existing resolver instead of duplicating it.',
+    tool_calls: [{
+      id: 'call_1', type: 'function',
+      function: { name: 'edit', arguments: JSON.stringify({ path: 'src/parser.ts', oldString: 'a', newString: 'b' }) },
+    }],
+  },
+  { role: 'tool', tool_call_id: 'call_1', content: 'applied' },
+  { role: 'user', content: 'Keep the public API stable. Also add a regression test.' },
+  {
+    role: 'assistant', content: '',
+    tool_calls: [{ id: 'call_2', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'npm test' }) } }],
+  },
+  { role: 'tool', tool_call_id: 'call_2', content: '42 passing' },
+  {
+    role: 'assistant', content: '',
+    tool_calls: [{ id: 'call_3', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'README.md' }) } }],
+  },
+  { role: 'tool', tool_call_id: 'call_3', content: 'ERROR: file not found' },
+  { role: 'user', content: SUMMARY_PROMPT },
+];
+
+test('compaction is knowledge-oriented: decisions, tool work, files and test results', () => {
+  const summary = buildCompactionSummary(RICH_CONVERSATION, 'summary');
+  assertTemplate(summary);
+  assert.match(summary, /^## Objective\n- Fix the parser edge case in src\/parser\.ts$/m);
+  const decisions = summary.split('## Decisions')[1]!.split('## Work State')[0]!;
+  assert.match(decisions, /We decided to reuse the existing resolver/);
+  assert.doesNotMatch(decisions, /Keep the public API stable/, 'requirements are not duplicated as decisions');
+  const completed = summary.split('### Completed')[1]!.split('### Active')[0]!;
+  assert.match(completed, /Edited `src\/parser\.ts` via edit/);
+  assert.match(completed, /Ran `npm test`/);
+  const blocked = summary.split('### Blocked')[1]!.split('## Next Move')[0]!;
+  assert.match(blocked, /Tool `read` failed on `README\.md`: ERROR: file not found/);
+  const files = summary.split('## Relevant Files')[1]!.split('## Important Context')[0]!;
+  assert.match(files, /`src\/parser\.ts`: edited/);
+  assert.match(files, /`README\.md`: referenced in the conversation/);
+  assert.doesNotMatch(files, /`(?:a|b)\/src\/x\.ts`/, 'diff prefixes do not create bogus file paths');
+  const context = summary.split('## Important Context')[1]!;
+  assert.match(context, /Tools used: edit ×1, bash ×1, read ×1/);
+  assert.match(context, /Test command: `npm test`/);
+  assert.match(context, /Test result \(npm test\): 42 passing/);
+  assert.match(summary, /Resolve blocker: Tool `read` failed/);
+  assert.match(summary, /Continue with: Keep the public API stable/);
+});
+
+test('compaction replies default to English; Chinese only for i18n=zhcn or Chinese user prose', () => {
+  const english = buildCompactionSummary(RICH_CONVERSATION, 'summary');
+  assert.match(english, /Continue with:/);
+  assert.doesNotMatch(english, /继续处理|已编辑|测试命令/);
+  assert.ok(english.includes('中文注释') === false, 'Chinese diff comments do not leak into knowledge facts');
+
+  const byConfig = buildCompactionSummary(RICH_CONVERSATION, 'summary', { i18n: 'zhcn' });
+  assertTemplate(byConfig);
+  assert.match(byConfig, /已编辑 `src\/parser\.ts`/);
+  assert.match(byConfig, /继续处理:/);
+  assert.match(byConfig, /测试命令: `npm test`/);
+  assert.match(byConfig, /工具 `read` 在 `README\.md` 失败/);
+
+  const chineseUser = buildCompactionSummary([
+    ...RICH_CONVERSATION.slice(0, -1),
+    { role: 'user', content: '修复解析器的边界问题并补充回归测试' },
+    { role: 'user', content: SUMMARY_PROMPT },
+  ], 'summary');
+  assertTemplate(chineseUser);
+  assert.match(chineseUser, /继续处理: 修复解析器的边界问题/);
+  assert.match(chineseUser, /已编辑 `src\/parser\.ts`/);
+});
+
+test('decide obeys i18n=zhcn for /compact while keeping exact template headings', () => {
+  const result = decide({
+    model: 'symbolic-edit',
+    tools: EDIT_TOOL,
+    messages: RICH_CONVERSATION,
+  }, { sessionId: 'compaction-zh', i18n: 'zhcn' });
+  assert.equal(result.meta.intent, 'compaction');
+  assertTemplate(result.text);
+  assert.match(result.text, /继续处理:/);
+  assert.match(result.text, /测试结果 \(npm test\): 42 passing/);
+});

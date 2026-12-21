@@ -32,6 +32,9 @@ import { gatesFor, normalizeVariant } from './variant.js';
 interface Facts {
   variant: Variant;
   format: string;
+  intent: string;
+  source: string;
+  strategy: string;
   mode: 'text' | 'tools';
   ops: number;
   toolNames: string[];
@@ -53,6 +56,8 @@ interface Facts {
   /** Proof-carrying certificates attached to the planned operations. */
   certificates: PatchCertificate[];
   certificateDigest: string | null;
+  /** API-impact summary attached by edit-time analysis, when present. */
+  apiImpact: { changes: Array<{ kind?: string; symbol?: string; file?: string; details?: string[]; callSites?: unknown[] }>; callSiteCount: number } | null;
 }
 
 const plural = (n: number, one: string, many = `${one}s`): string => (n === 1 ? one : many);
@@ -145,9 +150,19 @@ function factsOf(result: Decision, variant: Variant): Facts {
         : meta.format === 'verify-repair' || strategy === 'verify-repair'
           ? 'repair'
           : null;
+  const rawImpact = meta.apiImpact;
+  const apiImpact = rawImpact && typeof rawImpact === 'object'
+    ? {
+      changes: Array.isArray((rawImpact as any).changes) ? (rawImpact as any).changes : [],
+      callSiteCount: Number((rawImpact as any).callSiteCount) || 0,
+    }
+    : null;
   return {
     variant,
     format: String(meta.format ?? 'unknown'),
+    intent: String(meta.intent ?? 'unknown'),
+    source: String(meta.source ?? 'messages'),
+    strategy,
     mode: result.mode,
     ops,
     toolNames: (result.toolCalls || []).map((c) => String(c?.name ?? '')).filter(Boolean),
@@ -165,6 +180,7 @@ function factsOf(result: Decision, variant: Variant): Facts {
     feedback,
     certificates,
     certificateDigest,
+    apiImpact,
   };
 }
 
@@ -423,12 +439,104 @@ function budget(f: Facts): string | null {
 
 const CLOSING = "None of this is a guess: each line comes from the parse, the anchor receipts, the journal or the engine's warnings.";
 
+/** How the engine reached its decision, stated only from recorded facts. */
+function reasoningStory(f: Facts): string | null {
+  const parts: string[] = [];
+  const intent = f.intent && f.intent !== 'unknown' ? ` (${f.intent})` : '';
+  if (f.format.startsWith('nl:')) {
+    parts.push(`I classified the message as a ${f.format.slice(3).replace(/-/g, ' ')} intent${intent} with no diff hunks, so the symbolic path is enough and no reasoning model is needed.`);
+  } else if (f.format === 'ask-answer') {
+    parts.push(`I read this turn as the answer to a pending question${intent}, so I resume the operations that question was holding instead of re-parsing the answer as a fresh diff.`);
+  } else if (f.ops > 0) {
+    parts.push(`I parsed ${f.ops} ${plural(f.ops, 'operation')} as ${f.format}${intent}${describeFiles(f.paths)} and kept the work deterministic rather than interpreting the request loosely.`);
+  } else {
+    parts.push(`I classified the turn as ${f.format}${intent}.`);
+  }
+  if (f.receipts.length) {
+    const exact = f.tiers.exact || 0;
+    const repaired = (f.tiers.merge3 || 0) + (f.tiers.stale || 0);
+    const bits: string[] = [];
+    if (exact) bits.push(`${exact} exact anchor${exact === 1 ? '' : 's'}`);
+    if (repaired) bits.push(`${repaired} needing repair or disambiguation`);
+    if (f.questions.length) bits.push(`${f.questions.length} open question${f.questions.length === 1 ? '' : 's'}`);
+    if (bits.length) parts.push(`Resolution checked ${list(bits)}.`);
+  }
+  if (f.apiImpact && f.apiImpact.changes.length) {
+    const first = f.apiImpact.changes[0];
+    const sym = first?.symbol ? ` including \`${String(first.symbol)}\`` : '';
+    parts.push(`Symbolic API-impact analysis found ${f.apiImpact.changes.length} changed declaration${f.apiImpact.changes.length === 1 ? '' : 's'}${sym} with ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}; call-site arguments are never invented.`);
+  }
+  if (f.mode === 'tools' && f.toolNames.length) {
+    parts.push(`Because the request maps to bounded operations${f.strategy ? ` (strategy ${f.strategy})` : ''}, I chose ${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'} instead of answering in prose.`);
+  } else if (f.questions.length) {
+    parts.push('Because more than one target fits, I chose to ask the user instead of picking arbitrarily.');
+  } else if (f.refused) {
+    parts.push('Because the safe path was blocked, I chose to refuse/report rather than guess.');
+  } else if (f.mode === 'text') {
+    parts.push('No edit operation survived the checks, so I chose a direct text reply.');
+  }
+  return parts.length ? parts.join(' ') : null;
+}
+
+/** Observable, numbered progress over the passes this decision actually used. */
+function progressStory(f: Facts): string | null {
+  const steps: string[] = [];
+  const parsed = f.ops > 0
+    ? `${f.format}, ${f.ops} ${plural(f.ops, 'hunk')}${describeFiles(f.paths)}`
+    : `${f.format}${f.intent !== 'unknown' ? ` / ${f.intent}` : ''}`;
+  steps.push(`Classified the request (${parsed})`);
+  const resolved = f.questions.length > 0 || f.receipts.length > 0 || /(?:repair|unresolved|ask)/.test(f.format);
+  if (resolved) {
+    if (f.questions.length) steps.push(`Resolved the target (${f.questions.length} question${f.questions.length === 1 ? '' : 's'} open)`);
+    else if (f.receipts.length) steps.push(`Anchored hunks (${Object.entries(f.tiers).map(([tier, n]) => `${tier} ×${n}`).join(', ') || `${f.receipts.length} receipt(s)`})`);
+    else steps.push('Resolved the edit target');
+  }
+  const checkedSafety = f.certificates.length > 0 || f.warnings.length > 0 || f.apiImpact !== null;
+  if (checkedSafety) {
+    const notes: string[] = [];
+    if (f.certificates.length) notes.push(`${f.certificates.length} certificate${f.certificates.length === 1 ? '' : 's'}`);
+    if (f.warnings.length) notes.push(`${f.warnings.length} warning${f.warnings.length === 1 ? '' : 's'}`);
+    if (f.apiImpact && f.apiImpact.changes.length) notes.push(`${f.apiImpact.callSiteCount} call site${f.apiImpact.callSiteCount === 1 ? '' : 's'}`);
+    steps.push(`Checked safety & API impact (${notes.join(', ') || 'clear'})`);
+  }
+  if (f.feedback.length) steps.push(`Recovered from harness feedback (${f.feedback.length} rejection${f.feedback.length === 1 ? '' : 's'})`);
+  if (f.verified) steps.push(`Read back the result (${f.verified})`);
+  if (f.mode === 'tools' && f.toolNames.length) {
+    const counts = new Map<string, number>();
+    for (const name of f.toolNames) counts.set(name, (counts.get(name) || 0) + 1);
+    steps.push(`Planned ${f.toolNames.length} tool call${f.toolNames.length === 1 ? '' : 's'} (${[...counts].map(([name, n]) => n === 1 ? name : `${name} ×${n}`).join(', ')})`);
+  } else if (f.questions.length) {
+    steps.push('Prepared a question for the user');
+  } else if (f.refused) {
+    steps.push('Stopped and reported the refusal');
+  } else if (f.mode === 'text') {
+    steps.push('Delivered the direct reply');
+  }
+  if (steps.length < 2) return null;
+  return `Progress: ${steps.map((step, index) => `[${index + 1}/${steps.length}] ${step}`).join(' → ')}.`;
+}
+
+function apiImpactStory(f: Facts): string | null {
+  if (!f.apiImpact || !f.apiImpact.changes.length) return null;
+  const described = f.apiImpact.changes.slice(0, 3).map((c) => {
+    const sym = c.symbol ? `\`${String(c.symbol)}\`` : 'a declaration';
+    const where = c.file ? ` in \`${String(c.file)}\`` : '';
+    const detail = Array.isArray(c.details) && c.details.length ? `: ${clip(c.details.join('; '), 120)}` : '';
+    return `${sym}${where}${detail}`;
+  });
+  const more = f.apiImpact.changes.length > described.length ? `; +${f.apiImpact.changes.length - described.length} more` : '';
+  return `API impact: ${described.join(' | ')}${more} — ${f.apiImpact.callSiteCount} repository call site${f.apiImpact.callSiteCount === 1 ? '' : 's'} found; sync is left to the user rather than inventing arguments.`;
+}
+
 export type ThinkingSectionKind =
   | 'arrival'
+  | 'reasoning'
+  | 'progress'
   | 'doubt'
   | 'feedback'
   | 'certificate'
   | 'anchoring'
+  | 'api-impact'
   | 'outcome'
   | 'warnings'
   | 'dial'
@@ -476,18 +584,24 @@ export function thinkingSections(result: Decision, opts: Opts = {}): ThinkingSec
     add('outcome', outcomeLine);
   } else if (variant === 'medium') {
     add('arrival', arrival(facts));
+    add('reasoning', reasoningStory(facts));
+    add('progress', progressStory(facts));
     add('doubt', doubt(facts));
     add('feedback', feedbackStory(facts));
     add('certificate', certificateStory(facts));
     add('anchoring', anchoring(facts));
+    add('api-impact', apiImpactStory(facts));
     add('outcome', outcome(facts));
     add('warnings', warningsStory(facts));
   } else {
     add('arrival', arrival(facts));
+    add('reasoning', reasoningStory(facts));
+    add('progress', progressStory(facts));
     add('doubt', doubt(facts));
     add('feedback', feedbackStory(facts));
     add('certificate', certificateStory(facts));
     add('anchoring', anchoring(facts));
+    add('api-impact', apiImpactStory(facts));
     add('outcome', outcome(facts));
     add('warnings', warningsStory(facts));
     add('dial', dial(facts));

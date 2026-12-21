@@ -28,7 +28,19 @@ const MAX = 8;
 const TTL_MS = 30 * 60 * 1000;
 
 /** Lifecycle state of one pending question. */
-export type PendingState = 'open' | 'answered' | 'dismissed' | 'expired';
+export const PENDING_STATES = ['open', 'answered', 'dismissed', 'expired'] as const;
+export type PendingState = typeof PENDING_STATES[number];
+
+/** Explicit transition table for the pending-question state machine. */
+export const PENDING_TRANSITIONS = [
+  { from: 'absent', event: 'rememberPending', to: 'open' },
+  { from: 'open', event: 'rememberPending(same id)', to: 'open' },
+  { from: 'open', event: 'settlePending(applied)', to: 'answered' },
+  { from: 'open', event: 'settlePending(empty)', to: 'answered' },
+  { from: 'open', event: 'settlePending(dismissed)', to: 'dismissed' },
+  { from: 'open', event: 'ttl', to: 'expired' },
+  { from: 'open', event: 'resetPending', to: 'absent' },
+] as const;
 
 /** What happened to a question when it was settled. */
 export type PendingOutcome = 'applied' | 'dismissed' | 'empty' | 'expired';

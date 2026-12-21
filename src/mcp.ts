@@ -22,6 +22,7 @@ import {
 import { lastConfirmed, undoTargets } from './history.js';
 import { config } from './config.js';
 import { packageVersion } from './paths.js';
+import { answerCodeQuestion, codeAnswerJson } from './code-intel.js';
 
 export const VERSION = packageVersion();
 
@@ -106,6 +107,23 @@ const TOOLS = [
     annotations: READ_ONLY,
     inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
   },
+  {
+    name: 'ask_codebase',
+    description: 'Answer an objectively verifiable codebase fact question from the symbolic index (definitions, constant values, types, references, callers/callees, call graph reachability, call resolution, duplicate declarations, imports/exports, data flow, change impact, static test mapping, dead-code candidates) with natural-language explanation and source evidence.',
+    annotations: READ_ONLY,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'the codebase question, e.g. "Where is function parseIntent defined?" or "What is the value of constant TIMEOUT?"' },
+        root: { type: 'string', description: 'project root to index (contained within the configured root)' },
+        file: { type: 'string', description: 'optional file context, or file:line for call/enclosing questions' },
+        line: { type: 'number', description: 'optional line context' },
+        column: { type: 'number', description: 'optional column context' },
+        symbol: { type: 'string', description: 'optional symbol context' },
+      },
+      required: ['question'],
+    },
+  },
 ];
 
 function textContent(text: unknown): { content: Array<{ type: 'text'; text: string }> } {
@@ -127,6 +145,31 @@ function containedRoot(requested: unknown): string {
 }
 
 function callTool(name: string, args: Record<string, any> = {}) {
+  if (name === 'ask_codebase' || name === 'code_fact') {
+    const root = containedRoot(args.root);
+    const question = String(args.question ?? args.query ?? '').trim();
+    if (!question) {
+      return { isError: true, content: [{ type: 'text', text: 'question is required' }] };
+    }
+    const answer = answerCodeQuestion(question, {
+      ...config,
+      root,
+      ...(args.file != null && args.file !== '' ? { file: String(args.file) } : {}),
+      ...(args.line != null ? { line: Number(args.line) } : {}),
+      ...(args.column != null ? { column: Number(args.column) } : {}),
+      ...(args.symbol != null && args.symbol !== '' ? { symbol: String(args.symbol) } : {}),
+    });
+    if (!answer) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'not a recognized codebase fact question (try: where is <symbol> defined? · what is the value of <CONST>? · who calls <fn>? · what does <file> export?)' }],
+      };
+    }
+    return {
+      content: [{ type: 'text', text: answer.text }],
+      structuredContent: codeAnswerJson(answer),
+    };
+  }
   if (name === 'normalize_diff') {
     const norm = normalizeText(args.text || '', config);
     return textContent(norm.text);
