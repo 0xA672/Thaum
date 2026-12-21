@@ -136,6 +136,28 @@ label.toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 1
 .endpoint .p { font-family: var(--mono); overflow-wrap: anywhere; }
 footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 8px; }
 .err { color: var(--bad); font-size: 12.5px; }
+.ask-form { display: flex; gap: 8px; flex-wrap: wrap; }
+.ask-form input { flex: 1 1 280px; width: auto; min-width: 0; }
+.ask-result { margin-top: 10px; font-size: 13px; }
+.ask-result .answer {
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px;
+  background: var(--panel-2); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.ask-result .meta { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; align-items: center; }
+.ask-result .evidence { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.ask-result .ev { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.quick { margin-top: 10px; }
+button.chip { cursor: pointer; background: var(--bg-soft); }
+button.chip:hover { border-color: var(--accent); color: var(--text); }
+details.panel summary {
+  cursor: pointer; color: var(--muted); font-size: 12px; text-transform: uppercase;
+  letter-spacing: 0.09em; outline: none;
+}
+details.panel summary:hover, details.panel summary:focus-visible { color: var(--text); outline: 2px solid var(--accent); outline-offset: 2px; }
+.tr-wrap { overflow-x: auto; margin-top: 10px; }
+table.tr { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+table.tr th, table.tr td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; font-size: 10.5px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 </head>
@@ -164,6 +186,29 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
     <div class="card"><div class="k">Tool calls</div><div class="v" id="stat-calls">–</div><div class="sub" id="stat-duration">–</div></div>
     <div class="card"><div class="k">Tokens</div><div class="v" id="stat-tokens">–</div><div class="sub" id="stat-tokens-sub">in / out</div></div>
     <div class="card"><div class="k">Warnings · errors</div><div class="v" id="stat-warn">–</div><div class="sub" id="stat-warn-sub">tool results</div></div>
+    <div class="card"><div class="k">Index cache</div><div class="v" id="stat-cache">–</div><div class="sub" id="stat-cache-sub">hits / misses</div></div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-ask">
+    <h2 id="h-ask">Ask the codebase <span class="badge accent">deterministic · zero model</span></h2>
+    <form id="ask-form" class="ask-form">
+      <input id="ask-q" type="text" placeholder="Where is decide defined?" spellcheck="false" autocomplete="off" aria-label="Codebase question">
+      <button type="submit" id="ask-submit">Ask</button>
+      <button type="button" id="ask-clear">Clear</button>
+    </form>
+    <div class="chips quick" id="ask-examples" aria-label="Example questions">
+      <button type="button" class="chip" data-ask="where is decide defined?">where is decide defined?</button>
+      <button type="button" class="chip" data-ask="what is the value of MAX_ENTRIES?">value of MAX_ENTRIES</button>
+      <button type="button" class="chip" data-ask="who calls parseIntent?">who calls parseIntent?</button>
+      <button type="button" class="chip" data-ask="what does src/state.ts export?">exports of src/state.ts</button>
+    </div>
+    <div id="ask-result" class="ask-result" aria-live="polite"></div>
+    <div class="chips quick" id="quick-commands" aria-label="Copyable commands">
+      <button type="button" class="chip" data-copy="bump the version">copy: bump the version</button>
+      <button type="button" class="chip" data-copy="ship it">copy: ship it</button>
+      <button type="button" class="chip" data-copy="what changed?">copy: what changed?</button>
+      <button type="button" class="chip" data-copy="repo status">copy: repo status</button>
+    </div>
   </section>
 
   <div class="grid">
@@ -198,6 +243,10 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
           <dt>responses</dt><dd id="responses-sessions">–</dd>
         </div>
       </section>
+      <details class="panel">
+        <summary>State transitions (dialogue · pending · history)</summary>
+        <div id="transition-list" class="tr-wrap"></div>
+      </details>
     </div>
     <div>
       <section class="panel" aria-labelledby="h-models">
@@ -216,6 +265,7 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
         <div class="endpoint"><span class="m">POST</span><span class="p">/parse</span></div>
         <div class="endpoint"><span class="m">POST</span><span class="p">/semantic</span></div>
         <div class="endpoint"><span class="m">POST</span><span class="p">/reverse · /review · /undo · /feedback</span></div>
+        <div class="endpoint"><span class="m">POST</span><span class="p">/ask · /code-fact</span></div>
         <div class="endpoint"><span class="m">GET</span><span class="p">/state?session=… · /stats · /metrics</span></div>
         <div class="endpoint"><span class="m">GET</span><span class="p">/v1/models · /health · /ui</span></div>
       </section>
@@ -230,7 +280,8 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
     <span>local only · no inference · no network egress</span>
     <span class="spacer"></span>
     <span id="last-updated" class="mono"></span>
-    <span id="error" class="err" role="status"></span>
+    <span id="copy-note" class="mono" aria-live="polite"></span>
+    <span id="error" class="err" role="status" aria-live="polite"></span>
   </footer>
 </div>
 <script>
@@ -383,6 +434,40 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
       led.counters + ' counter(s) · ' + led.histograms + ' histogram(s) · ring ' + led.ring
       + ' · counted calls ' + led.counted + ' · pending ' + led.pending);
     setText('responses-sessions', (m.responses || {}).sessions);
+    renderTransitions(m);
+  }
+
+  function renderTransitions(m) {
+    var box = $('transition-list');
+    if (!box) return;
+    clear(box);
+    var machines = [
+      ['dialogue', m.dialogue || {}],
+      ['pending', m.pending || {}],
+      ['history', m.history || {}]
+    ];
+    var any = false;
+    machines.forEach(function (pair) {
+      var name = pair[0], data = pair[1], list = data.transitions || [];
+      if (!list.length) return;
+      any = true;
+      box.appendChild(el('h3', '', name + ' (' + list.length + ' transitions)'));
+      var table = el('table', 'tr');
+      var thead = document.createElement('thead');
+      var headRow = document.createElement('tr');
+      ['from', 'event', 'to'].forEach(function (label) { headRow.appendChild(el('th', '', label)); });
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+      var tbody = document.createElement('tbody');
+      list.forEach(function (t) {
+        var row = document.createElement('tr');
+        [t.from, t.event, t.to].forEach(function (v) { row.appendChild(el('td', '', v)); });
+        tbody.appendChild(row);
+      });
+      table.appendChild(tbody);
+      box.appendChild(table);
+    });
+    if (!any) box.appendChild(el('div', 'empty', 'no transitions recorded yet'));
   }
 
   function refresh() {
@@ -406,6 +491,10 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
         + (dur.count ? Math.round((dur.totalMs || 0) / dur.count) + 'ms' : '–'));
       setText('stat-tokens', fmtNum(stats.inTokens) + ' / ' + fmtNum(stats.outTokens));
       setText('stat-warn', fmtNum(stats.warnings) + ' · ' + fmtNum(stats.errors));
+      var cache = stats.cache || {};
+      setText('stat-cache', fmtNum(cache.hits) + ' / ' + fmtNum(cache.misses));
+      setText('stat-cache-sub', (cache.entries || 0) + '/' + (cache.maxEntries || 0) + ' idx · '
+        + (cache.builds || 0) + ' build · ' + (cache.lastBuildMs || 0) + 'ms');
       renderModels(models);
       renderConfig(state);
       renderState(state);
@@ -418,12 +507,135 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
     });
   }
 
+  function setCopyNote(text) { setText('copy-note', text); }
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        setCopyNote('copied: ' + text);
+      }).catch(function () { setCopyNote('copy failed — select manually: ' + text); });
+      return;
+    }
+    try {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', 'readonly');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      var ok = document.execCommand('copy');
+      document.body.removeChild(area);
+      setCopyNote(ok ? 'copied: ' + text : 'copy failed — select manually: ' + text);
+    } catch (e) {
+      setCopyNote('copy failed — select manually: ' + text);
+    }
+  }
+
+  function renderAskAnswer(data) {
+    var box = $('ask-result');
+    if (!box) return;
+    clear(box);
+    var meta = el('div', 'meta');
+    var cls = data.status === 'confirmed' ? 'ok' : data.status === 'ambiguous' ? 'warn' : 'accent';
+    meta.appendChild(badge(data.evidenceClass || data.status || 'unknown', cls));
+    if (data.kind) meta.appendChild(badge(data.kind));
+    box.appendChild(meta);
+    box.appendChild(el('div', 'answer', data.answer || data.text || ''));
+    var evidence = data.evidence || [];
+    if (evidence.length) {
+      var evBox = el('div', 'evidence');
+      evidence.slice(0, 8).forEach(function (item) {
+        var where = item.file ? (item.file + (item.line ? ':' + item.line : '') + (item.column ? ':' + item.column : '')) : '';
+        var bits = [];
+        if (where) bits.push(where);
+        if (item.symbol) bits.push(item.symbol);
+        if (item.detail) bits.push(item.detail);
+        evBox.appendChild(el('div', 'ev', bits.join(' · ')));
+      });
+      if (evidence.length > 8) evBox.appendChild(el('div', 'ev', '+ ' + (evidence.length - 8) + ' more evidence item(s)'));
+      box.appendChild(evBox);
+    }
+    if (data.warnings && data.warnings.length) {
+      box.appendChild(el('div', 'ev', 'Notes: ' + data.warnings.slice(0, 3).join(' · ')));
+    }
+  }
+
+  function askQuestion(question) {
+    var box = $('ask-result');
+    if (!box) return;
+    if (!question) { clear(box); return; }
+    clear(box);
+    box.appendChild(el('div', 'empty', 'Searching the symbolic index…'));
+    var submit = $('ask-submit');
+    if (submit) submit.disabled = true;
+    fetch('/ask', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ question: question })
+    }).then(function (r) {
+      return r.json().then(function (payload) { return { ok: r.ok, payload: payload }; });
+    }).then(function (res) {
+      if (submit) submit.disabled = false;
+      if (!res.ok) {
+        clear(box);
+        var message = (res.payload && res.payload.error && res.payload.error.message) || 'question failed';
+        box.appendChild(el('div', 'err', message));
+        return;
+      }
+      renderAskAnswer(res.payload);
+    }).catch(function (err) {
+      if (submit) submit.disabled = false;
+      clear(box);
+      box.appendChild(el('div', 'err', String(err && err.message ? err.message : err)));
+    });
+  }
+
+  (function initActions() {
+    var form = $('ask-form');
+    if (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        askQuestion($('ask-q').value.trim());
+      });
+    }
+    var clearBtn = $('ask-clear');
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        $('ask-q').value = '';
+        clear($('ask-result'));
+        $('ask-q').focus();
+      });
+    }
+    var examples = $('ask-examples');
+    if (examples) {
+      examples.addEventListener('click', function (ev) {
+        var target = ev.target;
+        var q = target && target.getAttribute ? target.getAttribute('data-ask') : '';
+        if (!q) return;
+        $('ask-q').value = q;
+        askQuestion(q);
+      });
+    }
+    var quick = $('quick-commands');
+    if (quick) {
+      quick.addEventListener('click', function (ev) {
+        var target = ev.target;
+        var text = target && target.getAttribute ? target.getAttribute('data-copy') : '';
+        if (text) copyText(text);
+      });
+    }
+  })();
+
   function syncAuto() {
     if (timer) { clearInterval(timer); timer = null; }
-    if (autoInput.checked) timer = setInterval(refresh, 2500);
+    if (autoInput.checked && !document.hidden) timer = setInterval(refresh, 2500);
   }
   $('refresh').addEventListener('click', refresh);
   autoInput.addEventListener('change', syncAuto);
+  document.addEventListener('visibilitychange', function () {
+    syncAuto();
+    if (!document.hidden) refresh();
+  });
   syncAuto();
   refresh();
 })();

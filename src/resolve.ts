@@ -16,6 +16,7 @@
 // never a silent pick. Nothing is written, and nothing outside the root is read.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { hunkOld } from './diff-parser.js';
 import { locate } from './anchors.js';
@@ -300,6 +301,94 @@ export function walkTextFiles(
   };
   visit(root, '', 0);
   return budget;
+}
+
+export interface TextFileStampEntry {
+  rel: string;
+  abs: string;
+  size: number;
+  stamp: string;
+}
+
+export interface TextFileStampWalk {
+  files: TextFileStampEntry[];
+  filesCount: number;
+  bytes: number;
+  truncated: boolean;
+  available: boolean;
+  root: string;
+  stamp: string;
+}
+
+/**
+ * Same bounded, sorted, gitignore-aware walk as `walkTextFiles`, but it only
+ * stats files and returns a deterministic stamp (path/size/mtime/ctime).
+ * Code-intel uses it to reuse an index while still noticing edits, additions
+ * and deletions. Content is not read here; the caller reads entries on a miss.
+ */
+export function walkTextFileStamps(opts: Opts, root: string): TextFileStampWalk {
+  const maxFiles = limit(opts, 'maxFiles');
+  const maxBytes = limit(opts, 'maxBytes');
+  const maxFileBytes = limit(opts, 'maxFileBytes');
+  const maxDepth = limit(opts, 'maxDepth');
+  const skipDirs = new Set(SKIP_DIRS);
+  for (const d of splitList(opts.repoSearchSkipDirs)) skipDirs.add(d);
+
+  let rules: Array<{ re: RegExp; negate: boolean }> = [];
+  const ignoreText = readText(join(root, '.gitignore'), 256 * 1024);
+  if (ignoreText) rules = compileIgnore(ignoreText);
+
+  const state: TextFileStampWalk = {
+    files: [], filesCount: 0, bytes: 0, truncated: false, available: false, root, stamp: '',
+  };
+  const hash = createHash('sha1');
+  hash.update(`root:${root}\n`);
+
+  const visit = (dir: string, rel: string, depth: number): void => {
+    if (state.truncated) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    state.available = true;
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (state.truncated) return;
+      if (entry.isSymbolicLink()) continue;
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (depth >= maxDepth) continue;
+        if (skipDirs.has(entry.name)) continue;
+        if (rules.length && isIgnored(childRel, rules)) continue;
+        visit(join(dir, entry.name), childRel, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (BINARY_EXT.has(extOf(entry.name))) continue;
+      if (rules.length && isIgnored(childRel, rules)) continue;
+      if (state.filesCount >= maxFiles) { state.truncated = true; return; }
+      const abs = join(dir, entry.name);
+      let st;
+      try {
+        st = statSync(abs, { bigint: true });
+      } catch {
+        continue;
+      }
+      const size = Number(st.size);
+      if (size > maxFileBytes || size === 0) continue;
+      if (state.bytes + size > maxBytes) { state.truncated = true; return; }
+      const stamp = `${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+      state.files.push({ rel: childRel, abs, size, stamp });
+      state.filesCount += 1;
+      state.bytes += size;
+      hash.update(`${childRel}\0${stamp}\n`);
+    }
+  };
+  visit(root, '', 0);
+  state.stamp = `${state.filesCount}:${state.bytes}:${state.truncated ? 't' : 'f'}:${hash.digest('hex')}`;
+  return state;
 }
 
 export interface GrepHit {

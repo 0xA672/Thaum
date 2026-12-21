@@ -16,7 +16,7 @@ import { parseSemantic } from './semantic.js';
 import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
-import { answerCodeQuestion, codeAnswerJson } from './code-intel.js';
+import { answerCodeQuestion, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
 import { variantOf, gatesFor } from './variant.js';
 import { buildThinking } from './thinking.js';
 import { serverErrorReply } from './unexpected.js';
@@ -674,6 +674,7 @@ async function handle(
     if (path === '/stats' || path === '/v1/stats') {
       return sendJson(res, 200, {
         ...stats,
+        cache: codeIndexCacheStats(),
         metrics: metricsSummary(rootOf(cfg), cfg),
         live: metricsSnapshot(),
       });

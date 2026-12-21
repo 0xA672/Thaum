@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve, relative, isAbsolute } from 'node:path';
-import { walkTextFiles, repoRoot } from './resolve.js';
+import { walkTextFileStamps, repoRoot } from './resolve.js';
 import {
   parseSourceFile,
   languageForPath,
@@ -223,8 +223,55 @@ export interface CodeAnswer {
 const PARSE_CACHE = new Map<string, FileAnalysis>();
 const MAX_PARSE_CACHE = 256;
 
+interface IndexCacheEntry {
+  stamp: string;
+  index: CodeIndex;
+}
+
+const INDEX_CACHE = new Map<string, IndexCacheEntry>();
+const MAX_INDEX_CACHE = 8;
+const INDEX_CACHE_STATS = {
+  hits: 0,
+  misses: 0,
+  builds: 0,
+  evictions: 0,
+  lastStampMs: 0,
+  lastBuildMs: 0,
+};
+
+export interface CodeIndexCacheStats {
+  hits: number;
+  misses: number;
+  builds: number;
+  evictions: number;
+  entries: number;
+  maxEntries: number;
+  parseEntries: number;
+  maxParseEntries: number;
+  lastStampMs: number;
+  lastBuildMs: number;
+}
+
+/** Observability for the bounded index/parse caches (used by /state and tests). */
+export function codeIndexCacheStats(): CodeIndexCacheStats {
+  return {
+    ...INDEX_CACHE_STATS,
+    entries: INDEX_CACHE.size,
+    maxEntries: MAX_INDEX_CACHE,
+    parseEntries: PARSE_CACHE.size,
+    maxParseEntries: MAX_PARSE_CACHE,
+  };
+}
+
 export function invalidateCodeIndexCache(): void {
   PARSE_CACHE.clear();
+  INDEX_CACHE.clear();
+  INDEX_CACHE_STATS.hits = 0;
+  INDEX_CACHE_STATS.misses = 0;
+  INDEX_CACHE_STATS.builds = 0;
+  INDEX_CACHE_STATS.evictions = 0;
+  INDEX_CACHE_STATS.lastStampMs = 0;
+  INDEX_CACHE_STATS.lastBuildMs = 0;
 }
 
 function sha1(text: string): string {
@@ -355,6 +402,17 @@ export function buildCodeIndexFromFiles(
   });
 }
 
+function indexScopeKey(root: string, opts: Opts): string {
+  return [
+    root,
+    opts.repoSearchMaxFiles ?? '',
+    opts.repoSearchMaxBytes ?? '',
+    opts.repoSearchMaxFileBytes ?? '',
+    opts.repoSearchMaxDepth ?? '',
+    opts.repoSearchSkipDirs ?? '',
+  ].join('\u0000');
+}
+
 export function buildCodeIndex(rootInput?: string, opts: Opts = {}): CodeIndex {
   const root = resolve(rootInput || repoRoot(opts));
   const warnings: string[] = [];
@@ -366,24 +424,60 @@ export function buildCodeIndex(rootInput?: string, opts: Opts = {}): CodeIndex {
       opts,
     });
   }
-  const fileMap = new Map<string, string>();
-  let budget: { files: number; bytes: number; truncated: boolean; available: boolean; root: string };
+  const key = indexScopeKey(root, opts);
+  const stampStart = Date.now();
+  let walked;
   try {
-    budget = walkTextFiles(opts, root, (rel, text) => {
-      fileMap.set(normalizePath(rel), text);
-    });
+    walked = walkTextFileStamps(opts, root);
   } catch (err) {
-    budget = { files: 0, bytes: 0, truncated: false, available: false, root };
-    warnings.push(`could not walk the project root: ${(err as Error).message}`);
+    INDEX_CACHE_STATS.misses += 1;
+    return buildIndex(root, new Map(), {
+      filesScanned: 0,
+      truncated: false,
+      warnings: [`could not walk the project root: ${(err as Error).message}`],
+      opts,
+    });
   }
-  if (!budget.available && !fileMap.size) warnings.push(`project root is not readable: ${root}`);
-  if (budget.truncated) warnings.push('the repository walk stopped at its file/byte budget; the index is partial');
-  return buildIndex(root, fileMap, {
-    filesScanned: budget.files,
-    truncated: budget.truncated,
+  INDEX_CACHE_STATS.lastStampMs = Date.now() - stampStart;
+  const cached = INDEX_CACHE.get(key);
+  if (cached && cached.stamp === walked.stamp) {
+    INDEX_CACHE_STATS.hits += 1;
+    // Refresh LRU position.
+    INDEX_CACHE.delete(key);
+    INDEX_CACHE.set(key, cached);
+    return cached.index;
+  }
+  INDEX_CACHE_STATS.misses += 1;
+  const fileMap = new Map<string, string>();
+  for (const entry of walked.files) {
+    try {
+      const text = readFileSync(entry.abs, 'utf8');
+      if (text.includes('\0')) continue;
+      fileMap.set(normalizePath(entry.rel), text);
+    } catch {
+      // A file that vanished or became unreadable is simply absent from this index.
+    }
+  }
+  if (!walked.available && !fileMap.size) warnings.push(`project root is not readable: ${root}`);
+  if (walked.truncated) warnings.push('the repository walk stopped at its file/byte budget; the index is partial');
+  const buildStart = Date.now();
+  const index = buildIndex(root, fileMap, {
+    filesScanned: walked.filesCount,
+    truncated: walked.truncated,
     warnings,
     opts,
   });
+  INDEX_CACHE_STATS.builds += 1;
+  INDEX_CACHE_STATS.lastBuildMs = Date.now() - buildStart;
+  INDEX_CACHE.delete(key);
+  INDEX_CACHE.set(key, { stamp: walked.stamp, index });
+  while (INDEX_CACHE.size > MAX_INDEX_CACHE) {
+    const oldest = INDEX_CACHE.keys().next().value;
+    if (oldest === undefined) break;
+    INDEX_CACHE.delete(oldest);
+    INDEX_CACHE_STATS.evictions += 1;
+  }
+  return index;
 }
 
 function buildIndex(

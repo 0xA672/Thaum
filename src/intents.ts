@@ -26,6 +26,7 @@ import {
   isPublishRequest, isAuthQuestion, isReleaseQuestion, authRequiringCommand, detectAuthIssue,
 } from './world-knowledge.js';
 import { parseReleaseRequest, planRelease } from './release.js';
+import { isChangesQuestion, describeWorkingChanges } from './changes.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -335,7 +336,7 @@ export const HELP = [
   '  duplicates? · exports/imports? · change impact? · tests? · dead code? · which implementation does <call> resolve to?',
   'Web/planning/repo',
   '  fetch <url> [as markdown|text|html] · web search for <query>',
-  '  todo <item>; <item> · repo status · git status · jj status · tech stack',
+  '  todo <item>; <item> · repo status · what changed? · tech stack',
   'Changing content',
   '  replace "old" with "new"                       (whole repo)',
   '  replace "old" with "new" in <path|dir|glob>',
@@ -1110,6 +1111,17 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       directTool: null,
       intent: 'context',
       reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${repoLine}${mention ? `\n${mention}` : ''}`),
+    };
+  }
+
+  // Working-tree changes ("what changed?", "show uncommitted changes") are
+  // answered from local VCS metadata, never guessed by a model.
+  if (isChangesQuestion(text)) {
+    const changesRoot = projectRootOf(opts);
+    if (!changesRoot) return noProjectRoot();
+    return {
+      ops: [], directTool: null, intent: 'working-changes',
+      reply: withRepeat(describeWorkingChanges(changesRoot, opts, text)),
     };
   }
 

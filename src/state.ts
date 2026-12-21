@@ -7,10 +7,10 @@
 // deterministic snapshot for `GET /state`, `thaum state` and the /ui dashboard,
 // so a caller never has to infer the state from scattered headers.
 
-import { dialogueState, dialogueEventCount } from './dialogue.js';
+import { dialogueState, dialogueEventCount, DIALOGUE_STATES, DIALOGUE_TRANSITIONS } from './dialogue.js';
 import { pendingRecords, pendingSize, PENDING_STATES, PENDING_TRANSITIONS } from './pending.js';
 import { recall, memorySize, MAX_ENTRIES, ONE_SHOT_TTL_MS } from './memory.js';
-import { historySnapshot, historySize, lastApplied, lastConfirmed } from './history.js';
+import { historySnapshot, historySize, lastApplied, lastConfirmed, HISTORY_STATES, HISTORY_TRANSITIONS } from './history.js';
 import { sessionCount } from './sessions.js';
 import { ledgerState, snapshot as metricsSnapshot } from './metrics.js';
 import { REQUEST_PHASES, PHASE_DESCRIPTIONS, type TurnPhase } from './turn-phase.js';
@@ -33,7 +33,11 @@ export interface StateSnapshot {
       descriptions: Record<string, string>;
       current: string;
     };
-    dialogue: ReturnType<typeof dialogueState> & { events: number };
+    dialogue: ReturnType<typeof dialogueState> & {
+      events: number;
+      states: readonly string[];
+      transitions: ReadonlyArray<{ from: string; event: string; to: string }>;
+    };
     pending: {
       states: readonly string[];
       transitions: ReadonlyArray<{ from: string; event: string; to: string }>;
@@ -48,6 +52,7 @@ export interface StateSnapshot {
     };
     history: {
       states: readonly string[];
+      transitions: ReadonlyArray<{ from: string; event: string; to: string }>;
       size: number;
       lastPlanned: string | null;
       lastConfirmed: string | null;
@@ -132,6 +137,8 @@ export function buildStateSnapshot(opts: Opts = {}): StateSnapshot {
       dialogue: {
         ...dialogue,
         events: dialogueEventCount(session),
+        states: DIALOGUE_STATES,
+        transitions: DIALOGUE_TRANSITIONS,
       },
       pending: {
         states: PENDING_STATES,
@@ -146,7 +153,8 @@ export function buildStateSnapshot(opts: Opts = {}): StateSnapshot {
         entries: memoryRows,
       },
       history: {
-        states: ['planned', 'confirmed'],
+        states: HISTORY_STATES,
+        transitions: HISTORY_TRANSITIONS,
         size: historySize(),
         lastPlanned: lastPlanned ? String(lastPlanned.key).slice(0, 12) : null,
         lastConfirmed: lastConfirmedPatch ? String(lastConfirmedPatch.key).slice(0, 12) : null,
@@ -186,6 +194,7 @@ export function describeState(snapshot: StateSnapshot): string {
     `dialogue: turn=${m.dialogue.turn} phase=${m.dialogue.phase} last=${m.dialogue.lastIntent}`
     + ` outcome=${m.dialogue.lastOutcome} events=${m.dialogue.events}`,
   );
+  lines.push(`dialogue states: ${m.dialogue.states.join(' / ')} · ${m.dialogue.transitions.length} transitions`);
   lines.push(`pending: ${m.pending.open} open, ${m.pending.records.length} recorded (states: ${m.pending.states.join(' / ')}; ${m.pending.transitions.length} transitions)`);
   for (const r of m.pending.records) {
     lines.push(`  - ${String(r.id).slice(0, 16)} ${r.state}${r.outcome ? ` (${r.outcome})` : ''} · ops ${r.ops} · questions ${(r.questions as unknown[]).length}`);

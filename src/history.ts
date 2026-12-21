@@ -14,7 +14,16 @@ import { hashText } from './cache.js';
 import { config } from './config.js';
 import type { Op } from './types.js';
 
-export type PatchStatus = 'planned' | 'confirmed';
+export const HISTORY_STATES = ['planned', 'confirmed'] as const;
+export type PatchStatus = typeof HISTORY_STATES[number];
+
+/** Explicit transition table for the bounded patch ring. */
+export const HISTORY_TRANSITIONS = [
+  { from: 'absent', event: 'rememberApplied', to: 'planned' },
+  { from: 'planned', event: 'confirmApplied|confirmAllPending|confirmLanded', to: 'confirmed' },
+  { from: 'planned', event: 'dropApplied|clearHistory|resetHistory', to: 'absent' },
+  { from: 'confirmed', event: 'dropApplied|clearHistory|resetHistory', to: 'absent' },
+] as const;
 
 /**
  * What actually landed for a confirmed patch.

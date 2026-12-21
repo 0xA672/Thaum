@@ -20,6 +20,37 @@ export type DialoguePhase = 'idle' | 'clarifying' | 'editing' | 'done' | 'blocke
 
 export type DialogueOutcome = 'ok' | 'ask' | 'blocked' | 'error' | 'unknown';
 
+/** Every folded dialogue phase, in the order the dashboard renders them. */
+export const DIALOGUE_STATES: readonly DialoguePhase[] = ['idle', 'clarifying', 'editing', 'done', 'blocked'];
+
+/**
+ * Explicit transition table for the folded dialogue phase. Every turn folds
+ * the newest decision through the same rules; `*` means the rule applies
+ * regardless of the previous phase (the event describes the new decision).
+ */
+export const DIALOGUE_TRANSITIONS = [
+  { from: '*', event: 'outcome=ask', to: 'clarifying' },
+  { from: '*', event: 'outcome=blocked', to: 'blocked' },
+  { from: '*', event: 'outcome=error', to: 'idle' },
+  { from: '*', event: 'mode=tools|ops>0|outcome=ok', to: 'done' },
+  { from: '*', event: 'otherwise', to: 'editing' },
+] as const;
+
+export interface DialogueDecisionFacts {
+  mode: 'text' | 'tools';
+  ops: number;
+  outcome: DialogueOutcome;
+}
+
+/** Pure transition function for one decision; kept table-shaped and testable. */
+export function dialoguePhaseOf(decision: DialogueDecisionFacts): DialoguePhase {
+  if (decision.outcome === 'ask') return 'clarifying';
+  if (decision.outcome === 'blocked') return 'blocked';
+  if (decision.outcome === 'error') return 'idle';
+  if (decision.mode === 'tools' || decision.ops > 0 || decision.outcome === 'ok') return 'done';
+  return 'editing';
+}
+
 /** One immutable turn recorded in the dialogue log. */
 export interface DialogueEvent {
   seq: number;
@@ -136,11 +167,7 @@ export function foldDialogueState(events: readonly DialogueEvent[], session = 'd
     };
   }
   const decision = last.decision;
-  const phase: DialoguePhase = decision.outcome === 'ask' ? 'clarifying'
-    : decision.outcome === 'blocked' ? 'blocked'
-      : decision.outcome === 'error' ? 'idle'
-        : decision.mode === 'tools' || decision.ops > 0 || decision.outcome === 'ok' ? 'done'
-          : 'editing';
+  const phase: DialoguePhase = dialoguePhaseOf(decision);
   return {
     session,
     turn: events.length,
