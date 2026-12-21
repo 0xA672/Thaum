@@ -151,6 +151,8 @@ export interface QuestionValue {
   line?: number;
   all?: boolean;
   apply?: boolean;
+  /** Select the alternative (rewritten) ops instead of the original ops. */
+  optimized?: boolean;
   paths?: string[];
   hunks?: number[];
 }
@@ -171,6 +173,12 @@ export interface Question {
   opIndex?: number;
   opIndexes?: number[];
   path?: string;
+  /**
+   * Alternative ops aligned by index with the original patch ops, used when a
+   * confirm option chooses a rewritten variant (e.g. an optional optimization).
+   * Internal to the engine and never serialized into harness tool arguments.
+   */
+  alternativeOps?: Op[];
 }
 
 /** A probe hit: one file that contains a needle. */

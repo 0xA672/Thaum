@@ -1085,12 +1085,18 @@ export function applySelections(
         return;
       }
       // A confirm question for delete/move carries no replace-all path list:
-      // answered yes, the original ops are passed through unchanged.
+      // answered yes, the original ops are passed through unchanged. When an
+      // option selects an `optimized` variant, use the question's aligned
+      // alternative ops for those indexes instead.
+      const useAlternative = picks.some((i) => q.options[i]?.value?.optimized === true);
+      const alternative = useAlternative ? q.alternativeOps : null;
       if (!paths.length) {
         for (const opIndex of opIndexes) {
           const base = ops[opIndex];
-          if (base) out.push(base);
+          const chosen = alternative?.[opIndex] ?? base;
+          if (chosen) out.push(chosen);
         }
+        if (alternative) warnings.push('applied suggested optimization rewrite');
         return;
       }
       for (const opIndex of opIndexes) {

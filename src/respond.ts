@@ -36,6 +36,9 @@ import { appendDialogueEvent, discourseContext, type DialogueOutcome } from './d
 import {
   analyzeApiImpact, apiChangesNeedingAttention, buildApiImpactQuestion, describeApiImpact,
 } from './api-impact.js';
+import {
+  analyzeOptimizations, buildOptimizeQuestion, optimizeMeta,
+} from './optimize.js';
 
 /** A message exactly as a harness sends it: chat, Responses or Anthropic. */
 type WireMessage = Record<string, any>;
@@ -1681,6 +1684,59 @@ function decideCore(body: WireMessage, opts: Opts = {}): Decision {
           format: 'api-sync',
           strategy: 'api-sync',
         }, inTokens);
+      }
+    }
+  }
+
+  // Optional optimization suggestions: inspect only added lines of update
+  // hunks with a few high-confidence rewrite rules. When the harness has a
+  // question tool we ask at most one non-blocking question (accept/keep); with
+  // no question tool the user's exact hunk is emitted unchanged and the
+  // suggestion is reported only in metadata. This never blocks a destructive
+  // or API-impact question because those branches run first.
+  if (!askOps && ops.some((o) => o.kind === 'update')) {
+    const optimization = analyzeOptimizations(ops, runOpts);
+    if (optimization.warnings.length) warnings.push(...optimization.warnings);
+    if (optimization.findings.length && optimization.optimizedOps) {
+      const optimizationQuestion = buildOptimizeQuestion(optimization.findings);
+      if (optimizationQuestion) {
+        optimizationQuestion.opIndexes = ops.map((_, index) => index);
+        optimizationQuestion.alternativeOps = optimization.optimizedOps;
+        const metaBase = {
+          findings: optimizeMeta(optimization.findings),
+          applied: false,
+        };
+        if (hasAskTool) {
+          const optCalls = buildAskCalls([optimizationQuestion], tools, warnings);
+          meta.optimization = {
+            ...metaBase,
+            pending: optCalls.length > 0,
+            reason: optCalls.length ? 'awaiting user choice' : 'could not build question tool call; original hunk kept',
+          };
+          if (optCalls.length) {
+            const optId = optCalls[0]!.id;
+            rememberPending({
+              id: optId, ops, questions: [optimizationQuestion], payload: norm.text,
+            });
+            return toolsResult(optCalls, {
+              ...meta,
+              ops: 0,
+              questions: [{
+                header: optimizationQuestion.header,
+                question: optimizationQuestion.question,
+                options: optimizationQuestion.options.map((o) => o.label),
+              }],
+              format: 'optimization-suggest',
+              strategy: 'optimization-suggest',
+            }, inTokens);
+          }
+        } else {
+          meta.optimization = {
+            ...metaBase,
+            pending: false,
+            reason: 'no question tool; original hunk kept',
+          };
+        }
       }
     }
   }

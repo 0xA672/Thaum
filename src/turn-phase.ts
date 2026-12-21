@@ -131,7 +131,7 @@ export function requestPhaseOf(format: unknown, mode?: unknown): RequestPhase {
   if (f === 'review') return 'review';
   if (f === 'blocked' || f === 'truncated-read' || f === 'no-project' || f === 'ask-dismissed') return 'blocked';
   if (f === 'ask-empty' || f === 'ask-expired' || f === 'repair-failed' || f === 'verify-failed') return 'error';
-  if (f === 'ask' || f === 'ask-text' || f === 'ask-clarify' || f === 'ask-answer' || f === 'repair-ask' || f === 'confirm' || f === 'api-sync') return 'ask';
+  if (f === 'ask' || f === 'ask-text' || f === 'ask-clarify' || f === 'ask-answer' || f === 'repair-ask' || f === 'confirm' || f === 'api-sync' || f === 'optimization-suggest') return 'ask';
   if (f === 'verified' || f === 'verify-read' || f === 'verify-repair') return 'verify';
   if (f === 'test-run' || f === 'test-result' || f === 'test-after-edit') return 'test';
   if (f === 'repair' || f === 'repair-read' || f === 'repair-stale') return 'repair';
