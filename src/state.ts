@@ -11,7 +11,10 @@ import { dialogueState, dialogueEventCount, DIALOGUE_STATES, DIALOGUE_TRANSITION
 import { pendingRecords, pendingSize, PENDING_STATES, PENDING_TRANSITIONS } from './pending.js';
 import { recall, memorySize, MAX_ENTRIES, ONE_SHOT_TTL_MS } from './memory.js';
 import { historySnapshot, historySize, lastApplied, lastConfirmed, HISTORY_STATES, HISTORY_TRANSITIONS } from './history.js';
-import { sessionCount } from './sessions.js';
+import {
+  sessionCount, undoneGreetingCount, undoneGreetingPending,
+  SESSION_FLAG_STATES, UNDONE_GREETING_TRANSITIONS,
+} from './sessions.js';
 import { ledgerState, snapshot as metricsSnapshot } from './metrics.js';
 import { REQUEST_PHASES, PHASE_DESCRIPTIONS, type TurnPhase } from './turn-phase.js';
 import { gatesFor, normalizeVariant } from './variant.js';
@@ -60,6 +63,12 @@ export interface StateSnapshot {
     };
     responses: {
       sessions: number;
+    };
+    sessionFlags: {
+      states: readonly string[];
+      transitions: ReadonlyArray<{ from: string; event: string; to: string }>;
+      pendingForSession: boolean;
+      flaggedSessions: number;
     };
     metrics: {
       pending: number;
@@ -163,6 +172,12 @@ export function buildStateSnapshot(opts: Opts = {}): StateSnapshot {
       responses: {
         sessions: sessionCount(),
       },
+      sessionFlags: {
+        states: SESSION_FLAG_STATES,
+        transitions: UNDONE_GREETING_TRANSITIONS,
+        pendingForSession: undoneGreetingPending(session),
+        flaggedSessions: undoneGreetingCount(),
+      },
       metrics: {
         pending: ledger.pending,
         dropped: ledger.dropped,
@@ -209,6 +224,7 @@ export function describeState(snapshot: StateSnapshot): string {
     lines.push(`  - ${e.key} ${e.status} (${e.landedOutcome}) · ${e.ops} op(s)${paths ? ` · ${paths}` : ''}`);
   }
   lines.push(`responses sessions: ${m.responses.sessions}`);
+  lines.push(`session flags: ${m.sessionFlags.pendingForSession ? 'pending' : 'idle'} · ${m.sessionFlags.flaggedSessions} flagged (states: ${m.sessionFlags.states.join(' / ')}; ${m.sessionFlags.transitions.length} transitions)`);
   lines.push(`metrics: ${m.metrics.counters} counter(s), ${m.metrics.histograms} histogram(s), ring ${m.metrics.ring}, counted calls ${m.metrics.counted}`);
   lines.push(`dial: ${snapshot.config.variant} (${Object.entries(snapshot.config.gates).filter(([, v]) => v).map(([k]) => k).join(', ')})`);
   return lines.join('\n');

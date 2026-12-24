@@ -16,7 +16,9 @@ import { parseSemantic } from './semantic.js';
 import { dialogueState, discourseContext } from './dialogue.js';
 import { planCalls, canonicalPatch } from './tool-adapter.js';
 import { config, MODELS, mergeRequestConfig } from './config.js';
-import { answerCodeQuestion, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
+import { answerCodeQuestion, codeAnswerCacheStats, codeAnswerJson, codeIndexCacheStats } from './code-intel.js';
+import { workingChangesJson } from './changes.js';
+import { reviewWorkingChangesJson } from './change-review.js';
 import { variantOf, gatesFor } from './variant.js';
 import { buildThinking } from './thinking.js';
 import { serverErrorReply } from './unexpected.js';
@@ -671,10 +673,17 @@ async function handle(
         || sessionKey({ headers: req.headers });
       return sendJson(res, 200, buildStateSnapshot({ ...cfg, sessionId: session }), { 'X-Request-Id': requestId });
     }
+    if (path === '/changes' || path === '/v1/changes') {
+      return sendJson(res, 200, {
+        ...workingChangesJson(rootOf(cfg)),
+        cache: codeIndexCacheStats(),
+      }, { 'X-Request-Id': requestId });
+    }
     if (path === '/stats' || path === '/v1/stats') {
       return sendJson(res, 200, {
         ...stats,
         cache: codeIndexCacheStats(),
+        answerCache: codeAnswerCacheStats(),
         metrics: metricsSummary(rootOf(cfg), cfg),
         live: metricsSnapshot(),
       });
@@ -695,9 +704,9 @@ async function handle(
         state: '/state',
         endpoints: [
           'POST /v1/chat/completions', 'POST /v1/responses', 'POST /v1/messages',
-          'POST /parse', 'POST /semantic', 'POST /ask', 'POST /reverse', 'POST /review', 'POST /undo', 'POST /feedback',
+          'POST /parse', 'POST /semantic', 'POST /ask', 'POST /reverse', 'POST /review', 'POST /review-changes', 'POST /undo', 'POST /feedback',
           'GET /v1/models', 'GET /v1/models/{id}', 'GET /health', 'GET /healthz',
-          'GET /readyz', 'GET /stats', 'GET /state', 'GET /ui', 'GET /metrics',
+          'GET /readyz', 'GET /stats', 'GET /state', 'GET /changes', 'GET /ui', 'GET /metrics',
         ],
         models: MODELS.map((m) => m.id),
       });
@@ -750,6 +759,13 @@ async function handle(
       warnings: [...parsed.warnings, ...plan.notes],
       ...(body.explain === true ? { decisions: parsed.decisions, stats: parsed.stats } : {}),
     }, headers);
+  }
+
+  if (path === '/review-changes' || path === '/v1/review-changes') {
+    const body = await readJsonBody(req, cfg.maxBody);
+    applyRequestMeta(body);
+    const reviewed = reviewWorkingChangesJson(rootOf(reqCfg), reqCfg, body.text ?? body.question ?? undefined);
+    return sendJson(res, 200, reviewed, { 'X-Request-Id': requestId });
   }
 
   if (path === '/state' || path === '/v1/state') {
@@ -977,6 +993,9 @@ async function handle(
 
 export function createAppServer(overrides: Opts = {}) {
   const cfg: Opts = { ...config, ...overrides };
+  // Header-less, environment-less local requests fall back to the directory the
+  // server was started from (or an explicit override), never to a random root.
+  cfg.serverRoot = String(overrides.serverRoot ?? process.cwd());
   const runtime: ServerRuntime = { stats: loadStats(cfg.statsFile), lastWarnings: 0 };
   const server = http.createServer(async (req, res) => {
     // A client that disconnects mid-response emits ECONNRESET/EPIPE on the

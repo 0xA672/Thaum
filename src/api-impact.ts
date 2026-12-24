@@ -108,7 +108,11 @@ function editedFileFor(op: Op, root: string, opts: Opts): EditedFile | null {
   if (op.kind === 'move') return null;
   const relPath = normalizePath(String(op.path ?? ''));
   if (!relPath) return null;
-  const oldText = containedRead(root, relPath);
+  const overrideMap = (opts as Record<string, unknown>).preEditTexts;
+  let override: unknown;
+  if (overrideMap instanceof Map) override = overrideMap.get(relPath);
+  else if (overrideMap && typeof overrideMap === 'object') override = (overrideMap as Record<string, unknown>)[relPath];
+  const oldText = typeof override === 'string' ? override : containedRead(root, relPath);
   if (op.kind === 'add') {
     // A brand-new file introduces APIs but cannot break existing call sites yet.
     return null;

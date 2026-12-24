@@ -27,6 +27,7 @@ import {
 } from './world-knowledge.js';
 import { parseReleaseRequest, planRelease } from './release.js';
 import { isChangesQuestion, describeWorkingChanges } from './changes.js';
+import { isReviewChangesQuestion, reviewWorkingChanges } from './change-review.js';
 
 /**
  * A greeting, after stripping repeated letters ("hhiii") and trailing
@@ -925,7 +926,7 @@ export function parseReplace(text: unknown, base: string = process.cwd()): Inten
 
 /** The request names no project directory: say so instead of guessing. */
 export const NO_PROJECT_ROOT =
-  "I can't determine the current project directory: this request has no Working directory in its environment and no X-Symbolic-Root. Send X-Symbolic-Root or run the client from the project directory.";
+  "I can't determine the current project directory: this request has no Working directory in its environment and no X-Symbolic-Root. Include a Working directory in the system context, send X-Symbolic-Root, or start the server from the project directory.";
 
 function noProjectRoot(): IntentResult {
   return { ops: [], directTool: null, reply: NO_PROJECT_ROOT, intent: 'no-project' };
@@ -1111,6 +1112,19 @@ export function parseIntent(input: string | { text?: string; lines?: string[] },
       directTool: null,
       intent: 'context',
       reply: withRepeat(`${describeContext(info)}\n${describeBudget(info)}\n${repoLine}${mention ? `\n${mention}` : ''}`),
+    };
+  }
+
+  // Working-tree review ("review my changes") uses local VCS metadata plus the
+  // deterministic reviewer/API-impact/optimizer; no model tokens are spent.
+  if (isReviewChangesQuestion(text)) {
+    const reviewRoot = projectRootOf(opts);
+    if (!reviewRoot) return noProjectRoot();
+    const reviewed = reviewWorkingChanges(reviewRoot, opts, text);
+    return {
+      ops: [], directTool: null, intent: 'working-review',
+      reply: withRepeat(reviewed.text),
+      ...(reviewed.warnings.length ? { warnings: reviewed.warnings.slice(0, 8) } : {}),
     };
   }
 

@@ -711,7 +711,7 @@ export function buildDirectToolCall(
       opts,
     );
     const text = searchRoot === null
-      ? `local ${kind === 'grep' ? 'scan' : 'glob scan'} unavailable: no project directory is known for this request; send X-Symbolic-Root or run the client from the project directory`
+      ? `local ${kind === 'grep' ? 'scan' : 'glob scan'} unavailable: no project directory is known for this request; send X-Symbolic-Root, include a Working directory in the context, or start the server from the project directory`
       : runLocalSearch(kind, direct.values, notes, opts, searchRoot);
     if (searchRoot === null) notes.push('local search needs a project directory (none is known for this request)');
     const textT = pickTool(index, 'bash') || pickTool(index, 'read');

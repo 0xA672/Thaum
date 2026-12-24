@@ -124,8 +124,18 @@ export function manifestQuestionKind(input: unknown): ManifestQuestionKind | nul
 
 /* ------------------------ conversation project root ------------------------ */
 
-const ENV_WORKDIR_RE = /(?:^|\n)[ \t]*Working directory:[ \t]*([^\n]+)/i;
-const ENV_WORKSPACE_RE = /(?:^|\n)[ \t]*Workspace root folder:[ \t]*([^\n]+)/i;
+// Common harness environment labels, anchored to line starts (or simple XML
+// tags for Codex-style environment blocks). Only system/developer messages are
+// ever inspected, so a path pasted into user/tool chatter cannot choose a root.
+const ENV_DIR_PATTERNS: RegExp[] = [
+  /(?:^|\n)[ \t]*(?:[-*]\s*)?(?:\*\*)?(?:Working directory|Current working directory|Current directory|Primary working directory|Project directory|Project root|Repository root|Repo root|Workspace directory)(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*([^\n]+)/i,
+  /(?:^|\n)[ \t]*(?:[-*]\s*)?(?:\*\*)?Workspace root folder(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*([^\n]+)/i,
+  /(?:^|\n)[ \t]*(?:[-*]\s*)?(?:\*\*)?(?:CWD|PWD)(?:\*\*)?[ \t]*[:=][ \t]*(?:\*\*)?[ \t]*([^\n]+)/i,
+  /<cwd>\s*([^<\n]+?)\s*<\/cwd>/i,
+  /<working[_-]?directory>\s*([^<\n]+?)\s*<\/working[_-]?directory>/i,
+  /<workspace[_-]?root>\s*([^<\n]+?)\s*<\/workspace[_-]?root>/i,
+  /(?:^|\n)[ \t]*(?:The\s+)?(?:user'?s\s+)?(?:current\s+)?working\s+directory\s+is[ \t]+([^\n]+)/i,
+];
 
 /** Expand a leading `~` the way a shell would; other paths pass through. */
 export function expandHomePath(value: string): string {
@@ -190,7 +200,7 @@ function directoryOf(candidate: string): string | null {
  * project. `~` is expanded, paths with spaces stay whole, and a non-absolute
  * or non-existent path fails closed instead of falling back.
  */
-export function projectRootFromMessages(messages: readonly unknown[]): string | null {
+function projectRootLookup(messages: readonly unknown[]): { declared: boolean; root: string | null } {
   const list = Array.isArray(messages) ? messages : [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const message = list[i] as Record<string, unknown> | null;
@@ -198,14 +208,25 @@ export function projectRootFromMessages(messages: readonly unknown[]): string | 
     if (role !== 'system' && role !== 'developer') continue;
     const text = contentText(message?.content);
     if (!text) continue;
-    const work = ENV_WORKDIR_RE.exec(text);
-    const workspace = ENV_WORKSPACE_RE.exec(text);
-    if (!work && !workspace) continue;
-    // The latest environment block is authoritative. If its path is unusable,
-    // fail closed rather than resurrect an older block from another project.
-    return usableDirectory(work?.[1] ?? '') ?? usableDirectory(workspace?.[1] ?? '');
+    const candidates: string[] = [];
+    for (const re of ENV_DIR_PATTERNS) {
+      const m = re.exec(text);
+      if (m?.[1]) candidates.push(m[1]);
+    }
+    if (!candidates.length) continue;
+    // The latest environment block is authoritative. If none of its paths are
+    // usable, fail closed rather than resurrect an older block from another project.
+    for (const candidate of candidates) {
+      const dir = usableDirectory(candidate);
+      if (dir) return { declared: true, root: dir };
+    }
+    return { declared: true, root: null };
   }
-  return null;
+  return { declared: false, root: null };
+}
+
+export function projectRootFromMessages(messages: readonly unknown[]): string | null {
+  return projectRootLookup(messages).root;
 }
 
 /**
@@ -224,23 +245,37 @@ export function requestProjectRoot(
   opts: Opts,
   messages: readonly unknown[],
 ): { root: string | null; scoped: boolean } {
-  const conversation = projectRootFromMessages(messages);
+  const lookup = projectRootLookup(messages);
+  const conversation = lookup.root;
   const scoped = opts.requestRoot !== undefined;
+  // Server requests carry the service's cwd as a fallback. A header-less
+  // request with no environment block uses the directory `thaum serve` was
+  // started from (or the configured root); an explicit header (even empty)
+  // still scopes resolution and never falls back.
+  const serverCwd = !scoped && typeof opts.serverRoot === 'string' && opts.serverRoot.trim()
+    ? directoryOf(resolve(String(opts.serverRoot)))
+    : null;
   const raw = scoped ? String(opts.requestRoot ?? '') : String(opts.root ?? '');
   if (!raw.trim()) {
     if (scoped) return { root: conversation, scoped };
-    return { root: opts.root ? resolve(String(opts.root)) : conversation, scoped };
+    // A declared-but-unusable environment block fails closed; a missing block
+    // may fall back to the server's default project directory.
+    return { root: conversation ?? (lookup.declared ? null : serverCwd), scoped };
   }
   const expanded = expandHomePath(raw);
   const abs = isAbsolute(expanded)
     ? expanded
-    : conversation ? resolve(conversation, expanded) : null;
+    : conversation ? resolve(conversation, expanded)
+      : serverCwd ? resolve(serverCwd, expanded) : null;
   if (!abs) return { root: null, scoped };
   if (scoped) {
     // A header root must name a real directory; otherwise the conversation
     // (if any) stays authoritative.
     return { root: directoryOf(abs) || conversation, scoped };
   }
+  // For a server request with no root header, a valid conversation environment
+  // describes the client's project and wins over the configured/server default.
+  if (serverCwd && lookup.declared) return { root: conversation, scoped };
   return { root: abs, scoped };
 }
 

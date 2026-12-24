@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  answerCodeQuestion, buildCodeIndex, codeIndexCacheStats, invalidateCodeIndexCache,
+  answerCodeQuestion, buildCodeIndex, codeAnswerCacheStats, codeIndexCacheStats, invalidateCodeIndexCache,
 } from '../src/code-intel.js';
 
 function makeRepo(files: Record<string, string>): string {
@@ -87,4 +87,34 @@ test('index cache is bounded and stats are exposed for observability', () => {
   assert.equal(cleared.entries, 0);
   assert.equal(cleared.builds, 0);
   assert.equal(cleared.hits, 0);
+});
+
+test('repeated deterministic questions reuse the bounded per-index answer cache', () => {
+  invalidateCodeIndexCache();
+  const root = makeRepo({
+    'src/a.ts': 'export const X = 1;\nexport function f() { return X; }\n',
+  });
+  const first = answerCodeQuestion('where is f defined?', { root });
+  const afterFirst = codeAnswerCacheStats();
+  assert.equal(afterFirst.hits, 0);
+  assert.ok(afterFirst.misses >= 1);
+
+  const second = answerCodeQuestion('where is f defined?', { root });
+  assert.strictEqual(second, first, 'identical question against the same index should reuse the answer');
+  const afterSecond = codeAnswerCacheStats();
+  assert.ok(afterSecond.hits >= 1);
+
+  answerCodeQuestion('what is the value of X?', { root });
+  assert.ok(codeAnswerCacheStats().misses > afterFirst.misses);
+
+  writeFileSync(join(root, 'src/a.ts'), 'export const X = 2;\nexport function g() { return X; }\n');
+  const updated = answerCodeQuestion('what is the value of X?', { root });
+  assert.match(updated!.text, /2/);
+  const gone = answerCodeQuestion('where is f defined?', { root });
+  assert.notEqual(gone?.status, 'confirmed');
+
+  invalidateCodeIndexCache();
+  const reset = codeAnswerCacheStats();
+  assert.equal(reset.hits, 0);
+  assert.equal(reset.misses, 0);
 });

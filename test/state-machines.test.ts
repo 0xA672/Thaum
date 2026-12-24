@@ -11,6 +11,7 @@ import {
   confirmApplied, historySnapshot,
 } from '../src/history.js';
 import { buildStateSnapshot } from '../src/state.js';
+import { SESSION_FLAG_STATES, UNDONE_GREETING_TRANSITIONS } from '../src/sessions.js';
 import { resetDialogue } from '../src/dialogue.js';
 import { resetPending } from '../src/pending.js';
 import { resetMemory } from '../src/memory.js';
@@ -62,4 +63,7 @@ test('state snapshot exposes explicit transitions for dialogue and history', () 
   assert.deepEqual(snap.machines.dialogue.transitions, DIALOGUE_TRANSITIONS);
   assert.deepEqual([...snap.machines.history.states], [...HISTORY_STATES]);
   assert.deepEqual(snap.machines.history.transitions, HISTORY_TRANSITIONS);
+  assert.deepEqual([...snap.machines.sessionFlags.states], [...SESSION_FLAG_STATES]);
+  assert.deepEqual(snap.machines.sessionFlags.transitions, UNDONE_GREETING_TRANSITIONS);
+  assert.equal(snap.machines.sessionFlags.pendingForSession, false);
 });

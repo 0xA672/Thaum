@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
-import { describeProjectManifests, manifestQuestionKind, projectRootFromMessages } from '../src/manifest.js';
+import { describeProjectManifests, manifestQuestionKind, projectRootFromMessages, requestProjectRoot } from '../src/manifest.js';
 import { parseIntent } from '../src/intents.js';
 import { decide } from '../src/respond.js';
 import { normalizeText } from '../src/normalize.js';
@@ -280,6 +280,46 @@ test('environment paths handle spaces, ~, Windows forms and missing directories'
   assert.equal(projectRootFromMessages([{ role: 'system', content: 'Working directory: C:\\Users\\someone\\proj' }]), null);
   assert.equal(projectRootFromMessages([{ role: 'system', content: 'Working directory: /definitely/not/here' }]), null);
   assert.equal(projectRootFromMessages([{ role: 'system', content: 'Working directory: relative/path' }]), null);
+});
+
+test('common harness environment working-directory formats are recognized', () => {
+  const dir = manifestProject();
+  for (const text of [
+    `Current working directory: ${dir}`,
+    `Primary working directory: ${dir}`,
+    `Project root: ${dir}`,
+    `- Working directory: ${dir}`,
+    `**Working directory:** ${dir}`,
+    `cwd: ${dir}`,
+    `PWD=${dir}`,
+    `<environment_context>\n  <cwd>${dir}</cwd>\n</environment_context>`,
+    `The user's current working directory is ${dir}`,
+  ]) {
+    assert.equal(projectRootFromMessages([{ role: 'system', content: text }]), dir, text);
+  }
+});
+
+test('header-less server requests fall back to the server root while explicit scope stays fail-closed', () => {
+  const dir = manifestProject();
+  const other = tempDir('thaum-manifest-other-');
+  // No header and no environment block: use the server's project directory.
+  assert.deepEqual(requestProjectRoot({ root: '', serverRoot: dir }, []), { root: dir, scoped: false });
+  // A relative configured root resolves against the server directory.
+  assert.deepEqual(requestProjectRoot({ root: '.', serverRoot: dir }, []), { root: dir, scoped: false });
+  // A conversation environment wins over the server default.
+  assert.deepEqual(
+    requestProjectRoot({ root: '', serverRoot: dir }, [{ role: 'system', content: `Working directory: ${other}` }]),
+    { root: other, scoped: false },
+  );
+  // An explicit environment block with an unusable path still fails closed.
+  assert.deepEqual(
+    requestProjectRoot({ root: '', serverRoot: dir }, [{ role: 'system', content: 'Working directory: /definitely/not/here' }]),
+    { root: null, scoped: false },
+  );
+  // An explicit X-Symbolic-Root scope (even empty) never falls back.
+  assert.deepEqual(requestProjectRoot({ root: dir, requestRoot: null, serverRoot: dir }, []), { root: null, scoped: true });
+  // A configured root without a header is used when no environment block exists.
+  assert.deepEqual(requestProjectRoot({ root: other, serverRoot: dir }, []), { root: other, scoped: false });
 });
 
 test('server-scoped requests fail closed instead of using a static root', () => {

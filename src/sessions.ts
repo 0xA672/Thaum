@@ -24,6 +24,20 @@ const MAX_FLAGGED_SESSIONS = 256;
  */
 const UNDONE_GREETING = createLru<boolean>(MAX_FLAGGED_SESSIONS);
 
+/** Explicit lifecycle for the session-scoped undone-greeting flag. */
+export const SESSION_FLAG_STATES = ['idle', 'pending'] as const;
+export const UNDONE_GREETING_TRANSITIONS = [
+  { from: 'idle', event: 'undo-greeting', to: 'pending' },
+  { from: 'pending', event: 'greeting', to: 'idle' },
+  { from: 'pending', event: 'any-other-input', to: 'idle' },
+  { from: 'pending', event: 'session-clear-or-reset', to: 'idle' },
+] as const;
+
+/** Read the flag without consuming it (state snapshot/diagnostics). */
+export function undoneGreetingPending(session: string): boolean {
+  return !!session && UNDONE_GREETING.get(session) === true;
+}
+
 export function rememberSession(id: unknown, messages: unknown[]): void {
   if (!id) return;
   SESSIONS.set(String(id), { messages, at: Date.now() });

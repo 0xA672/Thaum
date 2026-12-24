@@ -240,7 +240,9 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
   if (testAfter !== undefined) out.testAfterEdit = bool(testAfter, out.testAfterEdit);
   const testCommand = headers['x-symbolic-test-command'];
   if (testCommand !== undefined && String(testCommand).trim()) out.testCommand = String(testCommand).trim();
-  const root = headers['x-symbolic-root'];
+  const rootHeaderKey = Object.keys(headers || {}).find((key) => key.toLowerCase() === 'x-symbolic-root');
+  const hasRootHeader = rootHeaderKey !== undefined;
+  const root = hasRootHeader ? headers[rootHeaderKey!] : undefined;
   let requestRoot: string | null = null;
   if (root) {
     const requested = String(root);
@@ -258,9 +260,15 @@ export function mergeRequestConfig(base: Opts, headers: Record<string, unknown> 
       }
     }
   }
-  // Server-scoped marker: even null means "no per-request root", so project
-  // resolution never falls back to the static configured root.
-  out.requestRoot = requestRoot;
+  if (hasRootHeader) {
+    // An explicit header (including an empty value) scopes the request: null
+    // means "no per-request root", so resolution must not silently substitute a
+    // server default. An absent header leaves requestRoot undefined so the
+    // server can use the conversation environment or its default project root.
+    out.requestRoot = requestRoot;
+  } else {
+    delete out.requestRoot;
+  }
   const lang = headers['x-symbolic-lang'];
   if (lang) out.lang = String(lang);
   const variant = headers['x-symbolic-variant'];

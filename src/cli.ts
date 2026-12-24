@@ -60,6 +60,7 @@ const lazy = {
   codeIntel: () => import('./code-intel.js'),
   secrets: () => import('./secrets.js'),
   release: () => import('./release.js'),
+  changeReview: () => import('./change-review.js'),
 };
 
 const pkg = JSON.parse(readFileSync(repoFile('package.json'), 'utf8'));
@@ -81,6 +82,8 @@ usage:
   thaum normalize <file|-> [--explain]    print the cleaned-up diff
   thaum parse <file|-> [--explain]        print format, ops and planned calls
   thaum review <file|->                   deterministic lint of the diff
+  thaum review-changes [--root .] [--json]
+                                          deterministic review of the current working-tree diff
   thaum plan <file|-> [--optimize]        build and print a PatchPlan IR (digest, conditions)
   thaum conflict <diff>...                prove patch independence or report conflict witnesses
   thaum refactor rename <file> <from> <to>
@@ -665,6 +668,16 @@ function cmdParse(opts: ParsedArgs) {
   }
 }
 
+async function cmdReviewChanges(opts: ParsedArgs): Promise<void> {
+  const cfg = effectiveConfig(opts);
+  const root = resolve(String(cfg.root || process.cwd()));
+  const mod = await lazy.changeReview();
+  const reviewed = mod.reviewWorkingChanges(root, cfg);
+  if (opts.json) process.stdout.write(`${JSON.stringify(reviewed, null, 2)}\n`);
+  else process.stdout.write(`${reviewed.text}\n`);
+  if (!reviewed.ok) process.exitCode = 1;
+}
+
 function cmdReview(opts: ParsedArgs) {
   const file = opts._[1];
   if (!file) fail('review needs a file (or - for stdin)');
@@ -989,7 +1002,8 @@ async function cmdServe(opts: ParsedArgs): Promise<void> {
   const candidates = portCandidates(opts.port ?? undefined, config.port ?? undefined);
   const explicit = opts.port ? Number(opts.port) : null;
   const [{ createAppServer }, { recordRunning }] = await Promise.all([lazy.server(), lazy.daemon()]);
-  const server = createAppServer({ ...config, host });
+  const serveRoot = typeof opts.root === 'string' && opts.root ? resolve(opts.root) : undefined;
+  const server = createAppServer({ ...config, ...(serveRoot ? { root: serveRoot } : {}), host });
   server.on('error', (err: NodeJS.ErrnoException) => {
     const detail = err.code === 'EADDRINUSE'
       ? `port ${String(explicit ?? opts.port ?? '')} is already in use under ${host}`
@@ -1047,6 +1061,7 @@ async function main(): Promise<void> {
     case 'normalize': return cmdNormalize(opts);
     case 'parse': return cmdParse(opts);
     case 'review': return cmdReview(opts);
+    case 'review-changes': return cmdReviewChanges(opts);
     case 'plan': return cmdPlan(opts);
     case 'conflict': return cmdConflict(opts);
     case 'refactor': return cmdRefactor(opts);

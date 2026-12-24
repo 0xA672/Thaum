@@ -147,6 +147,7 @@ footer { margin-top: 20px; padding-top: 14px; border-top: 1px solid var(--line);
 .ask-result .evidence { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
 .ask-result .ev { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .quick { margin-top: 10px; }
+.actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }
 button.chip { cursor: pointer; background: var(--bg-soft); }
 button.chip:hover { border-color: var(--accent); color: var(--text); }
 details.panel summary {
@@ -207,8 +208,19 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
       <button type="button" class="chip" data-copy="bump the version">copy: bump the version</button>
       <button type="button" class="chip" data-copy="ship it">copy: ship it</button>
       <button type="button" class="chip" data-copy="what changed?">copy: what changed?</button>
+      <button type="button" class="chip" data-copy="review my changes">copy: review my changes</button>
       <button type="button" class="chip" data-copy="repo status">copy: repo status</button>
     </div>
+  </section>
+
+  <section class="panel" aria-labelledby="h-changes">
+    <h2 id="h-changes">Working tree <span class="badge" id="changes-badge">–</span></h2>
+    <div class="sub" id="changes-summary">Loading working-tree status…</div>
+    <div class="chips" id="changes-files"></div>
+    <div class="actions">
+      <button type="button" id="changes-review">Review my changes</button>
+    </div>
+    <div id="changes-result" class="ask-result" aria-live="polite"></div>
   </section>
 
   <div class="grid">
@@ -444,7 +456,8 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
     var machines = [
       ['dialogue', m.dialogue || {}],
       ['pending', m.pending || {}],
-      ['history', m.history || {}]
+      ['history', m.history || {}],
+      ['sessionFlags', m.sessionFlags || {}]
     ];
     var any = false;
     machines.forEach(function (pair) {
@@ -492,12 +505,15 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
       setText('stat-tokens', fmtNum(stats.inTokens) + ' / ' + fmtNum(stats.outTokens));
       setText('stat-warn', fmtNum(stats.warnings) + ' · ' + fmtNum(stats.errors));
       var cache = stats.cache || {};
+      var answerCache = stats.answerCache || {};
       setText('stat-cache', fmtNum(cache.hits) + ' / ' + fmtNum(cache.misses));
       setText('stat-cache-sub', (cache.entries || 0) + '/' + (cache.maxEntries || 0) + ' idx · '
-        + (cache.builds || 0) + ' build · ' + (cache.lastBuildMs || 0) + 'ms');
+        + (cache.builds || 0) + ' build · ' + (cache.lastBuildMs || 0) + 'ms · ans '
+        + fmtNum(answerCache.hits || 0) + '/' + fmtNum(answerCache.misses || 0));
       renderModels(models);
       renderConfig(state);
       renderState(state);
+      loadChanges();
       setText('last-updated', 'updated ' + fmtTime(Date.now()));
     }).catch(function (err) {
       var status = $('status');
@@ -590,6 +606,73 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
     });
   }
 
+  function renderChanges(data) {
+    var badgeNode = $('changes-badge');
+    var summaryNode = $('changes-summary');
+    var filesNode = $('changes-files');
+    if (!badgeNode || !summaryNode || !filesNode) return;
+    clear(filesNode);
+    if (!data) return;
+    if (data.kind === 'none') {
+      badgeNode.textContent = 'no vcs';
+      badgeNode.className = 'badge warn';
+      summaryNode.textContent = 'No git or jj repository was found under the configured root.';
+      return;
+    }
+    var n = (data.files || []).length;
+    badgeNode.textContent = data.clean ? 'clean' : (n + ' changed');
+    badgeNode.className = 'badge ' + (data.clean ? 'ok' : 'warn');
+    var bits = [];
+    bits.push((data.staged || 0) + ' staged');
+    bits.push((data.unstaged || 0) + ' unstaged');
+    bits.push((data.untracked || 0) + ' untracked');
+    bits.push('+' + (data.additions || 0) + ' / -' + (data.deletions || 0));
+    if (data.branch) bits.push('branch ' + data.branch);
+    summaryNode.textContent = bits.join(' · ');
+    (data.files || []).slice(0, 12).forEach(function (f) {
+      var stat = (f.added !== null || f.deleted !== null)
+        ? ' (+' + (f.added || 0) + ' -' + (f.deleted || 0) + ')' : '';
+      filesNode.appendChild(el('span', 'chip', f.path + stat));
+    });
+    if (n > 12) filesNode.appendChild(el('span', 'chip', '+' + (n - 12) + ' more'));
+  }
+
+  function loadChanges() {
+    return getJson('/changes').then(renderChanges).catch(function () { /* optional on older servers */ });
+  }
+
+  function reviewChanges() {
+    var box = $('changes-result');
+    if (!box) return;
+    clear(box);
+    box.appendChild(el('div', 'empty', 'Reviewing the working tree deterministically…'));
+    var btn = $('changes-review');
+    if (btn) btn.disabled = true;
+    fetch('/review-changes', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ session_id: readSession() })
+    }).then(function (r) {
+      return r.json().then(function (payload) { return { ok: r.ok, payload: payload }; });
+    }).then(function (res) {
+      if (btn) btn.disabled = false;
+      clear(box);
+      if (!res.ok) {
+        var message = (res.payload && res.payload.error && res.payload.error.message) || 'review failed';
+        box.appendChild(el('div', 'err', message));
+        return;
+      }
+      var meta = el('div', 'meta');
+      meta.appendChild(badge(res.payload.ok ? 'review ok' : 'problems found', res.payload.ok ? 'ok' : 'warn'));
+      box.appendChild(meta);
+      box.appendChild(el('div', 'answer', res.payload.text || ''));
+    }).catch(function (err) {
+      if (btn) btn.disabled = false;
+      clear(box);
+      box.appendChild(el('div', 'err', String(err && err.message ? err.message : err)));
+    });
+  }
+
   (function initActions() {
     var form = $('ask-form');
     if (form) {
@@ -624,6 +707,8 @@ table.tr th { color: var(--muted); font-weight: 600; text-transform: uppercase; 
         if (text) copyText(text);
       });
     }
+    var reviewBtn = $('changes-review');
+    if (reviewBtn) reviewBtn.addEventListener('click', reviewChanges);
   })();
 
   function syncAuto() {

@@ -145,6 +145,7 @@ export type CodeQuestionKind =
   | 'test-coverage'
   | 'dead-code'
   | 'data-flow'
+  | 'file-overview'
   | 'unknown';
 
 export interface CodeQuestion {
@@ -239,6 +240,21 @@ const INDEX_CACHE_STATS = {
   lastBuildMs: 0,
 };
 
+let ANSWER_CACHE = new WeakMap<CodeIndex, Map<string, CodeAnswer>>();
+const MAX_ANSWER_CACHE_PER_INDEX = 64;
+const ANSWER_CACHE_STATS = { hits: 0, misses: 0 };
+
+export interface CodeAnswerCacheStats {
+  hits: number;
+  misses: number;
+  maxEntriesPerIndex: number;
+}
+
+/** Observability for repeated deterministic questions answered from cache. */
+export function codeAnswerCacheStats(): CodeAnswerCacheStats {
+  return { ...ANSWER_CACHE_STATS, maxEntriesPerIndex: MAX_ANSWER_CACHE_PER_INDEX };
+}
+
 export interface CodeIndexCacheStats {
   hits: number;
   misses: number;
@@ -266,12 +282,15 @@ export function codeIndexCacheStats(): CodeIndexCacheStats {
 export function invalidateCodeIndexCache(): void {
   PARSE_CACHE.clear();
   INDEX_CACHE.clear();
+  ANSWER_CACHE = new WeakMap();
   INDEX_CACHE_STATS.hits = 0;
   INDEX_CACHE_STATS.misses = 0;
   INDEX_CACHE_STATS.builds = 0;
   INDEX_CACHE_STATS.evictions = 0;
   INDEX_CACHE_STATS.lastStampMs = 0;
   INDEX_CACHE_STATS.lastBuildMs = 0;
+  ANSWER_CACHE_STATS.hits = 0;
+  ANSWER_CACHE_STATS.misses = 0;
 }
 
 function sha1(text: string): string {
@@ -2283,6 +2302,7 @@ const QUERY_STOPWORDS = new Set([
 ]);
 
 const PATH_RE = /(?:[A-Za-z0-9_@.+-]+\/)*[A-Za-z0-9_@.+-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi|go|rs|java|cc|cpp|hpp|cs|rb|php|swift|kt|kts|scala|sh|bash|zsh|lua|ex|exs|dart|vue|svelte|c)(?![A-Za-z0-9_])(?::(\d+)(?::(\d+))?)?/g;
+const PATH_TEST_RE = new RegExp(PATH_RE.source);
 
 function extractQuotedSpans(text: string): string[] {
   const out: string[] = [];
@@ -2313,6 +2333,7 @@ export function parseCodeQuestion(input: string): CodeQuestion | null {
   const q: CodeQuestion = { raw: text, kind: 'unknown' };
 
   // File / line extraction.
+  PATH_RE.lastIndex = 0;
   const pathMatches = [...text.matchAll(PATH_RE)];
   if (pathMatches.length) {
     const m = pathMatches[0]!;
@@ -2333,7 +2354,7 @@ export function parseCodeQuestion(input: string): CodeQuestion | null {
   // Quoted spans: classify as file, file:line, call expression, or symbol.
   const quoted = extractQuotedSpans(text);
   for (const span of quoted) {
-    if (PATH_RE.test(span) && !q.file) {
+    if (PATH_TEST_RE.test(span) && !q.file) {
       const clean = span.replace(/:\d+(?::\d+)?$/, '');
       q.file = normalizePath(clean);
       const lm = /:(\d+)(?::(\d+))?$/.exec(span);
@@ -2357,7 +2378,7 @@ export function parseCodeQuestion(input: string): CodeQuestion | null {
   const filteredIdents = identMatches.filter((w) => {
     const lw = w.toLowerCase();
     if (QUERY_STOPWORDS.has(lw) || KIND_WORDS.has(lw)) return false;
-    if (PATH_RE.test(w)) return false;
+    if (PATH_TEST_RE.test(w)) return false;
     if (q.file && (w === q.file || q.file.endsWith(`/${w}`) || q.file.split('/').includes(w))) return false;
     if (q.line !== undefined && /^\d+$/.test(w)) return false;
     // Ignore dotted phrases that are obviously paths/fragments of one.
@@ -2525,6 +2546,19 @@ export function parseCodeQuestion(input: string): CodeQuestion | null {
   }
   if (has(/\bwhat\s+symbols?\s+(?:are\s+|is\s+)?(?:defined|declared)\s+in\b|\bsymbols?\s+in\s+[`"']?[A-Za-z0-9_./-]+\.(?:ts|js|py)|\blist\s+(?:the\s+)?(?:functions?|classes?|symbols?|declarations?)\s+(?:in|of)\s+|(?:file\s+)?[`"']?[A-Za-z0-9_./-]+\.(?:ts|js|py)[`"']?\s+(?:中)?(?:有)?哪些(?:函数|符号|定义|声明)|列出.*(?:函数|符号|定义)/u)) {
     q.kind = 'file-symbols';
+    return q;
+  }
+  // File overview: a structural summary of one file's declarations, exports,
+  // imports and importers. More specific export/import/symbol questions above
+  // keep their own kinds; this only answers the general "what does X do?".
+  if (q.file && (
+    has(/\b(?:what|how)\s+(?:does|do|is|to)\b[^?]*\b(?:do|work|contain|cover|overview|structured|organized)\b/i)
+    || has(/\b(?:summari[sz]e|overview\s+of|explain|describe|tell\s+me\s+about|introduce)\s+(?:the\s+)?(?:file\s+)?[A-Za-z0-9_./`"'-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi)\b/i)
+    || has(/\bwhat\s+is\s+(?:in\s+|inside\s+)?[`"']?[A-Za-z0-9_./-]+\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyi)[`"']?\s*(?:\?|$)/i)
+    || /(?:介绍一下|介绍|讲解|梳理|概览|概述|总结)\s*[`"']?[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|py)[`"']?/u.test(text)
+    || /[`"']?[A-Za-z0-9_./-]+\.(?:ts|tsx|js|jsx|py)[`"']?\s*(?:是做什么的|做什么的|有什么作用|概览|简介|有什么用)/u.test(text)
+  )) {
+    q.kind = 'file-overview';
     return q;
   }
   if (has(/\bwhat\s+(?:function|method|class|symbol|scope)\s+(?:contains|encloses|wraps)\b|\benclosing\s+(?:function|scope|class|symbol)\b|\bwhat\s+is\s+(?:this|the)\s+enclosing\b|哪个函数(?:包含|包住)|所在(?:的)?(?:函数|作用域|类)/u)) {
@@ -4275,6 +4309,152 @@ function answerFileSymbols(index: CodeIndex, q: CodeQuestion, opts: CodeIntelCon
   }, warnings);
 }
 
+function answerFileOverview(index: CodeIndex, q: CodeQuestion, opts: CodeIntelContext): CodeAnswer {
+  const evidence: EvidenceItem[] = [];
+  const warnings: string[] = [];
+  const lines: string[] = [];
+  const fileFilter = q.file ? normalizePath(q.file) : undefined;
+  if (!fileFilter) {
+    return makeAnswer(index, q, 'file-overview', 'unresolved',
+      'Name the file you want an overview of — for example: `what does src/state.ts do?`.',
+      evidence, {}, warnings);
+  }
+  let file = index.fileByPath.get(fileFilter);
+  if (!file) {
+    const matches = index.files.filter((f) => f.path === fileFilter
+      || f.path.endsWith(`/${fileFilter}`)
+      || f.path.split('/').pop() === fileFilter);
+    if (matches.length === 1) {
+      file = matches[0]!;
+    } else if (matches.length > 1) {
+      const listing = matches.slice(0, 20).map((f) => `\`${f.path}\``).join(', ');
+      lines.push(`More than one indexed file matches \`${fileFilter}\`: ${listing}. Name the full path for an unambiguous overview.`);
+      for (const f of matches.slice(0, 20)) {
+        evidence.push({ kind: 'note', file: f.path, line: 1, detail: 'matching file candidate' });
+      }
+      return makeAnswer(index, q, 'file-overview', 'ambiguous', lines.join('\n'), evidence, {
+        file: fileFilter, candidates: matches.map((f) => f.path),
+      }, warnings);
+    }
+  }
+  if (!file) {
+    return makeAnswer(index, q, 'file-overview', 'unresolved',
+      `\`${fileFilter}\` is not one of the indexed source files (${scopeSummary(index)}).`,
+      evidence, { file: fileFilter }, warnings);
+  }
+
+  const lineCount = file.text ? file.text.replace(/\r?\n$/, '').split(/\r?\n/).length : 0;
+  const top = file.symbols.filter((s) => !s.parentId
+    && s.kind !== 'import' && s.kind !== 'type-parameter' && s.kind !== 'parameter'
+    && !s.implementationId);
+  const counts: Record<string, number> = {
+    functions: 0, classes: 0, types: 0, constants: 0, variables: 0, other: 0,
+  };
+  for (const s of top) {
+    if (s.kind === 'function' || s.kind === 'method') counts.functions! += 1;
+    else if (s.kind === 'class' || s.kind === 'namespace') counts.classes! += 1;
+    else if (s.kind === 'interface' || s.kind === 'type' || s.kind === 'enum') counts.types! += 1;
+    else if (s.kind === 'constant') counts.constants! += 1;
+    else if (s.kind === 'variable') counts.variables! += 1;
+    else counts.other! += 1;
+  }
+  const summaryParts = Object.entries(counts).filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`);
+  const entries = [...file.exportMap.values()]
+    .sort((a, b) => (a.line - b.line) || (a.exportedName < b.exportedName ? -1 : 1));
+  const stars = file.starExports ?? [];
+  const exportNames = entries.map((e) => e.exportedName);
+  const importRecords = file.imports.slice().sort((a, b) => (a.line - b.line) || (a.specifier < b.specifier ? -1 : 1));
+  const importDetails: Array<{ specifier: string; status: string; target: string | null; line: number }> = [];
+  for (const record of importRecords) {
+    const mod = file.lang === 'python'
+      ? resolvePythonModule(index, file, record.specifier)
+      : resolveJsModule(index, file, record.specifier);
+    importDetails.push({
+      specifier: record.specifier,
+      status: mod.status,
+      target: mod.status === 'local' ? mod.path : null,
+      line: record.line,
+    });
+    evidence.push({
+      kind: 'import', file: file.path, line: record.line, column: record.column,
+      detail: `imports "${record.specifier}" (${mod.status === 'local' ? `local module ${mod.path}` : mod.status})`,
+    });
+  }
+  const importedBy: string[] = [];
+  for (const other of index.files) {
+    if (other.path === file.path) continue;
+    let hit = false;
+    for (const record of other.imports) {
+      const mod = other.lang === 'python'
+        ? resolvePythonModule(index, other, record.specifier)
+        : resolveJsModule(index, other, record.specifier);
+      if (mod.status === 'local' && mod.path === file.path) { hit = true; break; }
+    }
+    if (hit) importedBy.push(other.path);
+  }
+  importedBy.sort();
+
+  lines.push(`\`${file.path}\` is a ${file.lang} source file with ${lineCount} line(s).`);
+  if (top.length) {
+    lines.push(`It has ${top.length} top-level declaration(s): ${summaryParts.join(', ')}.`);
+  } else {
+    lines.push('It has no top-level declarations in the indexed structure.');
+  }
+  if (entries.length || stars.length) {
+    lines.push(`Exports: ${entries.length} name(s)${stars.length ? ` plus ${stars.length} star re-export(s)` : ''}${exportNames.length ? ` — ${exportNames.slice(0, 16).map((n) => `\`${n}\``).join(', ')}${exportNames.length > 16 ? `, +${exportNames.length - 16} more` : ''}` : ''}.`);
+    for (const entry of entries.slice(0, 12)) {
+      const desc = exportEntryDescription(index, file, entry);
+      if (!desc) continue;
+      lines.push(`- ${desc.sentence}`);
+      evidence.push(desc.evidence);
+    }
+    if (entries.length > 12) lines.push(`- …and ${entries.length - 12} more export(s).`);
+    for (const star of stars.slice(0, 8)) {
+      const mod = file.lang === 'python'
+        ? resolvePythonModule(index, file, star.fromSpecifier ?? '')
+        : resolveJsModule(index, file, star.fromSpecifier ?? '');
+      lines.push(`- \`*\` — re-exported from "${star.fromSpecifier}" (${mod.status === 'local' ? `module \`${mod.path}\`` : mod.status === 'external' ? 'external module; not indexed' : `unresolved: ${mod.reason ?? ''}`})`);
+    }
+  } else {
+    lines.push('It has no exports that resolve to a declaration in the indexed code.');
+  }
+  const locals = top.filter((s) => !s.exported && !s.defaultExport);
+  if (locals.length) {
+    lines.push(`Other top-level declarations (not exported directly): ${locals.slice(0, 12).map((s) => `\`${s.name}\` (${kindLabel(s)} at line ${s.line})`).join(', ')}${locals.length > 12 ? `, +${locals.length - 12} more` : ''}.`);
+  }
+  if (importDetails.length) {
+    const formatted = importDetails.slice(0, 10).map((i) => {
+      const target = i.status === 'local' ? `local \`${i.target}\`` : i.status === 'external' ? 'external package' : 'unresolved';
+      return `\`${i.specifier}\` (${target})`;
+    });
+    lines.push(`Imports ${importDetails.length} module(s): ${formatted.join(', ')}${importDetails.length > 10 ? `, +${importDetails.length - 10} more` : ''}.`);
+  } else {
+    lines.push('It has no import statements in the indexed structure.');
+  }
+  if (importedBy.length) {
+    lines.push(`Imported by ${importedBy.length} indexed file(s): ${importedBy.slice(0, 10).map((p) => `\`${p}\``).join(', ')}${importedBy.length > 10 ? `, +${importedBy.length - 10} more` : ''}.`);
+    for (const p of importedBy.slice(0, 10)) {
+      evidence.push({ kind: 'reference', file: p, line: 1, detail: `imports \`${file.path}\`` });
+    }
+  } else {
+    lines.push('No indexed file directly imports this module.');
+  }
+  for (const s of top.slice(0, 16)) pushEvidence(evidence, s, 'declaration', 'top-level declaration');
+  if (lines.length) lines.push('');
+  const status: EpistemicStatus = index.truncated ? 'incomplete' : 'confirmed';
+  lines.push(`${epistemicLine(status)} This overview lists declarations, exports, imports and direct importers from the symbolic index; it does not infer runtime behaviour beyond those structural facts. Index scope: ${scopeSummary(index)}.`);
+  return makeAnswer(index, q, 'file-overview', status, lines.join('\n'), evidence, {
+    file: file.path,
+    lang: file.lang,
+    lineCount,
+    symbolCounts: counts,
+    declarations: top.map((s) => ({ name: s.name, kind: s.kind, line: s.line, column: s.column, exported: s.exported || !!s.defaultExport })),
+    exports: entries.map((e) => ({ name: e.exportedName, line: e.line, column: e.column, from: e.fromSpecifier ?? null })),
+    imports: importDetails,
+    importedBy,
+  }, warnings);
+}
+
 /* ----------------------------- call resolution ----------------------------- */
 
 function formatCallRefResolution(index: CodeIndex, q: CodeQuestion, ref: IndexedRef): CodeAnswer {
@@ -5237,6 +5417,20 @@ export function answerCodeQuestion(question: string, opts: Opts = {}): CodeAnswe
   const warningPrefix: string[] = [];
   if (index.filesRecognized === 0) warningPrefix.push('no supported source files (TypeScript/JavaScript/Python) were found in the indexed root');
 
+  const cacheKey = [
+    question,
+    String(opts.file ?? ''),
+    String(opts.line ?? ''),
+    String(opts.column ?? ''),
+    String(opts.symbol ?? ''),
+  ].join('\u0000');
+  const cachedAnswer = ANSWER_CACHE.get(index)?.get(cacheKey);
+  if (cachedAnswer) {
+    ANSWER_CACHE_STATS.hits += 1;
+    return cachedAnswer;
+  }
+  ANSWER_CACHE_STATS.misses += 1;
+
   let answer: CodeAnswer;
   switch (q.kind) {
     case 'definition':
@@ -5252,6 +5446,7 @@ export function answerCodeQuestion(question: string, opts: Opts = {}): CodeAnswe
     case 'exports': answer = answerExports(index, q, ctx); break;
     case 'imports': answer = answerImports(index, q, ctx); break;
     case 'file-symbols': answer = answerFileSymbols(index, q, ctx); break;
+    case 'file-overview': answer = answerFileOverview(index, q, ctx); break;
     case 'call-resolution': answer = answerCallResolution(index, q, ctx); break;
     case 'enclosing': answer = answerEnclosing(index, q, ctx); break;
     case 'call-graph': answer = answerCallGraph(index, q, ctx); break;
@@ -5265,6 +5460,16 @@ export function answerCodeQuestion(question: string, opts: Opts = {}): CodeAnswe
   if (warningPrefix.length) {
     answer.warnings = [...new Set([...warningPrefix, ...answer.warnings])];
   }
+  let cacheMap = ANSWER_CACHE.get(index);
+  if (!cacheMap) {
+    cacheMap = new Map<string, CodeAnswer>();
+    ANSWER_CACHE.set(index, cacheMap);
+  }
+  if (cacheMap.size >= MAX_ANSWER_CACHE_PER_INDEX) {
+    const oldest = cacheMap.keys().next().value;
+    if (oldest !== undefined) cacheMap.delete(oldest);
+  }
+  cacheMap.set(cacheKey, answer);
   return answer;
 }
 

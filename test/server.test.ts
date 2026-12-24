@@ -128,6 +128,44 @@ test('a path-dependent turn without a project directory fails closed', async () 
   assert.equal(msg.tool_calls, undefined);
 });
 
+test('header-less chat requests fall back to the server project root', async () => {
+  const dir = makeRoot();
+  writeFileSync(join(dir, 'lib.ts'), 'export function greet(name: string): string { return name; }\n');
+  const fallback = createAppServer({ log: false, port: 0, host: '127.0.0.1', root: dir });
+  await new Promise<void>((resolve) => fallback.listen(0, '127.0.0.1', () => resolve()));
+  const fallbackBase = `http://127.0.0.1:${(fallback.address() as import('node:net').AddressInfo).port}`;
+  try {
+    const res = await fetch(`${fallbackBase}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'symbolic-edit',
+        tools: [],
+        messages: [{ role: 'user', content: 'Where is function greet defined?' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body: any = await res.json();
+    const content = body.choices[0].message.content;
+    assert.match(content, /lib\.ts/);
+    assert.doesNotMatch(content, /can't determine the current project directory/);
+
+    // An explicit empty root header still means "no project" and fails closed.
+    const scoped: any = await (await fetch(`${fallbackBase}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-symbolic-root': '' },
+      body: JSON.stringify({
+        model: 'symbolic-edit',
+        tools: [],
+        messages: [{ role: 'user', content: 'Where is function greet defined?' }],
+      }),
+    })).json();
+    assert.match(scoped.choices[0].message.content, /can't determine the current project directory/);
+  } finally {
+    await new Promise<void>((resolve) => fallback.close(() => resolve()));
+  }
+});
+
 test('streaming emits OpenAI SSE tool_call chunks and [DONE]', async () => {
   const res = await post('/v1/chat/completions', {
     model: 'symbolic-edit',
