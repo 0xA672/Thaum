@@ -94,6 +94,42 @@ test('a successful edit is read from its own output', () => {
   assert.equal(v.source, 'text');
 });
 
+test('edit success covers succeeded, diff output and structured content shapes', () => {
+  for (const content of [
+    'Edit succeeded.',
+    'The edit succeeded',
+    'File modified successfully.',
+    '--- a/src/hir/query/mod.rs\n+++ b/src/hir/query/mod.rs\n@@ -3,7 +3,7 @@\n-let x = 1;\n+let x = 2;',
+    [{ type: 'text', text: 'File edited successfully.' }],
+    { type: 'text', text: 'Edit succeeded.' },
+  ]) {
+    const v = readVerdict({ content }, 'edit', 'c1', 'edit');
+    assert.equal(v.verdict, 'ok', JSON.stringify(content));
+  }
+  // A failure status still wins even when a diff body travels with it.
+  const failed = readVerdict({ content: 'Error: could not apply edit\n--- a/x\n+++ b/x\n@@ -1 +1 @@' }, 'edit', 'c1', 'edit');
+  assert.equal(failed.verdict, 'failed');
+});
+
+test('a succeeded edit tool result reports applied changes, not a no-op', () => {
+  for (const result of [
+    'Edit succeeded.',
+    'The edit succeeded',
+    '--- a/src/app.js\n+++ b/src/app.js\n@@ -1,2 +1,2 @@\n-const b = 2;\n+const b = 3;',
+    [{ type: 'text', text: 'Edit succeeded.' }],
+  ]) {
+    const edit = { id: 'call_ok', name: 'edit', args: { path: 'src/app.js', oldString: 'x', newString: 'y' } };
+    const decided = decide(req([
+      { role: 'user', content: DIFF },
+      assistantCall(edit, 'edit'),
+      { role: 'tool', tool_call_id: edit.id, content: result },
+    ]), cfg);
+    assert.equal(decided.mode, 'text', JSON.stringify(result));
+    assert.match(decided.text, /Applied 1 change to src\/app\.js/);
+    assert.doesNotMatch(decided.text, /No changes were applied/);
+  }
+});
+
 test('silence is not a verdict', () => {
   const v = readVerdict({ content: '' }, 'edit', 'c1', 'edit');
   assert.equal(v.verdict, 'unknown');

@@ -69,10 +69,10 @@ export interface ToolVerdict {
 const VERDICT_KINDS = new Set<ToolKind>(['edit', 'write', 'patch']);
 
 /** Phrases a harness uses to report a rejected call. */
-const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous|cannot|unable to|does not match|no match|has not been read|not been read|read (?:it|the file) first|must read|must be read|has been modified|modified since|identical)\b/i;
+const FAILURE_RE = /\b(?:error|failed|failure|not found|no such file|does not exist|permission denied|refused|rejected|invalid|not unique|ambiguous|cannot|unable to|could not|couldn't|did not|does not match|no match|has not been read|not been read|read (?:it|the file) first|must read|must be read|has been modified|modified since|identical|not applied|not saved|not written|not updated|not edited)\b/i;
 
 /** Phrases a harness uses to report success. */
-const SUCCESS_RE = /\b(?:ok|success(?:ful(?:ly)?)?|applied|done|written|created|updated|deleted|renamed|patched)\b/i;
+const SUCCESS_RE = /\b(?:ok|success(?:ful(?:ly)?)?|succeed(?:ed|s|ing)?|applied|done|written|wrote|created|updated|deleted|renamed|patched|edited?|modif(?:y|ied)|saved|changed|replaced?)\b/i;
 
 /**
  * The harness's structured error flag, if it sent one.
@@ -108,6 +108,29 @@ export function classifyFailure(content: unknown): string | null {
   return 'unknown';
 }
 
+/** Extract text from the string/array/object shapes tool results use. */
+function contentText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((part: unknown) => {
+        if (typeof part === 'string') return part;
+        if (!part || typeof part !== 'object') return '';
+        const p = part as Record<string, unknown>;
+        if (Array.isArray(p.content)) return contentText(p.content);
+        return String(p.text ?? p.content ?? p.output_text ?? '');
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+  if (content && typeof content === 'object') {
+    const c = content as Record<string, unknown>;
+    if (Array.isArray(c.content)) return contentText(c.content);
+    return String(c.text ?? c.content ?? c.output_text ?? '');
+  }
+  return '';
+}
+
 /** The harness's message, trimmed to something worth showing a person. */
 function messageOf(text: string): string {
   const trimmed = text.replace(/\s+/g, ' ').trim();
@@ -131,7 +154,7 @@ export function readVerdict(
   tool = '',
   path: string | null = null,
 ): ToolVerdict {
-  const text = String(message?.content ?? '');
+  const text = contentText(message?.content) || contentText(message?.output ?? message?.output_text);
   const base: ToolVerdict = { id, tool, kind, verdict: 'unknown', source: 'silent', path };
 
   // 1. A structured flag is the harness telling us outright.
@@ -175,6 +198,12 @@ export function readVerdict(
     };
   }
   if (SUCCESS_RE.test(statusLine)) {
+    return { ...base, verdict: 'ok', source: 'text', message: said };
+  }
+  // Some harnesses (notably opencode) report a successful edit by returning
+  // the unified diff they applied rather than a prose confirmation. A diff
+  // header/hunk with no failure phrase is a report that the edit landed.
+  if (/^(?:diff --git\b|---\s|\+\+\+\s|@@\s|Index:)/m.test(text)) {
     return { ...base, verdict: 'ok', source: 'text', message: said };
   }
   // 3. Silence is not a verdict. A harness that says nothing has told us
