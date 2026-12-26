@@ -127,6 +127,93 @@ test('structured is_error marks a mutating result as failed', () => {
   assert.match(result.text, /failed because/);
 });
 
+test('a partial multi-edit reports applied changes alongside the rejected edit', () => {
+  const okEdit = { id: 'call_ok', name: 'edit', args: { path: 'src/a.ts', oldString: 'a', newString: 'b' } };
+  const badEdit = { id: 'call_bad', name: 'edit', args: { path: 'src/hir/checker/tests.rs', oldString: 'x', newString: 'y' } };
+  const messages = [
+    { role: 'user', content: DIFF },
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        { id: okEdit.id, type: 'function', function: { name: 'edit', arguments: JSON.stringify(okEdit.args) } },
+        { id: badEdit.id, type: 'function', function: { name: 'edit', arguments: JSON.stringify(badEdit.args) } },
+      ],
+    },
+    { role: 'tool', tool_call_id: okEdit.id, content: 'File edited successfully.' },
+    { role: 'tool', tool_call_id: badEdit.id, content: 'Error: permission denied' },
+  ];
+  const result = decide(req(messages), cfg);
+  assert.equal(result.mode, 'text');
+  assert.match(result.text, /Applied 1 change to src\/a\.ts/);
+  assert.match(result.text, /but the edit on src\/hir\/checker\/tests\.rs was rejected/);
+  assert.match(result.text, /src\/a\.ts\s+1 edit/);
+  assert.doesNotMatch(result.text, /Nothing was applied/);
+});
+
+test('a partially applied edit still reports prior successes after an ambiguous retry fails', () => {
+  const multiDiff = [
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,1 +1,1 @@',
+    '-a',
+    '+b',
+    '--- a/src/hir/checker/tests.rs',
+    '+++ b/src/hir/checker/tests.rs',
+    '@@ -1,1 +1,1 @@',
+    '-x',
+    '+y',
+  ].join('\n');
+  const ambiguous = JSON.stringify({
+    error: {
+      type: 'tool.execution',
+      message: 'Found 3 matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.',
+    },
+    content: [],
+  });
+  const okEdit = { id: 'call_ok', name: 'edit', args: { path: 'src/a.ts', oldString: 'a', newString: 'b' } };
+  const badEdit = { id: 'call_bad', name: 'edit', args: { path: 'src/hir/checker/tests.rs', oldString: 'x', newString: 'y' } };
+  const initial = [
+    { role: 'user', content: multiDiff },
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [
+        { id: okEdit.id, type: 'function', function: { name: 'edit', arguments: JSON.stringify(okEdit.args) } },
+        { id: badEdit.id, type: 'function', function: { name: 'edit', arguments: JSON.stringify(badEdit.args) } },
+      ],
+    },
+    { role: 'tool', tool_call_id: okEdit.id, content: 'File edited successfully.' },
+    { role: 'tool', tool_call_id: badEdit.id, content: ambiguous },
+  ];
+  const readTurn = decide(req(initial), cfg);
+  assert.equal(readTurn.mode, 'tools');
+  assert.equal(readTurn.toolCalls[0].name, 'read');
+  assert.equal(readTurn.toolCalls[0].args.path, 'src/hir/checker/tests.rs');
+  const readCall = readTurn.toolCalls[0];
+  const afterRead = [
+    ...initial,
+    assistantCall(readCall, 'read'),
+    { role: 'tool', tool_call_id: readCall.id, content: '1: x' },
+  ];
+  const retryTurn = decide(req(afterRead), cfg);
+  assert.equal(retryTurn.mode, 'tools');
+  assert.equal(retryTurn.toolCalls[0].name, 'edit');
+  const retry = retryTurn.toolCalls[0];
+  const afterRetry = [
+    ...afterRead,
+    assistantCall(retry, 'edit'),
+    { role: 'tool', tool_call_id: retry.id, content: ambiguous },
+  ];
+  const final = decide(req(afterRetry), cfg);
+  assert.equal(final.mode, 'text');
+  assert.match(final.text, /Applied 1 change to src\/a\.ts/);
+  assert.match(final.text, /the edit on src\/hir\/checker\/tests\.rs was rejected/);
+  assert.match(final.text, /Found 3 matches for oldString/);
+  assert.match(final.text, /What I tried:/);
+  assert.doesNotMatch(final.text, /Nothing was applied/);
+});
+
 test('verify reads the touched files and then confirms the change', () => {
   const verifyCfg = { ...cfg, verify: true };
   const turn1 = decide(req([{ role: 'user', content: DIFF }]), verifyCfg);

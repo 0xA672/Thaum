@@ -561,9 +561,24 @@ function turnIssueNotes(hist: History): string {
   return `${authNoteText(hist)}${networkNoteText(hist)}`;
 }
 
+function appliedHead(hist: History): string {
+  const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
+  const files = paths.length;
+  const n = hist.successfulMutations ?? 0;
+  const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
+  if (files === 1) return `Applied ${plural(n, 'change')} to ${paths[0]}.`;
+  if (files > 1) return `Applied ${plural(n, 'change')} across ${files} files.`;
+  return `Applied ${plural(n, 'change')}.`;
+}
+
 function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const f = hist.failures[0];
-  if (!f) return `A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.${turnIssueNotes(hist)}`;
+  const applied = (hist.successfulMutations ?? 0) > 0;
+  if (!f) {
+    return applied
+      ? `${appliedHead(hist)} A tool reported an error.${turnIssueNotes(hist)}`
+      : `A tool reported an error. No changes were applied. Re-send the hunk, or read the file first.${turnIssueNotes(hist)}`;
+  }
   const ins = feedback[0];
   const where = f.path ? ` on ${f.path}` : null;
   const map: Record<string, string[]> = {
@@ -580,9 +595,12 @@ function failureText(hist: History, feedback: FailureInsight[] = []): string {
   const spoken = said
     ? `the harness said: ${said}`
     : `it failed because ${why}`;
-  const head = where
-    ? `Nothing was applied: the edit on ${f.path} was rejected — ${spoken}.`
-    : `Nothing was applied: the edit was rejected — ${spoken}.`;
+  const rejected = where
+    ? `the edit on ${f.path} was rejected — ${spoken}.`
+    : `the edit was rejected — ${spoken}.`;
+  const head = applied
+    ? `${appliedHead(hist).replace(/\.$/, '')}, but ${rejected}`
+    : `Nothing was applied: ${rejected}`;
   const others = hist.failures.length > 1 ? ` (and ${hist.failures.length - 1} more call(s) failed)` : '';
   // What the engine concluded from the harness's words, and what it did about
   // them, is the next thing a person wants to read — not a generic tip.
@@ -595,7 +613,8 @@ function failureText(hist: History, feedback: FailureInsight[] = []): string {
           ? `Why no retry: ${ins.rationale}`
           : `Next: ${ins.rationale}`)
     : `Next: ${next}.`;
-  return `${head}${others}\n${tail}${turnIssueNotes(hist)}`;
+  const appliedDetail = applied ? touchedSummary(hist) : '';
+  return `${head}${others}${appliedDetail}\n${tail}${turnIssueNotes(hist)}`;
 }
 
 /** One line per touched file, so "8 changes" is never a mystery. */
@@ -664,16 +683,7 @@ function terminalText(hist: History, feedback: FailureInsight[] = []): string {
   if (!hist.successfulMutations) {
     return `No changes were applied. Nothing in the last message needed an edit — send a diff or a command like \`help\`.${turnIssueNotes(hist)}`;
   }
-  const paths = [...(hist.mutatedPaths || [])].filter(Boolean);
-  const files = paths.length;
-  const n = hist.successfulMutations;
-  const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
-  const head = files === 1
-    ? `Applied ${plural(n, 'change')} to ${paths[0]}.`
-    : files > 1
-      ? `Applied ${plural(n, 'change')} across ${files} files.`
-      : `Applied ${plural(n, 'change')}.`;
-  const body = `${head}${touchedSummary(hist)}`;
+  const body = `${appliedHead(hist)}${touchedSummary(hist)}`;
   return `${hist.testResult ? `${body}\n${testResultLine(hist.testResult)}` : body}${turnIssueNotes(hist)}`;
 }
 
